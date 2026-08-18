@@ -243,6 +243,7 @@ pub async fn compact_message_history(
         tools: None,
         tool_choice: None,
         presence_penalty: None,
+        service_tier: None,
     };
 
     let result = llm_client
@@ -415,6 +416,7 @@ pub async fn squeeze_scratchpad_if_full(
         tools: None,
         tool_choice: None,
         presence_penalty: None,
+        service_tier: None,
     };
     let result = llm_client
         .chat_completion(agent_config, request_config)
@@ -1118,6 +1120,7 @@ impl ProposerEvaluatorAgent {
             tools: None,
             tool_choice: None,
             presence_penalty: self.config.presence_penalty,
+            service_tier: None,
         };
 
         let result = self
@@ -3146,7 +3149,9 @@ async fn react_loop(
             } else {
                 agent_config.presence_penalty
             },
-        };
+            service_tier: None,
+        }
+        .with_service_tier_flag(context.service_tier.as_deref());
 
         // Estimate input tokens for telemetry
         let messages_json = serde_json::to_string(&request_config.messages).unwrap_or_default();
