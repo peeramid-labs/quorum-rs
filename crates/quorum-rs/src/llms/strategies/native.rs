@@ -137,6 +137,53 @@ impl ChatStrategy for NativeStrategy {
 
         let mut v = serde_json::to_value(&request).map_err(|e| LlmError::Parse(e.into()))?;
 
+        // Provider-executed tools ride alongside our own in `tools`, with a
+        // type that tells the backend it runs them itself.
+        if !agent.provider_executed_tools.is_empty() {
+            let declared: Vec<serde_json::Value> = agent
+                .provider_executed_tools
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "type": "builtin_function",
+                        "function": { "name": name },
+                    })
+                })
+                .collect();
+            match v.get_mut("tools").and_then(|t| t.as_array_mut()) {
+                Some(existing) => existing.extend(declared),
+                None => v["tools"] = serde_json::Value::Array(declared),
+            }
+
+            // The inverse of the response normalisation: parsing rewrote the
+            // call's type to `function`, so history replayed as-is no longer
+            // marks the call as the backend's own. The backend then serves no
+            // results — the model reads back only the echoed metadata.
+            // Measured live: same history, `function` → "only metadata",
+            // `builtin_function` → the answer.
+            if let Some(messages) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                for message in messages {
+                    let Some(calls) = message.get_mut("tool_calls").and_then(|t| t.as_array_mut())
+                    else {
+                        continue;
+                    };
+                    for call in calls {
+                        let wrapped = call
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .is_some_and(|n| {
+                                n.starts_with('$')
+                                    && agent.provider_executed_tools.iter().any(|t| t == n)
+                            });
+                        if wrapped && let Some(obj) = call.as_object_mut() {
+                            obj.insert("type".to_string(), serde_json::json!("builtin_function"));
+                        }
+                    }
+                }
+            }
+        }
+
         normalise_sampling_values(&mut v);
 
         // Inject `response_format: {type: "json_object"}` when the agent has
@@ -396,6 +443,31 @@ impl ChatStrategy for NativeStrategy {
             && let Some(obj) = value.as_object_mut()
         {
             obj.remove("service_tier");
+        }
+
+        // A provider-executed tool is declared as `builtin_function` — that is what
+        // tells the backend it owns execution. Some backends echo that type back on
+        // the tool call, and the response enum only knows `function`, so an
+        // otherwise good completion fails to parse and the seat produces nothing.
+        // Only the tag differs; the call is still a tool call, and the ReAct loop
+        // already routes it by name.
+        if let Some(choices) = value.get_mut("choices").and_then(|c| c.as_array_mut()) {
+            for choice in choices {
+                let Some(calls) = choice
+                    .get_mut("message")
+                    .and_then(|m| m.get_mut("tool_calls"))
+                    .and_then(|t| t.as_array_mut())
+                else {
+                    continue;
+                };
+                for call in calls {
+                    if call.get("type").and_then(|t| t.as_str()) == Some("builtin_function")
+                        && let Some(obj) = call.as_object_mut()
+                    {
+                        obj.insert("type".to_string(), serde_json::json!("function"));
+                    }
+                }
+            }
         }
 
         // Patch missing usage fields (Cloudflare sometimes returns incomplete usage objects)
@@ -803,6 +875,51 @@ mod tests {
         }
     }
 
+    /// A backend that echoes a provider-executed tool call back with the type we
+    /// declared it under.
+    ///
+    /// We send provider tools as `builtin_function` — that is what tells the
+    /// backend it owns execution. Some echo that type into the response, and the
+    /// strict response enum only knows `function`, so the whole completion fails to
+    /// parse and the seat produces nothing. The call is still a tool call; only the
+    /// tag differs, and dropping the response over a tag loses a turn that worked.
+    #[tokio::test]
+    async fn a_provider_tool_call_echoed_as_builtin_function_still_parses() {
+        let strategy = NativeStrategy::new("test-provider");
+        let body = serde_json::json!({
+            "id": "resp_builtin",
+            "object": "chat.completion",
+            "created": 1234567890,
+            "model": "some-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "builtin_function",
+                        "function": {"name": "$web_search", "arguments": "{\"query\":\"x\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string();
+
+        let parsed = strategy
+            .parse_response(&body)
+            .await
+            .expect("a provider-executed tool call must not fail the whole completion");
+        let calls = parsed.choices[0]
+            .message
+            .tool_calls
+            .as_ref()
+            .expect("the tool call survives");
+        assert_eq!(calls[0].function.name, "$web_search");
+    }
+
     #[tokio::test]
     async fn a_service_tier_is_passed_through() {
         // Opt-in per job: `flex` buys a cheaper best-effort queue at the cost
@@ -1125,6 +1242,53 @@ mod tests {
         );
     }
 
+    /// The response normalisation rewrote a backend-run call's type to
+    /// `function`; replayed history must carry `builtin_function` again or the
+    /// backend serves no results and the model reads only echoed metadata.
+    #[tokio::test]
+    async fn a_replayed_backend_run_call_is_marked_as_the_backends_own_again() {
+        use async_openai::types::{
+            ChatCompletionMessageToolCall, ChatCompletionRequestAssistantMessage,
+            ChatCompletionToolType, FunctionCall,
+        };
+
+        let strategy = NativeStrategy::new("openai");
+        let agent = AgentConfig {
+            provider_executed_tools: vec!["$web_search".to_string()],
+            temperature: 0.7,
+            max_tokens: 512,
+            ..Default::default()
+        };
+        let request_config = RequestConfig {
+            messages: vec![ChatCompletionRequestMessage::Assistant(
+                ChatCompletionRequestAssistantMessage {
+                    tool_calls: Some(vec![ChatCompletionMessageToolCall {
+                        id: "t-web_search-1".to_string(),
+                        r#type: ChatCompletionToolType::Function,
+                        function: FunctionCall {
+                            name: "$web_search".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    }]),
+                    ..Default::default()
+                },
+            )],
+            tools: None,
+            tool_choice: None,
+            presence_penalty: None,
+            service_tier: None,
+        };
+        let body = strategy
+            .prepare_request(&agent, &request_config, &RequestOverrides::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["type"], "builtin_function",
+            "a replayed provider-run call must be re-marked for the backend"
+        );
+    }
+
     #[tokio::test]
     async fn test_prepare_request_injects_web_search_plugin() {
         use crate::agents::config::{OpenRouterConfig, WebSearchConfig};
@@ -1382,6 +1546,113 @@ mod tests {
             .unwrap();
 
         assert!(body.get("provider").is_none());
+    }
+
+    /// No account id, no stable pseudonym a provider could accumulate across
+    /// sessions, no app-attribution header. Adding one is a one-line change.
+    #[tokio::test]
+    async fn outbound_request_carries_no_operator_identifier() {
+        let strategy = NativeStrategy::default();
+        let agent = AgentConfig {
+            name: "Corepunk99".to_string(),
+            model_name: "some/model".to_string(),
+            max_tokens: 128,
+            ..Default::default()
+        };
+        let request_config = RequestConfig {
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text("Hi".to_string()),
+                    name: None,
+                },
+            )],
+            tools: None,
+            tool_choice: None,
+            presence_penalty: None,
+            service_tier: None,
+        };
+        let body = strategy
+            .prepare_request(&agent, &request_config, &RequestOverrides::default())
+            .await
+            .unwrap();
+
+        for key in [
+            "user",
+            "user_id",
+            "safety_identifier",
+            "prompt_cache_key",
+            "metadata",
+            "session_id",
+            "end_user",
+            "safety_id",
+        ] {
+            assert!(
+                body.get(key).is_none(),
+                "`{key}` identifies the operator to the provider: {body}"
+            );
+        }
+    }
+
+    /// A provider-executed tool is declared with a type that tells the backend
+    /// it runs the tool itself, and sits alongside our own tools rather than
+    /// replacing them.
+    #[tokio::test]
+    async fn provider_executed_tools_are_declared_for_the_backend_to_run() {
+        let strategy = NativeStrategy::default();
+        let agent = AgentConfig {
+            model_name: "some/model".to_string(),
+            max_tokens: 128,
+            provider_executed_tools: vec!["$some_provider_tool".to_string()],
+            ..Default::default()
+        };
+        let request_config = RequestConfig {
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text("Hi".to_string()),
+                    name: None,
+                },
+            )],
+            tools: None,
+            tool_choice: None,
+            presence_penalty: None,
+            service_tier: None,
+        };
+        let body = strategy
+            .prepare_request(&agent, &request_config, &RequestOverrides::default())
+            .await
+            .unwrap();
+
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "builtin_function");
+        assert_eq!(tools[0]["function"]["name"], "$some_provider_tool");
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_no_provider_tools_declares_none() {
+        let strategy = NativeStrategy::default();
+        let agent = AgentConfig {
+            model_name: "some/model".to_string(),
+            max_tokens: 128,
+            ..Default::default()
+        };
+        let request_config = RequestConfig {
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text("Hi".to_string()),
+                    name: None,
+                },
+            )],
+            tools: None,
+            tool_choice: None,
+            presence_penalty: None,
+            service_tier: None,
+        };
+        let body = strategy
+            .prepare_request(&agent, &request_config, &RequestOverrides::default())
+            .await
+            .unwrap();
+        assert!(body.get("tools").is_none(), "nothing to declare: {body}");
     }
 
     #[tokio::test]
