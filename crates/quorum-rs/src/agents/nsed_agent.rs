@@ -1008,6 +1008,49 @@ impl ProposerEvaluatorAgent {
     /// Clones extra_context_tools and sandbox_tools, then conditionally injects
     /// NSED protocol tools (read_proposal, read_critiques, read_own_proposal) and
     /// user-defined tools when their prerequisites (store, handler) are available.
+    /// Refuse to start when two of the agent's own tools answer to one name.
+    ///
+    /// A provider is entitled to reject a request that declares the same
+    /// function twice — Gemini answers 400 "Duplicate function declaration
+    /// found" and every round fails. Deduplicating here would mean choosing
+    /// which of two tools the operator meant, and the wrong choice is silent:
+    /// the agent would run, offer a name, and call something else behind it.
+    ///
+    /// Checked over what the agent carries itself. A room's user tools arrive
+    /// per task and cannot be seen from here.
+    pub fn validate_tool_names(&self) -> anyhow::Result<()> {
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for tool in self
+            .extra_context_tools
+            .iter()
+            .chain(self.sandbox_tools.iter())
+        {
+            *seen.entry(tool.name()).or_default() += 1;
+        }
+        if self.config.delegated_search.is_some() {
+            *seen
+                .entry(crate::tools::delegated_search::LOCAL_TOOL_NAME.to_string())
+                .or_default() += 1;
+        }
+
+        let mut clashing: Vec<String> = seen
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(name, count)| format!("{name} ({count} tools)"))
+            .collect();
+        if clashing.is_empty() {
+            return Ok(());
+        }
+        clashing.sort();
+        anyhow::bail!(
+            "agent {:?} declares {} more than once; a provider refuses a request that names \
+             one function twice, and which tool was meant cannot be guessed from here — give \
+             them distinct names, or drop `delegated_search` if another tool already serves it",
+            self.config.name,
+            clashing.join(", ")
+        )
+    }
+
     fn aggregate_tools(&self, context: &AgentContext) -> Vec<Box<dyn Tool>> {
         let mut all_tools: Vec<Box<dyn Tool>> = self
             .extra_context_tools
@@ -1019,6 +1062,19 @@ impl ProposerEvaluatorAgent {
                 .iter()
                 .map(|t| dyn_clone::clone_box(t.as_ref())),
         );
+
+        // Web search, where the backend refuses to take its search tool
+        // alongside ours. The tool is ordinary here; calling it issues a
+        // separate, search-only completion. Without this the setting parses and
+        // does nothing, which reads as "search configured" while the agent has
+        // no way to search at all.
+        if let Some(provider_tool) = self.config.delegated_search.as_deref() {
+            all_tools.push(Box::new(crate::tools::DelegatedSearchTool::new(
+                dyn_clone::clone_box(self.llm.as_ref()),
+                &self.config,
+                provider_tool,
+            )));
+        }
 
         // Automatically inject Context Tools if store is available.
         //
@@ -1736,6 +1792,20 @@ fn refusal_text(error: &crate::llms::LlmError) -> String {
 fn rejects_forced_tool_choice(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     error.contains("tool_choice") || error.contains("forced function calling")
+}
+
+/// Whether a request failed because the backend refuses our function tools declared
+/// beside a provider-executed one.
+///
+/// A seat carrying `provider_executed_tools` sends both in a single array, which
+/// several backends reject outright — and the rejection takes down EVERY tool call
+/// that seat makes, so it reads as an agent that simply never proposes. Recognising
+/// it is what turns that silence into a cause a reader can act on: move the tool to
+/// the nested search-only call instead of declaring it alongside.
+fn rejects_mixed_tool_array(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("all search tools")
+        || (error.contains("multiple tools") && error.contains("supported"))
 }
 
 /// Run the injected [`SubmissionValidator`](crate::agents::SubmissionValidator) on
@@ -3361,6 +3431,24 @@ async fn react_loop(
         let completed = llm_client
             .chat_completion(agent_config, request_config)
             .await;
+        // Diagnosis, not control flow: this refusal is not retryable, but it is the
+        // one that takes every tool call a seat makes down with it, so it must not
+        // reach the log as an anonymous request failure.
+        if let Err(e) = &completed {
+            if !agent_config.provider_executed_tools.is_empty()
+                && rejects_mixed_tool_array(refusal_text(e).as_str())
+            {
+                warn!(
+                    agent_name = %agent_config.name,
+                    model = %agent_config.model_name,
+                    provider_executed_tools = ?agent_config.provider_executed_tools,
+                    error = %e,
+                    "backend refuses our tools declared beside a provider-executed one — \
+                     every tool call from this seat will fail. Use the nested search-only \
+                     call instead of declaring the tool alongside."
+                );
+            }
+        }
         let completed = match (completed, relaxed_retry) {
             (Err(e), Some(relaxed)) if rejects_forced_tool_choice(refusal_text(&e).as_str()) => {
                 warn!(
@@ -4419,6 +4507,32 @@ mod tests {
             raw,
             cleaned,
             output_tokens,
+        }
+    }
+
+    /// The refusal that takes every tool call from a seat with it. Recognising it
+    /// by wording is what turns an agent that never proposes into a named cause;
+    /// an unrelated failure must not be labelled with a fix that would not help.
+    #[test]
+    fn a_mixed_tool_array_refusal_is_told_apart_from_other_failures() {
+        for refused in [
+            "Multiple tools are supported only when they are all search tools",
+            "multiple tools are supported only when they are ALL SEARCH TOOLS",
+        ] {
+            assert!(
+                super::rejects_mixed_tool_array(refused),
+                "must recognise the refusal: {refused}"
+            );
+        }
+        for unrelated in [
+            "context length exceeded",
+            "tool_choice is not supported for this model",
+            "rate limit reached",
+        ] {
+            assert!(
+                !super::rejects_mixed_tool_array(unrelated),
+                "must not blame the tool array for: {unrelated}"
+            );
         }
     }
 
@@ -7896,11 +8010,19 @@ mod tests {
     }
 
     fn tool_names_for(round: u32, candidates: usize) -> Vec<String> {
-        let agent = super::ProposerEvaluatorAgent::new(
+        tool_names_for_config(
             AgentConfig {
                 name: "ALPHA".to_string(),
                 ..Default::default()
             },
+            round,
+            candidates,
+        )
+    }
+
+    fn tool_names_for_config(config: AgentConfig, round: u32, candidates: usize) -> Vec<String> {
+        let agent = super::ProposerEvaluatorAgent::new(
+            config,
             Box::new(CannedSummaryModel {
                 text: String::new(),
             }),
@@ -7926,6 +8048,99 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn an_agent_whose_own_tools_share_a_name_refuses_to_start() {
+        // Deduplicating would mean choosing which tool the operator meant, and
+        // the wrong choice is silent: the agent runs, offers the name, and
+        // calls something else behind it. Better to not start.
+        let colliding = super::ProposerEvaluatorAgent::new(
+            AgentConfig {
+                name: "COLLIDER".to_string(),
+                // Adds a tool named `search_web`…
+                delegated_search: Some("web_search".to_string()),
+                ..Default::default()
+            },
+            Box::new(CannedSummaryModel {
+                text: String::new(),
+            }),
+            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
+            // …and so does this one.
+            vec![Box::new(crate::tools::DelegatedSearchTool::new(
+                Box::new(CannedSummaryModel {
+                    text: String::new(),
+                }),
+                &AgentConfig::default(),
+                "web_search",
+            ))],
+            vec![],
+        );
+
+        let refusal = colliding
+            .validate_tool_names()
+            .expect_err("two tools of one name cannot both be declared");
+        let said = format!("{refusal}");
+        assert!(
+            said.contains(crate::tools::delegated_search::LOCAL_TOOL_NAME),
+            "the refusal must name the tool at fault: {said}"
+        );
+        assert!(
+            said.contains("COLLIDER"),
+            "and the agent it belongs to: {said}"
+        );
+    }
+
+    #[test]
+    fn an_agent_whose_tools_are_distinct_starts() {
+        let fine = super::ProposerEvaluatorAgent::new(
+            AgentConfig {
+                name: "FINE".to_string(),
+                delegated_search: Some("web_search".to_string()),
+                ..Default::default()
+            },
+            Box::new(CannedSummaryModel {
+                text: String::new(),
+            }),
+            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
+            vec![],
+            vec![],
+        );
+        fine.validate_tool_names()
+            .expect("one tool per name is the ordinary case");
+    }
+
+    #[test]
+    fn an_agent_configured_for_delegated_search_is_given_the_tool() {
+        // The setting existed, was documented, and was read by nothing: an agent
+        // whose backend refuses to take its search tool alongside ours was left
+        // with no way to search at all, which reads as configured-and-working.
+        let names = tool_names_for_config(
+            AgentConfig {
+                name: "SEARCHER".to_string(),
+                delegated_search: Some("web_search".to_string()),
+                ..Default::default()
+            },
+            1,
+            0,
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == crate::tools::delegated_search::LOCAL_TOOL_NAME),
+            "a configured search tool must reach the agent: {names:?}"
+        );
+    }
+
+    #[test]
+    fn an_agent_without_delegated_search_is_given_no_search_tool() {
+        let names = tool_names_for(1, 0);
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == crate::tools::delegated_search::LOCAL_TOOL_NAME),
+            "search is opt-in: {names:?}"
+        );
     }
 
     #[test]
@@ -8110,5 +8325,127 @@ mod tests {
         assert!(msg.contains("runs in constant time"));
         assert!(msg.contains("is provably optimal"));
         assert!(msg.contains("Candidate_B"));
+    }
+
+    /// Captures the tool schemas of every request, so a test can assert what
+    /// actually goes on the wire rather than what the assembly code looks like
+    /// it should produce.
+    #[derive(Clone, Debug, Default)]
+    struct ToolCapturingModel {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    #[async_trait]
+    impl AiModel for ToolCapturingModel {
+        async fn chat_completion(
+            &self,
+            _agent: &AgentConfig,
+            request_config: RequestConfig,
+        ) -> Result<ChatCompletionResult, LlmError> {
+            self.seen.lock().expect("lock").push(
+                request_config
+                    .tools
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| t.function.name.clone())
+                    .collect(),
+            );
+            CannedSummaryModel {
+                text: String::new(),
+            }
+            .chat_completion(
+                _agent,
+                RequestConfig {
+                    messages: vec![],
+                    tools: None,
+                    tool_choice: None,
+                    presence_penalty: None,
+                    service_tier: None,
+                },
+            )
+            .await
+        }
+    }
+
+    /// Present so the room's tools are injected; never actually called here.
+    #[derive(Debug)]
+    struct SilentUserToolHandler;
+
+    #[async_trait]
+    impl crate::agents::UserToolHandlerTrait for SilentUserToolHandler {
+        async fn handle_call(
+            &self,
+            _tool_name: &str,
+            _arguments_json: &str,
+            _round: u32,
+            _phase: crate::agents::DeliberationPhase,
+        ) -> String {
+            String::new()
+        }
+    }
+
+    /// A deliberating seat must never name one function twice.
+    ///
+    /// Corepunk23's shape, from the live fleet: `delegated_search` set, and
+    /// the two tools the front end exposes on a room. The provider answers
+    /// `Duplicate function declaration found` and every propose fails — not
+    /// only the searches — so the assertion is on the schemas that leave the
+    /// agent, which is the only place the whole set is visible at once.
+    #[tokio::test]
+    async fn a_propose_never_declares_one_function_twice() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = super::ProposerEvaluatorAgent::new(
+            AgentConfig {
+                name: "Corepunk23".to_string(),
+                delegated_search: Some("web_search".to_string()),
+                ..Default::default()
+            },
+            Box::new(ToolCapturingModel { seen: seen.clone() }),
+            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
+            vec![],
+            vec![],
+        );
+
+        let context = AgentContext {
+            // Round two with a store and candidates: the shape that injects
+            // every protocol tool, which round one does not.
+            round_number: 2,
+            total_rounds: 3,
+            store: Some(std::sync::Arc::new(EmptyStore)),
+            candidates: vec![crate::agents::CandidateProposal {
+                id: "Candidate_0".to_string(),
+                proposal: crate::agents::Proposal::default(),
+            }],
+            session_id: Some("room-be6f6448".to_string()),
+            user_tools: ["dm_user", "query_history"]
+                .iter()
+                .map(|name| crate::agents::UserToolDefinition {
+                    name: (*name).to_string(),
+                    description: "exposed by the front end".to_string(),
+                    parameters: None,
+                    strict: None,
+                })
+                .collect(),
+            user_tool_handler: Some(std::sync::Arc::new(SilentUserToolHandler)),
+            ..Default::default()
+        };
+
+        let _ = crate::agents::NsedAgent::propose(&agent, &context).await;
+
+        let requests = seen.lock().expect("lock").clone();
+        assert!(
+            !requests.is_empty(),
+            "the agent never reached the model, so nothing was measured"
+        );
+        for names in &requests {
+            let mut sorted = names.clone();
+            sorted.sort();
+            let mut unique = sorted.clone();
+            unique.dedup();
+            assert_eq!(
+                sorted, unique,
+                "a function is declared more than once: {sorted:?}"
+            );
+        }
     }
 }
