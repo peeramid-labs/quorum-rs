@@ -238,4 +238,34 @@ mod tests {
         assert!(parse_catalog_ids("not json").is_err());
         assert!(parse_catalog_ids(r#"{"no_data":1}"#).is_err());
     }
+
+    /// Health is read from the catalog only. A completion is a billed
+    /// request, and a fleet confirming its models on every tick paid a token
+    /// per seat per interval.
+    #[tokio::test]
+    async fn the_probe_never_sends_a_completion() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/models"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(r#"{"data":[{"id":"vendor/model-a"}]}"#),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let probe =
+            ModelAvailability::new(format!("{}/v1/models", server.uri()), PROVIDER.to_string());
+
+        probe.refresh().await.unwrap();
+        assert_eq!(
+            probe.is_available(PROVIDER, "vendor/model-a"),
+            Availability::Available
+        );
+        server.verify().await;
+    }
 }
