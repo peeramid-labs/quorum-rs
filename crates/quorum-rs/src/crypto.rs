@@ -87,6 +87,21 @@ impl AgentKeyPair {
     }
 }
 
+/// Resolve a configured `signing_key` reference to the signer it names.
+///
+/// Returns a signer rather than key material on purpose. `${VAR}`, `file:<path>`
+/// and a literal all name a *stored secret*, which this reads into a software
+/// Ed25519 signer — but a token, a TPM or a secure enclave never surrenders its
+/// private key, it signs on request. Handing back an [`AuditSigner`] is what lets
+/// such a backend be added as another arm here without changing any caller.
+///
+/// `None` when the reference resolves to nothing usable. The caller decides
+/// whether an agent without a signer may run; this does not invent one, because an
+/// agent signing under a key nobody expects is worse than one that will not start.
+pub fn signer_from_config_ref(raw: &str) -> Option<Arc<dyn AuditSigner>> {
+    AgentKeyPair::from_config_ref(raw).map(|kp| kp.as_audit_signer())
+}
+
 // ---------------------------------------------------------------------------
 // SigningHook
 // ---------------------------------------------------------------------------
@@ -106,14 +121,24 @@ impl AgentKeyPair {
 /// is passed through unchanged with a warning log.
 #[derive(Debug)]
 pub struct SigningHook {
-    keypair: AgentKeyPair,
+    signer: Arc<dyn AuditSigner>,
     agent_id: String,
 }
 
 impl SigningHook {
     /// Create a new signing hook for the given agent.
     pub fn new(keypair: AgentKeyPair, agent_id: String) -> Self {
-        Self { keypair, agent_id }
+        Self::with_signer(keypair.as_audit_signer(), agent_id)
+    }
+
+    /// Create a hook over any [`AuditSigner`].
+    ///
+    /// The hook needs a thing that signs, not a key it can read. A token, a TPM or
+    /// a secure enclave never surrenders its private key — it signs on request —
+    /// so taking the signer rather than the keypair is what lets those back the
+    /// same hook later without changing anything around it.
+    pub fn with_signer(signer: Arc<dyn AuditSigner>, agent_id: String) -> Self {
+        Self { signer, agent_id }
     }
 
     /// Extract the audit-relevant subject type from a NATS subject.
@@ -157,7 +182,7 @@ impl WorkerHook for SigningHook {
         };
 
         // Sign into an AuditEnvelope
-        let signer = self.keypair.as_audit_signer();
+        let signer = self.signer.clone();
         match AuditEnvelope::signed(value, subject_type, &self.agent_id, &*signer).await {
             Ok(envelope) => {
                 // Replace payload with the serialized envelope
@@ -229,6 +254,42 @@ mod tests {
     use super::*;
 
     // ---- AgentKeyPair ----
+
+    /// Signing rewrites a proposal into an envelope, and nothing on the receiving
+    /// side unwraps one — the orchestrator parses that subject straight into a
+    /// `Proposal`, which an envelope cannot satisfy. Installing this hook therefore
+    /// changes the wire contract, and must stay an explicit choice rather than
+    /// something a config key switches on. This test is the reason, kept executable.
+    #[tokio::test]
+    async fn signing_a_proposal_replaces_it_with_something_no_reader_parses() {
+        use crate::agents::Proposal;
+        use crate::workers::WorkerHook;
+
+        let hook = super::SigningHook::new(super::AgentKeyPair::generate(), "agent-a".into());
+        let proposal = serde_json::to_vec(&Proposal {
+            thought_process: "considered".into(),
+            content: "the answer".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut payload = proposal.clone();
+        hook.before_publish("nsed.job1.result.0.agent-a.propose", &mut payload)
+            .await
+            .unwrap();
+        assert_ne!(payload, proposal, "the payload is replaced by an envelope");
+        assert!(
+            serde_json::from_slice::<Proposal>(&payload).is_err(),
+            "an envelope does not parse as the Proposal the receiver expects"
+        );
+
+        // A control-plane subject is left alone, so this is scoped, not universal.
+        let mut heartbeat = proposal.clone();
+        hook.before_publish("sphera.agent.heartbeat.agent-a", &mut heartbeat)
+            .await
+            .unwrap();
+        assert_eq!(heartbeat, proposal, "non-audit subjects pass through");
+    }
 
     #[test]
     fn keypair_generate_produces_unique_keys() {

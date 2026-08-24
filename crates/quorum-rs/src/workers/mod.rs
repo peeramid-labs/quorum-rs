@@ -597,6 +597,11 @@ impl NatsNsedWorker {
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
             start_time: Instant::now(),
             status: None,
+            // NOT installed from config, deliberately. `SigningHook` replaces a
+            // proposal payload with an `AuditEnvelope`, and the receiver parses that
+            // subject straight into a `Proposal` — so switching signing on by config
+            // would drop every proposal the agent sends. Signing stays an explicit
+            // `with_signing` until something on the far side unwraps an envelope.
             hook: None,
             user_tool_factory: None,
             chat_agent: None,
@@ -2880,13 +2885,44 @@ async fn run_stage_pipeline(
     }
 }
 
+/// Build the signing hook a configured `signing_key` names, if any.
+///
+/// **Opt-in.** This is not installed from config, because [`crate::crypto::SigningHook`]
+/// replaces a proposal payload with an `AuditEnvelope` and the receiving side parses
+/// that subject straight into a `Proposal` — switching signing on by configuration
+/// would drop every proposal the agent sends. Pass the result to
+/// [`NatsNsedWorker::with_hook`] once something on the far side unwraps an envelope.
+///
+/// ```ignore
+/// if let Some(hook) = signing_hook_from(cfg.signing_key.as_deref(), &agent_id) {
+///     worker = worker.with_hook(hook);
+/// }
+/// ```
+#[cfg(feature = "audit")]
+pub fn signing_hook_from(signing_key: Option<&str>, agent_id: &str) -> Option<Arc<dyn WorkerHook>> {
+    let signer = crate::crypto::signer_from_config_ref(signing_key?)?;
+    Some(Arc::new(crate::crypto::SigningHook::with_signer(
+        signer,
+        agent_id.to_string(),
+    )))
+}
+
+/// Without the signing machinery a configured key names no hook.
+#[cfg(not(feature = "audit"))]
+pub fn signing_hook_from(
+    _signing_key: Option<&str>,
+    _agent_id: &str,
+) -> Option<Arc<dyn WorkerHook>> {
+    None
+}
+
 /// Derive the public half of a configured signing-key reference, hex-encoded.
 ///
 /// `None` when no key is configured, or when the reference does not resolve to a
 /// usable seed — an agent then reports no key rather than a stale or invented one.
 #[cfg(feature = "audit")]
 fn signing_pubkey_from(signing_key: Option<&str>) -> Option<String> {
-    crate::crypto::AgentKeyPair::from_config_ref(signing_key?).map(|kp| kp.public_key_hex())
+    crate::crypto::signer_from_config_ref(signing_key?).map(|s| hex::encode(s.public_key_bytes()))
 }
 
 /// Without the signing machinery there is no key to derive one from.
@@ -5493,6 +5529,28 @@ mod tests {
     // ===================================================================
     // Heartbeat status determination (pure logic)
     // ===================================================================
+
+    /// A configured key must actually sign. Announcing a derived identity while
+    /// leaving the payloads unsigned is the worse failure of the two: a reader sees
+    /// a key and reasonably infers something stands behind it.
+    #[test]
+    fn a_configured_signing_key_installs_the_hook_that_uses_it() {
+        let seed_hex = "33".repeat(32);
+        unsafe { std::env::set_var("SDK_TEST_HOOK_SEED", &seed_hex) };
+
+        assert!(
+            super::signing_hook_from(Some("${SDK_TEST_HOOK_SEED}"), "agent-a").is_some(),
+            "a resolvable key installs a signing hook"
+        );
+        assert!(
+            super::signing_hook_from(None, "agent-a").is_none(),
+            "no key configured installs nothing"
+        );
+        assert!(
+            super::signing_hook_from(Some("${SDK_TEST_HOOK_SEED_ABSENT}"), "agent-a").is_none(),
+            "an unresolvable reference installs nothing rather than a random identity"
+        );
+    }
 
     /// The key a heartbeat announces is derived from the configured reference, so
     /// what peers see follows the key that actually signs. An agent with no usable
