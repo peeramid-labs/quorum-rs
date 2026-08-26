@@ -60,25 +60,6 @@ pub fn advert_subject(subject_prefix: &str) -> String {
     format!("{subject_prefix}.project.advert")
 }
 
-/// The NATS subject + payload for a `project_advanced` signal carried in a
-/// `job_complete` verdict content — the "epic advanced, pull now" notification a
-/// worker republishes so clients holding the project sync. Subject:
-/// `<prefix>.project.<project_id>.advanced`, payload = the `{project_id, head}` object.
-/// `None` when the content carries no `project_advanced` (an ordinary completion).
-pub fn advanced_notification(
-    content: &serde_json::Value,
-    subject_prefix: &str,
-) -> Option<(String, Vec<u8>)> {
-    let adv = content.get("project_advanced")?;
-    let project_id = adv.get("project_id").and_then(|v| v.as_str())?;
-    if project_id.is_empty() {
-        return None;
-    }
-    let subject = format!("{subject_prefix}.project.{project_id}.advanced");
-    let payload = serde_json::to_vec(adv).ok()?;
-    Some((subject, payload))
-}
-
 /// The subject + payload announcing where a job's agreed answer can be fetched.
 ///
 /// Published on the job's own event tree — `{prefix}.{job}.result.event.consensus`
@@ -280,27 +261,6 @@ mod tests {
     #[test]
     fn advert_subject_is_stable() {
         assert_eq!(advert_subject("nsed"), "nsed.project.advert");
-    }
-
-    #[test]
-    fn advanced_notification_builds_subject_and_payload() {
-        let content = serde_json::json!({
-            "project_advanced": { "project_id": "root-sha", "head": "head-sha" }
-        });
-        let (subject, payload) = advanced_notification(&content, "nsed").unwrap();
-        assert_eq!(subject, "nsed.project.root-sha.advanced");
-        let back: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(back["head"], "head-sha");
-        assert_eq!(back["project_id"], "root-sha");
-        // Ordinary completion (no signal) / empty id → nothing to publish.
-        assert!(advanced_notification(&serde_json::json!({"note": "ok"}), "nsed").is_none());
-        assert!(
-            advanced_notification(
-                &serde_json::json!({"project_advanced": {"project_id": ""}}),
-                "nsed"
-            )
-            .is_none()
-        );
     }
 
     /// A caller knows its job id and nothing else, so the coordinates must arrive
