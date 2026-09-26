@@ -249,10 +249,10 @@ mod tests {
             PROVIDER.to_string(),
             Some("sk-probe".to_string()),
         );
-        probe
-            .refresh()
-            .await
-            .expect("the key must reach the catalog");
+        assert!(
+            probe.refresh().await.is_ok(),
+            "the key must reach the catalog"
+        );
 
         // And a probe with no key still gets the unauthenticated answer,
         // so providers that need none are unaffected.
