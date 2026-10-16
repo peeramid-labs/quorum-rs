@@ -2615,6 +2615,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noolog-feed"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "noolog-files"
 version = "0.1.0"
 dependencies = [
