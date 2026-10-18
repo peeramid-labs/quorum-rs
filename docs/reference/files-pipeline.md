@@ -24,8 +24,8 @@ sequenceDiagram
 | `received_subject(owner)` | `files.received.<owner>`; producers' NATS credentials grant only their own operator |
 | `step_subject(step)` | `files.step.<step>`; `COMMIT` (`commit`) is always the last step |
 | `ensure(js, inbox_max_bytes)` | creates the inbox and stream if missing |
-| `stage(js, owner, reader, meta)` | puts the bytes, announces a `Staged`; returns the upload id |
-| `Staged` | `upload_id`, `owner` (filled by the node), `meta`, `encryption`, `plan`, `derived`, `notes` |
+| `stage(js, owner, reader, meta, job)` | puts the bytes, announces a `Staged`; returns the upload id |
+| `Staged` | `upload_id`, `owner` (filled by the node), `meta`, `encryption`, `plan`, `derived`, `notes`, `job` |
 | `Staged::advance(js)` | drops the step just done, publishes to the next |
 | `open(js, staged)` | the staged bytes behind `Verified`, which fails with `InvalidData` at the end unless length and SHA-256 match |
 | `discard(js, staged)` | deletes the source and derived objects; idempotent |
@@ -35,3 +35,26 @@ Messages carry ids and metadata, never bytes. Staged objects are plaintext
 (`Encryption::None`) until steps run in attested enclaves with released keys;
 the inbox is readable by every producer until per-operator NATS tenancy.
 
+## Jobs
+
+An upload may carry a `JobRequest`, a deliberation to run on the file once
+stored, under the uploader's identity and budget:
+
+| Field | Meaning |
+|---|---|
+| `policy` | `quorum_rs::scheduling::PolicyConfig` |
+| `query` | the task for the agents |
+| `variables` | passed to the seats |
+| `grant` | `JobGrant { public_key, expires_at, signature }` |
+
+The grant is the uploader's nkey user key signature (lowercase hex, as
+orchestrator challenges are signed) over `noolog-files-job-v1\n` and the JSON
+of `owner`, `digest`, `policy_id`, `query`, `variables`, `expires_at`. It is a
+signature, not a bearer token, because staged messages are readable by every
+producer: a stolen grant only runs the job it names, before it expires.
+
+```rust
+let job = JobRequest::new(policy, query, variables).sign(&key, owner, &digest, expires_at)?;
+pipeline::stage(&js, owner, &mut reader, &meta, Some(job)).await?;
+job.verify(owner, &digest, now)?; // whoever runs it
+```

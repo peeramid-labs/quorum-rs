@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 /// Defines the operational boundaries for a deliberation: timeouts, token limits,
 /// and per-agent response deadlines. Agents receive this to configure their
 /// LLM calls and timeout behavior.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PolicySla {
     /// Total job timeout in seconds. The BudgetManager uses this as the
     /// wall-clock envelope for the entire deliberation and divides it
@@ -62,7 +62,7 @@ pub enum PolicyMode {
 /// Content-addressable deliberation policy.
 /// Defines SLA, rounds, convergence, roles/agents, capabilities, and discovery tags.
 /// `policy_id = sha256(canonical JSON)` — same config produces the same hash.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct PolicyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<String>>,
@@ -163,7 +163,7 @@ impl PolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct RoleConfig {
     pub role: String,
     #[serde(default = "default_role_count")]
@@ -181,7 +181,7 @@ pub struct RoleConfig {
     pub moderator: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ContextRef {
     pub name: String,
     pub path: String,
