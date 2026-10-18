@@ -13,6 +13,8 @@ sequenceDiagram
     A->>Q: Staged on files.received.<owner>
     Q->>N: admit: owner from subject, plan steps
     N->>Q: files.step.<step> ... files.step.commit
+    I->>N: open(): bytes re-hashed against the digest
+    N->>I: discard()
 ```
 
 | Item | Meaning |
@@ -25,6 +27,8 @@ sequenceDiagram
 | `stage(js, owner, reader, meta)` | puts the bytes, announces a `Staged`; returns the upload id |
 | `Staged` | `upload_id`, `owner` (filled by the node), `meta`, `encryption`, `plan`, `derived`, `notes` |
 | `Staged::advance(js)` | drops the step just done, publishes to the next |
+| `open(js, staged)` | the staged bytes behind `Verified`, which fails with `InvalidData` at the end unless length and SHA-256 match |
+| `discard(js, staged)` | deletes the source and derived objects; idempotent |
 | `derived_name(upload_id, name)` | inbox name of a derived object |
 
 Messages carry ids and metadata, never bytes. Staged objects are plaintext
