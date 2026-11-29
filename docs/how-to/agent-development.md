@@ -217,6 +217,11 @@ Set `NSED_ENV=local` (or `dev` / `development`) to flip the
 default to `http://localhost:8080`; pass `--url` to override
 explicitly.
 
+Set `QUORUM_SIMULATE_PROVIDERS=1` to run the whole fleet on the simulated provider: every
+provider in the loaded config becomes `simulated` (400 ms latency unless it sets one), while
+agent names, ids and prices stay as configured. Use it for a test deployment that must not
+call a model or spend credits.
+
 Then point the agent process at `~/.nsed/agent.creds` via `NATS_CREDS` (or via [`NatsAuth::creds_file`](../../crates/quorum-rs/src/nats_utils.rs)).
 
 ### Option B: embed the SDK helper
