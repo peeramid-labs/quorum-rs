@@ -1,0 +1,236 @@
+//! Timers set by workflow steps, against a real JetStream with message schedules (NATS 2.12+).
+
+mod support;
+
+use std::time::Duration;
+
+use async_nats::jetstream;
+use chrono::{DateTime, SubsecRound, Utc};
+use nats_durable::{Checkpoints, Error, State, Timers, Wake, WakeReader};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Nap {
+    naps: u32,
+}
+
+impl State for Nap {
+    const NAME: &'static str = "naps";
+    const VERSION: u32 = 1;
+}
+
+struct Fixture {
+    js: jetstream::Context,
+    store: Checkpoints<Nap>,
+    timers: Timers,
+    reader: WakeReader,
+}
+
+impl Fixture {
+    async fn new(tag: &str) -> Option<Self> {
+        let js = support::context().await?;
+        let store = Checkpoints::open_in(&js, &support::unique(tag))
+            .await
+            .unwrap();
+        let timers = store.timers().await.unwrap().clone();
+        let reader = timers.reader("workers").await.unwrap();
+        Some(Self {
+            js,
+            store,
+            timers,
+            reader,
+        })
+    }
+
+    async fn due_within(&self, wait: Duration) -> Vec<Wake> {
+        let until = tokio::time::Instant::now() + wait;
+        let mut woken = Vec::new();
+        while tokio::time::Instant::now() < until {
+            for due in self.reader.next_batch(10).await.unwrap() {
+                due.ack().await.unwrap();
+                woken.push(due.wake);
+            }
+        }
+        woken
+    }
+
+    async fn drop(self) {
+        let name = self.store.audit().name().to_string();
+        support::drop_bucket(&self.js, &format!("DURABLE_{name}")).await;
+        for suffix in ["AUDIT", "TIMERS"] {
+            support::drop_stream(&self.js, &format!("DURABLE_{name}_{suffix}")).await;
+        }
+    }
+}
+
+fn in_secs(secs: i64) -> DateTime<Utc> {
+    (Utc::now() + chrono::Duration::seconds(secs)).trunc_subsecs(0)
+}
+
+#[tokio::test]
+async fn a_timer_set_by_a_step_is_held_until_due_then_delivered_once() {
+    let Some(fx) = Fixture::new("fire").await else {
+        return;
+    };
+    let at = in_secs(2);
+    let wf = fx
+        .store
+        .start("room-1", Nap { naps: 0 })
+        .wake_at("deadline", at)
+        .await
+        .unwrap();
+    assert_eq!(wf.timers().get("deadline"), Some(&at));
+    assert_eq!(fx.timers.pending().await.unwrap(), 1);
+    assert!(fx.reader.next_batch(10).await.unwrap().is_empty());
+
+    let woken = fx.due_within(Duration::from_secs(5)).await;
+    assert_eq!(
+        woken,
+        vec![Wake {
+            workflow: "room-1".into(),
+            timer: "deadline".into(),
+            at,
+        }]
+    );
+    assert_eq!(fx.timers.pending().await.unwrap(), 0);
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_wake_is_taken_once_its_handling_step_is_stored() {
+    let Some(fx) = Fixture::new("once").await else {
+        return;
+    };
+    let at = in_secs(1);
+    fx.store
+        .start("room-2", Nap { naps: 0 })
+        .wake_at("nudge", at)
+        .await
+        .unwrap();
+    let wake = fx.due_within(Duration::from_secs(4)).await.remove(0);
+
+    let mut first = fx.store.wake(&wake).await.unwrap().unwrap();
+    assert!(first.timers().is_empty());
+    let mut again = fx.store.wake(&wake).await.unwrap().unwrap();
+    first.state.naps += 1;
+    first.advance().emit_state("napped").await.unwrap();
+
+    assert!(fx.store.wake(&wake).await.unwrap().is_none());
+    again.state.naps += 1;
+    assert!(matches!(again.advance().await, Err(Error::Conflict)));
+    assert_eq!(
+        fx.store.load("room-2").await.unwrap().unwrap().state,
+        Nap { naps: 1 }
+    );
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn setting_a_timer_again_moves_it_and_the_old_time_is_not_taken() {
+    let Some(fx) = Fixture::new("move").await else {
+        return;
+    };
+    let later = in_secs(600);
+    let mut wf = fx
+        .store
+        .start("room-3", Nap { naps: 0 })
+        .wake_at("nudge", later)
+        .await
+        .unwrap();
+    let sooner = in_secs(2);
+    wf.advance().wake_at("nudge", sooner).await.unwrap();
+    assert_eq!(fx.timers.pending().await.unwrap(), 1);
+    let woken = fx.due_within(Duration::from_secs(5)).await;
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].at, sooner);
+    let stale = Wake {
+        at: later,
+        ..woken[0].clone()
+    };
+    assert!(fx.store.wake(&stale).await.unwrap().is_none());
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn cancelled_and_finished_timers_never_fire_and_other_workflows_keep_theirs() {
+    let Some(fx) = Fixture::new("cancel").await else {
+        return;
+    };
+    let a = fx
+        .store
+        .start("a", Nap { naps: 0 })
+        .wake_at("one", in_secs(2))
+        .wake_at("two", in_secs(2))
+        .await
+        .unwrap();
+    fx.store
+        .start("a.b", Nap { naps: 0 })
+        .wake_at("one", in_secs(2))
+        .await
+        .unwrap();
+    let mut c = fx
+        .store
+        .start("c", Nap { naps: 0 })
+        .wake_at("one", in_secs(2))
+        .await
+        .unwrap();
+    a.finish().await.unwrap();
+    c.advance().cancel_wake("one").await.unwrap();
+    assert!(c.timers().is_empty());
+
+    let woken = fx.due_within(Duration::from_secs(5)).await;
+    assert_eq!(
+        woken
+            .iter()
+            .map(|w| (w.workflow.as_str(), w.timer.as_str()))
+            .collect::<Vec<_>>(),
+        [("a.b", "one")]
+    );
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_timer_whose_step_was_stored_but_not_scheduled_is_scheduled_by_resume() {
+    let Some(fx) = Fixture::new("crash").await else {
+        return;
+    };
+    let at = in_secs(2);
+    let body = serde_json::json!({
+        "v": 1,
+        "state": { "naps": 0 },
+        "timers": [{ "set": { "timer": "deadline", "at": at } }],
+        "armed": { "deadline": at },
+    });
+    let kv = fx
+        .js
+        .get_key_value(format!("DURABLE_{}", fx.store.audit().name()))
+        .await
+        .unwrap();
+    kv.put("room-4", serde_json::to_vec(&body).unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(fx.timers.pending().await.unwrap(), 0);
+
+    fx.store.resume("room-4").await.unwrap().unwrap();
+    assert_eq!(fx.timers.pending().await.unwrap(), 1);
+    let woken = fx.due_within(Duration::from_secs(5)).await;
+    assert_eq!(woken.len(), 1);
+    assert!(fx.store.wake(&woken[0]).await.unwrap().is_some());
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_step_with_a_bad_timer_name_writes_nothing() {
+    let Some(fx) = Fixture::new("badname").await else {
+        return;
+    };
+    let mut wf = fx.store.start("room-5", Nap { naps: 0 }).await.unwrap();
+    let before = wf.revision();
+    assert!(matches!(
+        wf.advance().wake_at("a.b", in_secs(60)).await,
+        Err(Error::Id(_))
+    ));
+    assert_eq!(wf.revision(), before);
+    assert_eq!(fx.timers.pending().await.unwrap(), 0);
+    fx.drop().await;
+}
