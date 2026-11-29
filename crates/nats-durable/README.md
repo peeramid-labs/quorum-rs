@@ -14,6 +14,18 @@ flowchart LR
     S -->|insert, commit, ack| P[(Postgres durable_events)]
 ```
 
+## Why nats-durable
+
+- **Checkpoints, not replay**: no determinism rules; schema versioned via `State::migrate`.
+- **O(1) state**: one KV entry per active workflow.
+- **No extra server**: library over JetStream.
+- **Compare-and-set + in-entry outbox**: events and timers commit with state.
+- **Durable timers**: JetStream schedules; no worker held.
+- **History as stream**: sinks never block execution.
+
+Not included: replay, work routing, payloads over the NATS limit (1 MB default), exactly-once
+external effects (use `idempotency_key`).
+
 ## Checkpoints
 
 `Checkpoints<T>` stores the latest state of each workflow of `T` in the KV bucket
