@@ -304,7 +304,33 @@ pub fn load_config(config_path: &Path) -> anyhow::Result<AgentFleetConfig> {
         tracing::debug!(path = %overlay_path.display(), "No overlay config found, using defaults only");
     }
 
+    if simulate_requested(std::env::var(SIMULATE_PROVIDERS).ok().as_deref()) {
+        simulate_providers(&mut config);
+    }
     Ok(config)
+}
+
+/// The environment variable that turns every provider into the simulated one, so a whole
+/// roster runs without calling a model or spending a credit (a test deployment, a demo).
+pub const SIMULATE_PROVIDERS: &str = "QUORUM_SIMULATE_PROVIDERS";
+
+/// Latency a simulated provider answers with when the provider set none.
+pub const SIMULATED_LATENCY_MS: u64 = 400;
+
+/// Whether `value` of [`SIMULATE_PROVIDERS`] asks for simulation: `1`, `true` or `yes`.
+pub fn simulate_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Make every provider of `config` simulated, keeping the agents, their ids and prices.
+pub fn simulate_providers(config: &mut AgentFleetConfig) {
+    for (id, provider) in &mut config.providers {
+        tracing::warn!(provider = %id, was = %provider.provider_type, "provider simulated");
+        provider.provider_type = "simulated".into();
+        if provider.latency_ms == 0 {
+            provider.latency_ms = SIMULATED_LATENCY_MS;
+        }
+    }
 }
 
 /// Merge a [`ModelDef`] into an [`AgentConfig`].
@@ -690,6 +716,46 @@ pub fn derive_orch_id(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn simulation_is_asked_for_only_by_a_yes() {
+        for yes in ["1", "true", "TRUE", " yes "] {
+            assert!(simulate_requested(Some(yes)), "{yes}");
+        }
+        for no in [None, Some(""), Some("0"), Some("false"), Some("off")] {
+            assert!(!simulate_requested(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_simulated_fleet_keeps_its_agents_and_calls_no_model() {
+        let mut config: AgentFleetConfig = serde_yaml::from_str(
+            r#"
+providers:
+  openrouter:
+    type: openai
+    base_url: "https://openrouter.ai/api/v1"
+    api_key: "sk-real"
+  slow:
+    type: simulated
+    latency_ms: 1200
+agents:
+  - name: CortexA
+    provider_id: openrouter
+    model_name: "some/model"
+"#,
+        )
+        .unwrap();
+        simulate_providers(&mut config);
+        assert_eq!(config.providers["openrouter"].provider_type, "simulated");
+        assert_eq!(
+            config.providers["openrouter"].latency_ms,
+            SIMULATED_LATENCY_MS
+        );
+        assert_eq!(config.providers["slow"].latency_ms, 1200);
+        assert_eq!(config.agents.len(), 1);
+        assert_eq!(config.agents[0].name, "CortexA");
+        assert_eq!(config.agents[0].provider_id, "openrouter");
+    }
 
     #[test]
     fn an_overlay_sets_the_endpoint_rate_limits_and_leaves_the_rest() {
