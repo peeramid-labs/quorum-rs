@@ -1,0 +1,36 @@
+[package]
+name = "nats-durable"
+version = "0.1.0"
+# Literal, not inherited (lints included): nsed-orchestrator uses quorum-rs crates by path
+# through its submodule, and inherited fields would resolve against its root.
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/peeramid-labs/quorum-rs"
+rust-version = "1.85"
+authors = ["Peeramid Labs"]
+description = "Durable workflow state on NATS JetStream: one compare-and-set checkpoint per workflow, an audit stream, and a one-way Postgres sink"
+
+[features]
+default = []
+postgres = ["dep:sqlx"]
+
+[dependencies]
+async-nats = "0.47.0"
+bytes = "1"
+chrono = { version = "0.4.38", default-features = false, features = ["clock", "std", "serde"] }
+futures = "0.3.31"
+serde = { version = "1.0.203", features = ["derive"] }
+serde_json = "1.0.117"
+thiserror = "2"
+tokio = { version = "1.44", features = ["sync", "time"] }
+tracing = "0.1.40"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono", "macros"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

@@ -1,0 +1,31 @@
+/// Why a durable operation did not happen.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// `start` found the workflow already running.
+    #[error("the workflow already exists")]
+    Exists,
+    /// `advance` was given a revision that is no longer the current one: another writer
+    /// moved the workflow on, or it finished.
+    #[error("the workflow moved on since that revision")]
+    Conflict,
+    /// A stored state has a version this code cannot read or migrate.
+    #[error("state version {0} cannot be read")]
+    Version(u32),
+    /// A workflow id or store name outside the characters a key or subject may hold.
+    #[error("{0:?} is not a valid name")]
+    Id(String),
+    /// A state or event that did not encode or decode.
+    #[error("encoding: {0}")]
+    Encoding(#[from] serde_json::Error),
+    /// The broker refused or failed the request.
+    #[error("nats: {0}")]
+    Nats(String),
+    /// The sink's database failed the write.
+    #[cfg(feature = "postgres")]
+    #[error("postgres: {0}")]
+    Postgres(#[from] sqlx::Error),
+}
+
+pub(crate) fn nats(e: impl std::fmt::Display) -> Error {
+    Error::Nats(e.to_string())
+}
