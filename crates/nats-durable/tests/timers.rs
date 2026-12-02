@@ -329,3 +329,19 @@ async fn taking_a_due_wake_does_not_fire_that_timer_again() {
     assert!(fx.due_within(Duration::from_secs(1)).await.is_empty());
     fx.drop().await;
 }
+
+#[tokio::test]
+async fn a_wake_for_a_finished_workflow_is_none() {
+    let Some(fx) = Fixture::new("finishedwake").await else {
+        return;
+    };
+    let wf = fx.store.start("room-7", Nap { naps: 0 }).await.unwrap();
+    wf.finish().await.unwrap();
+    let wake = Wake {
+        workflow: "room-7".into(),
+        timer: "t".into(),
+        at: in_secs(0),
+    };
+    assert!(fx.store.wake(&wake).await.unwrap().is_none());
+    fx.drop().await;
+}

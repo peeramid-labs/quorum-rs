@@ -42,6 +42,7 @@ struct Fixture {
     store: Checkpoints<Counter>,
     js: jetstream::Context,
     bucket: String,
+    namespace: String,
 }
 
 impl Fixture {
@@ -53,6 +54,7 @@ impl Fixture {
             store,
             js,
             bucket: format!("DURABLE_{name}_counter"),
+            namespace: name,
         })
     }
 
@@ -88,6 +90,7 @@ async fn a_workflow_starts_once_and_a_handle_taken_over_writes_nothing() {
         return;
     };
     let mut first = fx.store.start("wf-1", counter(1)).await.unwrap();
+    assert_eq!(first.id(), "wf-1");
     assert!(matches!(
         fx.store.start("wf-1", counter(1)).await,
         Err(Error::Exists)
@@ -351,5 +354,60 @@ async fn lifecycle_kinds_and_domain_kinds_go_out_under_their_names() {
             .collect::<Vec<_>>(),
         ["started", "advanced", "hypothesis_rejected", "finished"]
     );
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn an_older_state_version_is_migrated_on_resume_and_then_writable() {
+    let Some(fx) = Fixture::new("migrateresume").await else {
+        return;
+    };
+    let rev = fx
+        .written_unpublished("wf-15", r#"{"v":1,"state":{"step":7}}"#)
+        .await;
+    let mut wf = fx.store.resume("wf-15").await.unwrap().unwrap();
+    assert_eq!(wf.revision(), rev);
+    assert_eq!(&wf.state, &counter(7));
+    wf.state.step = 8;
+    wf.advance().emit_state("advanced").await.unwrap();
+    assert_eq!(
+        fx.store.load("wf-15").await.unwrap().unwrap().state,
+        counter(8)
+    );
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn opening_the_same_store_again_shares_its_bucket() {
+    let Some(fx) = Fixture::new("reopen").await else {
+        return;
+    };
+    let again = Checkpoints::<Counter>::open_in(&fx.js, &fx.namespace)
+        .await
+        .unwrap();
+    let wf = again.start("wf-16", counter(1)).await.unwrap();
+    assert_eq!(
+        fx.store.load("wf-16").await.unwrap().unwrap().state,
+        counter(1)
+    );
+    assert_eq!(fx.store.stored().await.unwrap(), 1);
+    drop(wf);
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_nats_failure_is_reported_when_the_bucket_is_lost() {
+    let Some(fx) = Fixture::new("bucketlost").await else {
+        return;
+    };
+    let mut wf = fx.store.start("wf-17", counter(1)).await.unwrap();
+    support::drop_bucket(&fx.js, &fx.bucket).await;
+
+    assert!(matches!(
+        fx.store.start("wf-18", counter(1)).await,
+        Err(Error::Nats(_))
+    ));
+    wf.state.step = 2;
+    assert!(matches!(wf.advance().await, Err(Error::Nats(_))));
     fx.drop().await;
 }
