@@ -100,6 +100,30 @@ impl Timers {
         Ok(())
     }
 
+    /// Deliver the wake-up of `timer` for `workflow` now: its time has passed, and a schedule
+    /// for a past moment would never fire. The wake subject keeps one message, so a wake-up
+    /// still waiting there is replaced, not doubled.
+    pub(crate) async fn fire(
+        &self,
+        workflow: &str,
+        timer: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        let (_, target) = self.subjects(workflow, timer)?;
+        let wake = Wake {
+            workflow: workflow.to_string(),
+            timer: timer.to_string(),
+            at,
+        };
+        self.js
+            .publish(target, serde_json::to_vec(&wake)?.into())
+            .await
+            .map_err(nats)?
+            .await
+            .map_err(nats)?;
+        Ok(())
+    }
+
     /// Drop `timer` of `workflow` if it has not fired.
     pub(crate) async fn cancel(&self, workflow: &str, timer: &str) -> Result<(), Error> {
         let (schedule, _) = self.subjects(workflow, timer)?;

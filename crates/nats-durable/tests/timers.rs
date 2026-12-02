@@ -234,3 +234,98 @@ async fn a_step_with_a_bad_timer_name_writes_nothing() {
     assert_eq!(fx.timers.pending().await.unwrap(), 0);
     fx.drop().await;
 }
+
+#[tokio::test]
+async fn a_fired_and_handled_timer_is_not_re_scheduled_by_resume_or_wake() {
+    let Some(fx) = Fixture::new("norearm").await else {
+        return;
+    };
+    let at = in_secs(1);
+    fx.store
+        .start("room-6", Nap { naps: 0 })
+        .wake_at("nudge", at)
+        .await
+        .unwrap();
+    let wake = fx.due_within(Duration::from_secs(4)).await.remove(0);
+
+    let mut wf = fx.store.wake(&wake).await.unwrap().unwrap();
+    assert!(wf.timers().is_empty());
+    wf.state.naps += 1;
+    wf.advance().emit_state("napped").await.unwrap();
+
+    fx.store.resume("room-6").await.unwrap().unwrap();
+    assert_eq!(fx.timers.pending().await.unwrap(), 0);
+    assert!(fx.reader.next_batch(10).await.unwrap().is_empty());
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_timer_set_for_a_moment_already_past_wakes_the_workflow_now() {
+    let Some(fx) = Fixture::new("overdue").await else {
+        return;
+    };
+    let at = in_secs(-5);
+    fx.store
+        .start("room-o1", Nap { naps: 0 })
+        .wake_at("t", at)
+        .await
+        .unwrap();
+    let woken = fx.due_within(Duration::from_secs(2)).await;
+    assert_eq!(
+        woken,
+        vec![Wake {
+            workflow: "room-o1".into(),
+            timer: "t".into(),
+            at,
+        }]
+    );
+    assert!(fx.store.wake(&woken[0]).await.unwrap().is_some());
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn resume_fires_an_overdue_timer_whose_schedule_was_never_written() {
+    let Some(fx) = Fixture::new("lostsched").await else {
+        return;
+    };
+    let at = in_secs(1);
+    fx.store
+        .start("room-o2", Nap { naps: 0 })
+        .wake_at("t", at)
+        .await
+        .unwrap();
+    let stream = fx
+        .js
+        .get_stream(format!("DURABLE_{}_TIMERS", fx.store.audit().name()))
+        .await
+        .unwrap();
+    stream
+        .purge()
+        .filter(format!("durable.{}.timers.>", fx.store.audit().name()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(fx.due_within(Duration::from_millis(600)).await.is_empty());
+
+    fx.store.resume("room-o2").await.unwrap().unwrap();
+    let woken = fx.due_within(Duration::from_secs(2)).await;
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].at, at);
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn taking_a_due_wake_does_not_fire_that_timer_again() {
+    let Some(fx) = Fixture::new("noecho").await else {
+        return;
+    };
+    fx.store
+        .start("room-o3", Nap { naps: 0 })
+        .wake_at("t", in_secs(1))
+        .await
+        .unwrap();
+    let wake = fx.due_within(Duration::from_secs(4)).await.remove(0);
+    assert!(fx.store.wake(&wake).await.unwrap().is_some());
+    assert!(fx.due_within(Duration::from_secs(1)).await.is_empty());
+    fx.drop().await;
+}
