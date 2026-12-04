@@ -17,6 +17,10 @@ pub enum Error {
     /// A state or event that did not encode or decode.
     #[error("encoding: {0}")]
     Encoding(#[from] serde_json::Error),
+    #[error("history {0} is outside 1 to 64")]
+    HistoryRange(i64),
+    #[error("the bucket keeps {kept} checkpoints per workflow, not {requested}")]
+    HistoryMismatch { requested: i64, kept: i64 },
     /// The broker refused or failed the request.
     #[error("nats: {message}")]
     Nats {

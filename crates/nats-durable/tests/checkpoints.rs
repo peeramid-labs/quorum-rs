@@ -411,3 +411,43 @@ async fn a_nats_failure_is_reported_when_the_bucket_is_lost() {
     assert!(matches!(wf.advance().await, Err(Error::Nats { .. })));
     fx.drop().await;
 }
+
+#[tokio::test]
+async fn history_and_load_revision_read_past_checkpoints() {
+    let Some(js) = support::context().await else {
+        return;
+    };
+    let name = support::unique("history");
+    let store = Checkpoints::<Counter>::open_in_with_history(&js, &name, 5)
+        .await
+        .unwrap();
+    assert_eq!(store.keeps(), 5);
+    let mut wf = store.start("wf-h", counter(0)).await.unwrap();
+    let first = wf.revision();
+    for step in 1..=3 {
+        wf.state.step = step;
+        wf.advance().await.unwrap();
+    }
+    let last = wf.revision();
+
+    let all = store.history("wf-h").await.unwrap();
+    assert_eq!(
+        all.iter().map(|c| c.state.step).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(all[0].revision, first);
+    assert_eq!(all[3].revision, last);
+    assert_eq!(
+        store
+            .load_revision("wf-h", all[1].revision)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        counter(1)
+    );
+    assert!(store.load_revision("wf-h", 99_999).await.unwrap().is_none());
+
+    support::drop_bucket(&js, &format!("DURABLE_{}", store.audit().name())).await;
+    support::drop_stream(&js, &format!("DURABLE_{}_AUDIT", store.audit().name())).await;
+}
