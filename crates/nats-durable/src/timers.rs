@@ -5,6 +5,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::ReaderOptions;
 use crate::error::nats;
 use crate::{Error, names};
 
@@ -36,6 +37,22 @@ impl Due {
     /// Handled; the wake-up leaves the stream.
     pub async fn ack(&self) -> Result<(), Error> {
         self.message.ack().await.map_err(nats)
+    }
+
+    /// Hand this wake-up back for redelivery, optionally after `delay`.
+    pub async fn nak(&self, delay: Option<Duration>) -> Result<(), Error> {
+        self.message
+            .ack_with(jetstream::AckKind::Nak(delay))
+            .await
+            .map_err(nats)
+    }
+
+    /// Stop the broker from redelivering this wake-up without acknowledging it.
+    pub async fn term(&self) -> Result<(), Error> {
+        self.message
+            .ack_with(jetstream::AckKind::Term)
+            .await
+            .map_err(nats)
     }
 }
 
@@ -153,20 +170,43 @@ impl Timers {
 
     /// A durable reader named `name` of the wake-ups that came due.
     pub async fn reader(&self, name: &str) -> Result<WakeReader, Error> {
+        self.open_reader(name, None).await
+    }
+
+    /// A durable reader named `name` with explicit backpressure and redelivery options; a
+    /// reader of that name that already exists is updated to them. [`Self::reader`] leaves an
+    /// existing reader's options as they are.
+    pub async fn reader_with(
+        &self,
+        name: &str,
+        options: &ReaderOptions,
+    ) -> Result<WakeReader, Error> {
+        self.open_reader(name, Some(options)).await
+    }
+
+    async fn open_reader(
+        &self,
+        name: &str,
+        options: Option<&ReaderOptions>,
+    ) -> Result<WakeReader, Error> {
         let durable = names::store(name)?.to_string();
         let stream = self.js.get_stream(&self.stream).await.map_err(nats)?;
-        let consumer = stream
-            .get_or_create_consumer(
-                &durable,
-                consumer::pull::Config {
-                    durable_name: Some(durable.clone()),
-                    filter_subject: format!("durable.{}.wake.>", self.name),
-                    ack_policy: consumer::AckPolicy::Explicit,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(nats)?;
+        let mut config = consumer::pull::Config {
+            durable_name: Some(durable.clone()),
+            filter_subject: format!("durable.{}.wake.>", self.name),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ..Default::default()
+        };
+        let consumer = match options {
+            Some(options) => {
+                options.apply(&mut config);
+                stream.create_consumer(config).await.map_err(nats)?
+            }
+            None => stream
+                .get_or_create_consumer(&durable, config)
+                .await
+                .map_err(nats)?,
+        };
         Ok(WakeReader { consumer })
     }
 
@@ -189,14 +229,21 @@ impl Timers {
 impl WakeReader {
     /// Up to `max` due wake-ups not yet acknowledged; fewer, or none, after a short wait.
     pub async fn next_batch(&self, max: usize) -> Result<Vec<Due>, Error> {
-        let mut messages = self
-            .consumer
-            .fetch()
-            .max_messages(max)
-            .expires(WAIT)
-            .messages()
-            .await
-            .map_err(nats)?;
+        self.next_batch_with(max, WAIT, None).await
+    }
+
+    /// Up to `max` due wake-ups, waiting up to `expires`, and at most `max_bytes` of payload.
+    pub async fn next_batch_with(
+        &self,
+        max: usize,
+        expires: Duration,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<Due>, Error> {
+        let mut fetch = self.consumer.fetch().max_messages(max).expires(expires);
+        if let Some(bytes) = max_bytes {
+            fetch = fetch.max_bytes(bytes);
+        }
+        let mut messages = fetch.messages().await.map_err(nats)?;
         let mut out = Vec::new();
         while let Some(message) = messages.next().await {
             let message = message.map_err(nats)?;
