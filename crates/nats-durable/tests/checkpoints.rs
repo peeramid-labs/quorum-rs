@@ -405,9 +405,9 @@ async fn a_nats_failure_is_reported_when_the_bucket_is_lost() {
 
     assert!(matches!(
         fx.store.start("wf-18", counter(1)).await,
-        Err(Error::Nats(_))
+        Err(Error::Nats { .. })
     ));
     wf.state.step = 2;
-    assert!(matches!(wf.advance().await, Err(Error::Nats(_))));
+    assert!(matches!(wf.advance().await, Err(Error::Nats { .. })));
     fx.drop().await;
 }

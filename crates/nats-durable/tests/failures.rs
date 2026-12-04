@@ -93,18 +93,18 @@ async fn a_failed_publish_is_reported_when_the_audit_stream_is_lost() {
     wf.state.n = 1;
     assert!(matches!(
         wf.advance().emit("advanced", &0u8).await,
-        Err(Error::Nats(_))
+        Err(Error::Nats { .. })
     ));
     assert!(matches!(
         wf.finish().emit("finished", &0u8).await,
-        Err(Error::Nats(_))
+        Err(Error::Nats { .. })
     ));
     assert!(matches!(
         store
             .start("wf-3", Plain { n: 0 })
             .emit("started", &0u8)
             .await,
-        Err(Error::Nats(_))
+        Err(Error::Nats { .. })
     ));
 
     cleanup(&js, store.audit().name()).await;
