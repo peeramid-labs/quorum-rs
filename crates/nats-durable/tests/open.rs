@@ -64,3 +64,49 @@ async fn a_deleted_key_reads_as_none() {
     assert!(store.load("wf").await.unwrap().is_none());
     cleanup(&js, store.audit().name()).await;
 }
+
+#[tokio::test]
+async fn a_history_outside_one_to_sixty_four_is_refused() {
+    let Some(js) = support::context().await else {
+        return;
+    };
+    let name = support::unique("histrange");
+    for bad in [0, -1, 65] {
+        assert!(matches!(
+            Checkpoints::<Probe>::open_in_with_history(&js, &name, bad).await,
+            Err(nats_durable::Error::HistoryRange(h)) if h == bad
+        ));
+    }
+    assert!(
+        js.get_key_value(format!("DURABLE_{name}_probe"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn an_existing_bucket_keeps_its_own_history() {
+    let Some(js) = support::context().await else {
+        return;
+    };
+    let name = support::unique("histkeep");
+    let made = Checkpoints::<Probe>::open_in_with_history(&js, &name, 5)
+        .await
+        .unwrap();
+    assert_eq!(made.keeps(), 5);
+
+    let plain = Checkpoints::<Probe>::open_in(&js, &name).await.unwrap();
+    assert_eq!(plain.keeps(), 5);
+    assert!(matches!(
+        Checkpoints::<Probe>::open_in_with_history(&js, &name, 3).await,
+        Err(nats_durable::Error::HistoryMismatch {
+            requested: 3,
+            kept: 5
+        })
+    ));
+    let same = Checkpoints::<Probe>::open_in_with_history(&js, &name, 5)
+        .await
+        .unwrap();
+    assert_eq!(same.keeps(), 5);
+    cleanup(&js, &format!("{name}_probe")).await;
+}
