@@ -217,4 +217,77 @@ mod postgres {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn the_sink_versions_its_schema_and_rejects_an_overflowing_revision() {
+        let Some((store, js)) = store("schemavers").await else {
+            return;
+        };
+        let Some((pool, admin, schema)) = pool().await else {
+            eprintln!("QUORUM_TEST_DATABASE_URL unset; skipping");
+            return;
+        };
+        let sink = PgSink::open(store.audit(), pool.clone(), "pg")
+            .await
+            .unwrap();
+
+        let version: i32 = sqlx::query_scalar("SELECT version FROM durable_schema_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 1);
+
+        let overflow = Event::new("wf", u64::MAX, "started", json!({}));
+        assert!(matches!(
+            sink.write(&[overflow]).await,
+            Err(nats_durable::Error::PostgresRevision(u64::MAX))
+        ));
+
+        drop_all(&store, &js).await;
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sinks_opening_at_once_migrate_the_schema_once() {
+        let Some((store, js)) = store("schemarace").await else {
+            return;
+        };
+        let Some((pool, admin, schema)) = pool().await else {
+            eprintln!("QUORUM_TEST_DATABASE_URL unset; skipping");
+            return;
+        };
+        for round in 0..5 {
+            sqlx::query("DROP TABLE IF EXISTS durable_events, durable_schema_version")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let opens = (0..8).map(|i| {
+                let (audit, pool) = (store.audit().clone(), pool.clone());
+                tokio::spawn(async move {
+                    PgSink::open(&audit, pool, &format!("pg{round}x{i}"))
+                        .await
+                        .map(|_| ())
+                })
+            });
+            for open in futures::future::join_all(opens).await {
+                open.unwrap().unwrap();
+            }
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM durable_schema_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1);
+        }
+
+        drop_all(&store, &js).await;
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
 }
