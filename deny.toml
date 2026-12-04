@@ -11,6 +11,7 @@ ignore = [
     "RUSTSEC-2026-0543",   # chrono unmaintained — no safe upgrade; via jmap-client, rmcp, schemars and our own code. Migrate to jiff or time, then REMOVE.
     "RUSTSEC-2026-0545",   # zip 3.0.0 AES auth not checked on truncated entries — build-time only, utoipa-swagger-ui unpacks its own bundled UI, no AES. Bump utoipa-swagger-ui to 10 (zip >= 9), then REMOVE.
     "RUSTSEC-2026-0548",   # zip 3.0.0 ZipStreamReader local-header names — same build-time path, no stream reader. Same fix, then REMOVE.
+    "RUSTSEC-2026-0620",   # curve25519-dalek 4.1.3 AVX-512 scalar multiplication — via ed25519-dalek 2 → nkeys 0.4 (async-nats). On 4.x the AVX-512 backend is selected only on nightly; every build here is stable (1.99), so the affected code is never compiled. Fixed in 5.1.0, which needs an nkeys/async-nats release on ed25519-dalek 3. REMOVE with that upgrade.
     "RUSTSEC-2026-0387",   # crypto-bigint 0.5.5 timing variability — via k256 0.13 → elliptic-curve 0.13 in quorum-crypto-core. Fixed only in 0.7.6 with no 0.5.x backport; reaching it means the k256/elliptic-curve 0.14 migration. Signing code: prioritise that migration, then REMOVE.
     # rustpython-parser → unic-* crates (unmaintained, no fix available)
     # These are transitive deps; upstream rustpython-parser must migrate first
