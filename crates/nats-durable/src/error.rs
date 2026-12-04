@@ -32,6 +32,14 @@ pub enum Error {
     #[cfg(feature = "postgres")]
     #[error("postgres: {0}")]
     Postgres(#[from] sqlx::Error),
+    /// The sink's `durable_events` schema is newer than this crate knows how to migrate.
+    #[cfg(feature = "postgres")]
+    #[error("durable_events schema version {0} is newer than supported")]
+    PostgresSchema(i32),
+    /// A checkpoint revision does not fit the sink's `bigint` column.
+    #[cfg(feature = "postgres")]
+    #[error("revision {0} does not fit the sink")]
+    PostgresRevision(u64),
 }
 
 pub(crate) fn nats(e: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>) -> Error {
