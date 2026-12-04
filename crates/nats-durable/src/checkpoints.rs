@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_nats::jetstream::{self, kv, stream};
 use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +88,7 @@ struct Inner {
     audit: Audit,
     timers: tokio::sync::OnceCell<Timers>,
     bucket: String,
+    history: i64,
 }
 
 /// Workflow checkpoints of the state `T`, in the KV bucket `DURABLE_<T::NAME>`, with their
@@ -110,29 +112,55 @@ impl<T: State> Checkpoints<T> {
     /// The store of `T`, creating its bucket and audit stream on first use. The bucket keeps
     /// one value per key.
     pub async fn open(js: &jetstream::Context) -> Result<Self, Error> {
-        Self::named(js, T::NAME.to_string()).await
+        Self::named(js, T::NAME.to_string(), None).await
     }
 
     /// The store of `T` within `namespace`, named `<namespace>_<T::NAME>`, for tests or tenants
     /// sharing one JetStream.
     pub async fn open_in(js: &jetstream::Context, namespace: &str) -> Result<Self, Error> {
-        Self::named(js, format!("{namespace}_{}", T::NAME)).await
+        Self::named(js, format!("{namespace}_{}", T::NAME), None).await
     }
 
-    async fn named(js: &jetstream::Context, name: String) -> Result<Self, Error> {
+    /// Like [`Checkpoints::open`], keeping `history` checkpoints per workflow for
+    /// [`Checkpoints::load_revision`] and [`Checkpoints::history`]. `history` is 1 to 64
+    /// ([`Error::HistoryRange`] otherwise); a bucket that already exists must keep the same
+    /// number ([`Error::HistoryMismatch`] otherwise), since changing it would drop or promise
+    /// checkpoints. [`Checkpoints::open`] takes an existing bucket's history as it is.
+    pub async fn open_with_history(js: &jetstream::Context, history: i64) -> Result<Self, Error> {
+        Self::named(js, T::NAME.to_string(), Some(history)).await
+    }
+
+    /// Like [`Checkpoints::open_in`], keeping `history` checkpoints per workflow.
+    pub async fn open_in_with_history(
+        js: &jetstream::Context,
+        namespace: &str,
+        history: i64,
+    ) -> Result<Self, Error> {
+        Self::named(js, format!("{namespace}_{}", T::NAME), Some(history)).await
+    }
+
+    async fn named(
+        js: &jetstream::Context,
+        name: String,
+        requested: Option<i64>,
+    ) -> Result<Self, Error> {
         let bucket = format!("DURABLE_{}", names::store(&name)?);
-        let kv = match js.get_key_value(&bucket).await {
-            Ok(kv) => kv,
-            Err(_) => js
-                .create_key_value(kv::Config {
-                    bucket: bucket.clone(),
-                    history: 1,
-                    ..Default::default()
-                })
-                .await
-                .map_err(nats)?,
-        };
+        if let Some(h) = requested
+            && !(1..=64).contains(&h)
+        {
+            return Err(Error::HistoryRange(h));
+        }
+        let kv = Self::open_kv(js, &bucket, requested.unwrap_or(1)).await?;
         let stream = js.get_stream(format!("KV_{bucket}")).await.map_err(nats)?;
+        let history = stream.cached_info().config.max_messages_per_subject;
+        if let Some(h) = requested
+            && h != history
+        {
+            return Err(Error::HistoryMismatch {
+                requested: h,
+                kept: history,
+            });
+        }
         Ok(Self {
             inner: Arc::new(Inner {
                 audit: Audit::open(js, &name).await?,
@@ -142,13 +170,48 @@ impl<T: State> Checkpoints<T> {
                 stream,
                 timers: tokio::sync::OnceCell::new(),
                 bucket,
+                history,
             }),
             _state: PhantomData,
         })
     }
 
+    /// Open the KV bucket, retrying when a concurrent opener created it between the get and the
+    /// create (the broker has no `get_or_create` for buckets).
+    async fn open_kv(
+        js: &jetstream::Context,
+        bucket: &str,
+        history: i64,
+    ) -> Result<kv::Store, Error> {
+        let config = kv::Config {
+            bucket: bucket.to_string(),
+            history,
+            ..Default::default()
+        };
+        let mut refused = None;
+        for _ in 0..3 {
+            if let Ok(kv) = js.get_key_value(bucket).await {
+                return Ok(kv);
+            }
+            match js.create_key_value(config.clone()).await {
+                Ok(kv) => return Ok(kv),
+                Err(e) => refused = Some(e),
+            }
+        }
+        match js.get_key_value(bucket).await {
+            Ok(kv) => Ok(kv),
+            Err(e) => Err(refused.map_or_else(|| nats(e), nats)),
+        }
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// How many checkpoints per workflow this store keeps: its bucket's `history`, as the broker
+    /// holds it.
+    pub fn keeps(&self) -> i64 {
+        self.inner.history
     }
 
     /// Open readers and sinks on this before the first step whose events they must see.
@@ -178,7 +241,8 @@ impl<T: State> Checkpoints<T> {
         Ok(None)
     }
 
-    /// How many workflows hold a checkpoint: one stored value each, however many steps ran.
+    /// How many checkpoint values the bucket holds: one per running workflow when `history` is 1,
+    /// or more when it was opened with [`Checkpoints::open_with_history`].
     pub async fn stored(&self) -> Result<u64, Error> {
         let mut stream = self.inner.stream.clone();
         Ok(stream.info().await.map_err(nats)?.state.messages)
@@ -199,9 +263,62 @@ impl<T: State> Checkpoints<T> {
         }
     }
 
+    /// The state of `id` as it was written at `revision`, or `None` when that revision is not
+    /// kept (the bucket holds at most `history` checkpoints per workflow) or it was a finish.
+    /// Reads only; for audit or time-travel. See [`Checkpoints::open_with_history`].
+    pub async fn load_revision(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> Result<Option<Checkpoint<T>>, Error> {
+        let key = names::workflow(id)?;
+        let Some(entry) = self
+            .inner
+            .kv
+            .entry_for_revision(key, revision)
+            .await
+            .map_err(nats)?
+        else {
+            return Ok(None);
+        };
+        if entry.operation != kv::Operation::Put {
+            return Ok(None);
+        }
+        let raw: Stored = serde_json::from_slice(&entry.value)?;
+        if raw.done {
+            return Ok(None);
+        }
+        Ok(Some(checkpoint(entry.revision, raw)?))
+    }
+
+    /// Every checkpoint still kept for `id`, oldest first, up to the bucket's `history`. A
+    /// finished workflow has no entries. See [`Checkpoints::open_with_history`].
+    pub async fn history(&self, id: &str) -> Result<Vec<Checkpoint<T>>, Error> {
+        let key = names::workflow(id)?;
+        let mut entries = self.inner.kv.history(key).await.map_err(nats)?;
+        let mut out = Vec::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(nats)?;
+            if entry.operation != kv::Operation::Put {
+                continue;
+            }
+            let raw: Stored = serde_json::from_slice(&entry.value)?;
+            if raw.done {
+                continue;
+            }
+            out.push(checkpoint(entry.revision, raw)?);
+        }
+        Ok(out)
+    }
+
     /// Take over `id` as a [`Workflow`], after publishing the events stored with its current
     /// checkpoint, which the last writer may have stopped before publishing. A `finish` that
     /// stopped before removing `id` is completed, and `None` returned.
+    ///
+    /// The stored events and timer changes are re-applied on every resume, not cleared: clearing
+    /// them would bump the revision and break [`Workflow::idempotency_key`]. Re-application is
+    /// idempotent — readers key events on workflow, revision and kind, and a fired timer is not
+    /// re-armed — so events are delivered at least once, not exactly once.
     pub async fn resume(&self, id: &str) -> Result<Option<Workflow<T>>, Error> {
         self.take_over(id, None).await
     }
