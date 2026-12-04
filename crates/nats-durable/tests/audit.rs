@@ -60,6 +60,83 @@ async fn an_event_is_kept_until_a_reader_takes_it() {
     drop_all(&store, &js).await;
 }
 
+#[tokio::test]
+async fn a_naked_event_is_redelivered_and_a_termed_one_is_dropped() {
+    let Some((store, js)) = store("nak").await else {
+        return;
+    };
+    let options = nats_durable::ReaderOptions {
+        ack_wait: Some(std::time::Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let reader = store.audit().reader_with("check", &options).await.unwrap();
+    store
+        .start("wf-nak", Step { n: 1 })
+        .emit("a", &json!({}))
+        .await
+        .unwrap();
+
+    let batch = reader
+        .next_batch_with(10, std::time::Duration::from_millis(500), Some(1_000_000))
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    batch[0]
+        .nak(Some(std::time::Duration::from_millis(100)))
+        .await
+        .unwrap();
+
+    let again = reader
+        .next_batch_with(10, std::time::Duration::from_secs(1), None)
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    again[0].term().await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(reader.next_batch(10).await.unwrap().is_empty());
+    drop_all(&store, &js).await;
+}
+
+async fn max_deliver(js: &jetstream::Context, stream: &str, durable: &str) -> i64 {
+    let mut consumer: jetstream::consumer::PullConsumer = js
+        .get_stream(stream)
+        .await
+        .unwrap()
+        .get_consumer(durable)
+        .await
+        .unwrap();
+    consumer.info().await.unwrap().config.max_deliver
+}
+
+#[tokio::test]
+async fn options_given_for_an_existing_reader_take_effect_and_a_plain_open_keeps_them() {
+    let Some((store, js)) = store("readeropts").await else {
+        return;
+    };
+    let stream = format!("DURABLE_{}_AUDIT", store.audit().name());
+    let at = |n| nats_durable::ReaderOptions {
+        max_deliver: Some(n),
+        ..Default::default()
+    };
+    store.audit().reader_with("check", &at(5)).await.unwrap();
+    store.audit().reader_with("check", &at(2)).await.unwrap();
+    assert_eq!(max_deliver(&js, &stream, "check").await, 2);
+    store.audit().reader("check").await.unwrap();
+    assert_eq!(max_deliver(&js, &stream, "check").await, 2);
+
+    let timers = store.timers().await.unwrap().clone();
+    let tstream = format!("DURABLE_{}_TIMERS", store.audit().name());
+    timers.reader_with("workers", &at(5)).await.unwrap();
+    timers.reader_with("workers", &at(3)).await.unwrap();
+    assert_eq!(max_deliver(&js, &tstream, "workers").await, 3);
+    timers.reader("workers").await.unwrap();
+    assert_eq!(max_deliver(&js, &tstream, "workers").await, 3);
+
+    support::drop_stream(&js, &tstream).await;
+    drop_all(&store, &js).await;
+}
+
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;

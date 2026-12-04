@@ -23,7 +23,7 @@ mod tests;
 mod timers;
 mod workflow;
 
-pub use audit::{Audit, Delivered, Event, Reader};
+pub use audit::{Audit, Delivered, Event, Reader, ReaderOptions};
 pub use checkpoints::{Checkpoint, Checkpoints, State};
 pub use error::Error;
 #[cfg(feature = "postgres")]

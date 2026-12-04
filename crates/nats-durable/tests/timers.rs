@@ -345,3 +345,37 @@ async fn a_wake_for_a_finished_workflow_is_none() {
     assert!(fx.store.wake(&wake).await.unwrap().is_none());
     fx.drop().await;
 }
+
+#[tokio::test]
+async fn a_due_wake_can_be_termed_and_a_reader_takes_options() {
+    let Some(js) = support::context().await else {
+        return;
+    };
+    let name = support::unique("wakeopts");
+    let store = Checkpoints::<Nap>::open_in(&js, &name).await.unwrap();
+    let timers = store.timers().await.unwrap().clone();
+    let options = nats_durable::ReaderOptions {
+        max_ack_pending: Some(10),
+        max_deliver: Some(5),
+        ..Default::default()
+    };
+    let reader = timers.reader_with("workers", &options).await.unwrap();
+
+    store
+        .start("room-9", Nap { naps: 0 })
+        .wake_at("t", in_secs(1))
+        .await
+        .unwrap();
+    let due = reader
+        .next_batch_with(10, Duration::from_secs(5), Some(1_000_000))
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    due[0].term().await.unwrap();
+    assert!(reader.next_batch(10).await.unwrap().is_empty());
+
+    for suffix in ["AUDIT", "TIMERS"] {
+        support::drop_stream(&js, &format!("DURABLE_{name}_naps_{suffix}")).await;
+    }
+    support::drop_bucket(&js, &format!("DURABLE_{name}_naps")).await;
+}
