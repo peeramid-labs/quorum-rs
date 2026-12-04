@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Event, State};
 
+use std::error::Error as _;
+
 #[derive(Serialize, Deserialize)]
 struct Plain {
     n: u32,
@@ -34,8 +36,7 @@ fn the_default_migrate_rejects_any_other_version() {
 
 #[test]
 fn nats_wraps_a_display_error() {
-    assert!(matches!(
-        crate::error::nats("boom"),
-        Error::Nats(s) if s == "boom"
-    ));
+    let error = crate::error::nats(std::io::Error::other("boom"));
+    assert_eq!(error.to_string(), "nats: boom");
+    assert!(error.source().is_some());
 }

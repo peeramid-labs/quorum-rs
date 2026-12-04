@@ -18,14 +18,23 @@ pub enum Error {
     #[error("encoding: {0}")]
     Encoding(#[from] serde_json::Error),
     /// The broker refused or failed the request.
-    #[error("nats: {0}")]
-    Nats(String),
+    #[error("nats: {message}")]
+    Nats {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     /// The sink's database failed the write.
     #[cfg(feature = "postgres")]
     #[error("postgres: {0}")]
     Postgres(#[from] sqlx::Error),
 }
 
-pub(crate) fn nats(e: impl std::fmt::Display) -> Error {
-    Error::Nats(e.to_string())
+pub(crate) fn nats(e: impl Into<Box<dyn std::error::Error + Send + Sync + 'static>>) -> Error {
+    let boxed: Box<dyn std::error::Error + Send + Sync + 'static> = e.into();
+    let message = boxed.to_string();
+    Error::Nats {
+        message,
+        source: Some(boxed),
+    }
 }
