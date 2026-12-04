@@ -401,7 +401,9 @@ async fn a_nats_failure_is_reported_when_the_bucket_is_lost() {
         return;
     };
     let mut wf = fx.store.start("wf-17", counter(1)).await.unwrap();
-    support::drop_bucket(&fx.js, &fx.bucket).await;
+    support::Faults::new(&fx.js, fx.store.audit().name())
+        .drop_bucket()
+        .await;
 
     assert!(matches!(
         fx.store.start("wf-18", counter(1)).await,

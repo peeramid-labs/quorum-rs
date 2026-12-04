@@ -85,10 +85,10 @@ async fn a_failed_publish_is_reported_when_the_audit_stream_is_lost() {
     };
     let name = support::unique("publishlost");
     let store = Checkpoints::<Plain>::open_in(&js, &name).await.unwrap();
-    let audit = format!("DURABLE_{}_AUDIT", store.audit().name());
+    let faults = support::Faults::new(&js, store.audit().name());
 
     let mut wf = store.start("wf-2", Plain { n: 0 }).await.unwrap();
-    support::drop_stream(&js, &audit).await;
+    faults.drop_audit().await;
 
     wf.state.n = 1;
     assert!(matches!(
