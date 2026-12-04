@@ -379,3 +379,40 @@ async fn a_due_wake_can_be_termed_and_a_reader_takes_options() {
     }
     support::drop_bucket(&js, &format!("DURABLE_{name}_naps")).await;
 }
+
+#[tokio::test]
+async fn a_timer_is_rounded_up_to_the_second() {
+    let Some(fx) = Fixture::new("round").await else {
+        return;
+    };
+    let at = Utc::now() + chrono::Duration::milliseconds(2500);
+    let whole = in_secs(4);
+    let wf = fx
+        .store
+        .start("room-8", Nap { naps: 0 })
+        .wake_at("t", at)
+        .wake_at("u", whole)
+        .await
+        .unwrap();
+    let up = at.trunc_subsecs(0) + chrono::Duration::seconds(1);
+    assert_eq!(wf.timers().get("t"), Some(&up));
+    assert_eq!(wf.timers().get("u"), Some(&whole));
+    fx.drop().await;
+}
+
+#[tokio::test]
+async fn a_timer_less_than_a_second_ahead_still_wakes_the_workflow() {
+    let Some(fx) = Fixture::new("subsec").await else {
+        return;
+    };
+    for i in 0..5 {
+        fx.store
+            .start(&format!("room-s{i}"), Nap { naps: 0 })
+            .wake_at("t", Utc::now() + chrono::Duration::milliseconds(400))
+            .await
+            .unwrap();
+    }
+    let woken = fx.due_within(Duration::from_secs(3)).await;
+    assert_eq!(woken.len(), 5);
+    fx.drop().await;
+}

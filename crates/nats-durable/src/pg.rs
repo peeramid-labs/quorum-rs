@@ -63,6 +63,7 @@ impl PgSink {
         for delivered in &batch {
             delivered.ack().await?;
         }
+        tracing::debug!(count = batch.len(), "sink copied a batch");
         Ok(batch.len())
     }
 
