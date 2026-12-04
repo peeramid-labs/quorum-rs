@@ -144,7 +144,7 @@ mod postgres {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
     async fn pool() -> Option<(sqlx::PgPool, sqlx::PgPool, String)> {
-        let url = std::env::var("QUORUM_TEST_DATABASE_URL").ok()?;
+        let url = support::database_url()?;
         let options: PgConnectOptions = url.parse().unwrap();
         let schema = support::unique("pg");
         let admin = sqlx::PgPool::connect_with(options.clone()).await.unwrap();
@@ -165,7 +165,6 @@ mod postgres {
             return;
         };
         let Some((pool, admin, schema)) = pool().await else {
-            eprintln!("QUORUM_TEST_DATABASE_URL unset; skipping");
             return;
         };
         let sink = PgSink::open(store.audit(), pool.clone(), "pg")
@@ -224,7 +223,6 @@ mod postgres {
             return;
         };
         let Some((pool, admin, schema)) = pool().await else {
-            eprintln!("QUORUM_TEST_DATABASE_URL unset; skipping");
             return;
         };
         let sink = PgSink::open(store.audit(), pool.clone(), "pg")
@@ -257,7 +255,6 @@ mod postgres {
             return;
         };
         let Some((pool, admin, schema)) = pool().await else {
-            eprintln!("QUORUM_TEST_DATABASE_URL unset; skipping");
             return;
         };
         for round in 0..5 {
