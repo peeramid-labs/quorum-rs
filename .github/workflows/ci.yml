@@ -153,6 +153,39 @@ jobs:
           docker logs "$NAME"
           exit 1
 
+      - name: Start Postgres
+        run: |
+          JOB_CT=$(hostname)
+          JOB_NET=$(docker inspect "$JOB_CT" \
+            --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+          NAME="postgres-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker run -d \
+            --name "$NAME" \
+            --network "$JOB_NET" \
+            --network-alias postgres \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_DB=postgres \
+            postgres:alpine
+          echo "POSTGRES_NAME=$NAME" >> $GITHUB_ENV
+
+          echo "Waiting for Postgres..."
+          for i in $(seq 1 30); do
+            if docker exec "$NAME" pg_isready -U postgres > /dev/null 2>&1; then
+              echo "Postgres is up."
+              exit 0
+            fi
+            if ! docker ps --filter "name=$NAME" --filter "status=running" -q | grep -q .; then
+              echo "❌ Postgres container died. Logs:"
+              docker logs "$NAME"
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "❌ Postgres failed to respond within 30s. Logs:"
+          docker logs "$NAME"
+          exit 1
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.99.0
 
@@ -206,20 +239,24 @@ jobs:
         run: |
           # NATS reachable via DNS alias on per-workflow network
           echo "NATS_URL=nats://nats:4222" >> $GITHUB_ENV
+          echo "QUORUM_TEST_DATABASE_URL=postgres://postgres@postgres:5432/postgres" >> $GITHUB_ENV
           echo "RUST_LOG=info" >> $GITHUB_ENV
           echo "CARGO_BUILD_JOBS=2" >> $GITHUB_ENV
           # This job provides a broker and a transcoder, so a test that skips
           # for want of either is a test that silently stopped covering
           # anything. Fail instead.
           echo "REQUIRE_NATS=1" >> $GITHUB_ENV
+          echo "REQUIRE_POSTGRES=1" >> $GITHUB_ENV
           echo "REQUIRE_FFMPEG=1" >> $GITHUB_ENV
 
       - name: Run Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
 
-      - name: Cleanup NATS
+      - name: Cleanup NATS and Postgres
         if: always()
-        run: docker rm -f "${NATS_NAME:-nats-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}" || true
+        run: |
+          docker rm -f "${NATS_NAME:-nats-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}" || true
+          docker rm -f "${POSTGRES_NAME:-postgres-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}" || true
 
   typos:
     name: Spell Check
