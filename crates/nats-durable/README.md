@@ -52,7 +52,7 @@ A step (`start`, `advance`, `finish`) takes its effects before it is awaited:
 |---|---|
 | `.emit(kind, &data)` | event carrying any `Serialize` value that does not borrow the handle |
 | `.emit_state(kind)` | event carrying the state as written |
-| `.wake_at(timer, at)` | schedules `timer` (not on `finish`); setting it again moves it |
+| `.wake_at(timer, at)` | schedules `timer` (not on `finish`); setting it again moves it; an `at` already past is delivered at once |
 | `.cancel_wake(timer)` | drops `timer` (not on `finish`) |
 
 - `kind` is anything `AsRef<str>`: `Lifecycle::{Started, Advanced, Finished}` for plain state
@@ -85,7 +85,10 @@ schedules allowed, work-queue retention and one message per subject. A step's `w
 publishes a one-shot `Nats-Schedule: @at <at>` on `durable.<name>.timers.<workflow hex>.<timer>`;
 the workflow id is hex encoded, so ids with dots never share a subject. When `at` comes,
 JetStream publishes `Wake { workflow, timer, at }` to `durable.<name>.wake.<workflow hex>.<timer>`
-and drops the schedule.
+and drops the schedule. An `at` already past when the step is applied (a writer that stopped
+before scheduling, resumed later) is published to the wake subject at once instead; that subject
+keeps one message, so a wake-up still waiting there is replaced, not doubled. `store.wake` does
+not re-fire the timer it is taking.
 
 `timers.reader(name)` reads due wake-ups; workers sharing a name share them, and a wake-up
 leaves the stream when acknowledged. Take one with `store.wake(&due.wake)`: the handle comes

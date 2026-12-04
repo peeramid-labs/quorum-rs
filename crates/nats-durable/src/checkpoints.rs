@@ -203,6 +203,14 @@ impl<T: State> Checkpoints<T> {
     /// checkpoint, which the last writer may have stopped before publishing. A `finish` that
     /// stopped before removing `id` is completed, and `None` returned.
     pub async fn resume(&self, id: &str) -> Result<Option<Workflow<T>>, Error> {
+        self.take_over(id, None).await
+    }
+
+    async fn take_over(
+        &self,
+        id: &str,
+        taking: Option<&Wake>,
+    ) -> Result<Option<Workflow<T>>, Error> {
         let key = names::workflow(id)?;
         let Some((revision, mut raw)) = self.read(key).await? else {
             return Ok(None);
@@ -212,7 +220,7 @@ impl<T: State> Checkpoints<T> {
             timers: std::mem::take(&mut raw.timers),
             done: raw.done,
         };
-        self.apply(key, revision, &effects).await?;
+        self.reapply(key, revision, &effects, taking).await?;
         if effects.done {
             return Ok(None);
         }
@@ -232,7 +240,7 @@ impl<T: State> Checkpoints<T> {
     /// no longer armed: handled by a step already (a redelivery), moved, cancelled, or the
     /// workflow finished.
     pub async fn wake(&self, wake: &Wake) -> Result<Option<Workflow<T>>, Error> {
-        let Some(mut workflow) = self.resume(&wake.workflow).await? else {
+        let Some(mut workflow) = self.take_over(&wake.workflow, Some(wake)).await? else {
             return Ok(None);
         };
         if workflow.armed.get(&wake.timer) != Some(&wake.at) {
@@ -283,22 +291,47 @@ impl<T: State> Checkpoints<T> {
         revision: u64,
         effects: &Effects,
     ) -> Result<(), Error> {
+        self.reapply(key, revision, effects, None).await
+    }
+
+    /// As `apply`, except that the timer of `taking`, the wake-up being handled, is not fired
+    /// again: it is the one that just fired.
+    async fn reapply(
+        &self,
+        key: &str,
+        revision: u64,
+        effects: &Effects,
+        taking: Option<&Wake>,
+    ) -> Result<(), Error> {
         self.publish(key, revision, &effects.events).await?;
-        self.schedule(key, &effects.timers).await?;
+        self.schedule(key, &effects.timers, taking).await?;
         if effects.done {
             self.close(key, revision).await?;
         }
         Ok(())
     }
 
-    async fn schedule(&self, key: &str, ops: &[TimerOp]) -> Result<(), Error> {
+    /// Schedule each set timer, or deliver it now when its time has passed: a fired timer is
+    /// recognised by the step that handled it, which no longer carries the set, so a past time
+    /// here is one whose schedule was never written (the writer stopped first) or set late.
+    async fn schedule(
+        &self,
+        key: &str,
+        ops: &[TimerOp],
+        taking: Option<&Wake>,
+    ) -> Result<(), Error> {
         if ops.is_empty() {
             return Ok(());
         }
         let timers = self.timers().await?;
         for op in ops {
             match op {
-                TimerOp::Set { timer, at } => timers.set(key, timer, *at).await?,
+                TimerOp::Set { timer, at }
+                    if taking.is_some_and(|w| w.timer == *timer && w.at == *at) => {}
+                TimerOp::Set { timer, at } if *at > Utc::now() => {
+                    timers.set(key, timer, *at).await?
+                }
+                TimerOp::Set { timer, at } => timers.fire(key, timer, *at).await?,
                 TimerOp::Cancel { timer } => timers.cancel(key, timer).await?,
             }
         }
