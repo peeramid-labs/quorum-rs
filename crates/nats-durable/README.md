@@ -43,8 +43,17 @@ the armed timers.
 | `store.resume(id)` | `Option<Workflow<T>>` | re-applies the current entry's events and timer changes; completes a pending finish | |
 | `store.wake(&wake)` | `Option<Workflow<T>>` | as `resume`; `None` unless that timer is armed for that time | |
 | `store.load(id)` | `Option<Checkpoint<T>>` | nothing | |
+| `store.load_revision(id, rev)` | `Option<Checkpoint<T>>` | nothing; the state as written at `rev` | |
+| `store.history(id)` | `Vec<Checkpoint<T>>` | nothing; every kept checkpoint, oldest first | |
 | `workflow.advance()` | | updates the key if the handle's revision is current | `Error::Conflict` |
 | `workflow.finish()` | | writes a final entry if the revision is current, publishes, cancels the workflow's timers, then purges the key's messages up to it | `Error::Conflict` |
+
+`open` and `open_in` keep one checkpoint per workflow, or whatever an existing bucket was created
+with. `open_with_history` / `open_in_with_history` keep 1 to 64 per workflow (`Error::HistoryRange`
+otherwise), so `load_revision` and `history` can read past states for audit or time-travel;
+`stored()` then counts revisions, not workflows. An existing bucket created with another history
+gives `Error::HistoryMismatch` rather than silently dropping or promising checkpoints.
+`store.keeps()` is the history the broker holds.
 
 A step (`start`, `advance`, `finish`) takes its effects before it is awaited:
 
@@ -78,6 +87,12 @@ Each event carries `Nats-Msg-Id = workflow:revision:kind`. JetStream drops a rep
 stream's 2-minute duplicate window and accepts it after. Readers receive an event at least
 once and should key on workflow, revision and kind.
 
+`audit.reader_with(name, &ReaderOptions)` tunes the consumer: `max_ack_pending` (backpressure),
+`max_deliver` (a poison-pill bound), `ack_wait`, and `backoff`. A `Delivered` event can be
+`ack`ed, `nak(delay)`ed for redelivery, or `term`ed to drop it for good. `reader_with` on a name
+that already exists updates that consumer to the options given; `reader(name)` leaves an existing
+consumer's options as they are.
+
 ## Timers
 
 `store.timers()` opens the stream `DURABLE_<name>_TIMERS` (NATS 2.12 or later) with message
@@ -85,10 +100,11 @@ schedules allowed, work-queue retention and one message per subject. A step's `w
 publishes a one-shot `Nats-Schedule: @at <at>` on `durable.<name>.timers.<workflow hex>.<timer>`;
 the workflow id is hex encoded, so ids with dots never share a subject. When `at` comes,
 JetStream publishes `Wake { workflow, timer, at }` to `durable.<name>.wake.<workflow hex>.<timer>`
-and drops the schedule. An `at` already past when the step is applied (a writer that stopped
-before scheduling, resumed later) is published to the wake subject at once instead; that subject
-keeps one message, so a wake-up still waiting there is replaced, not doubled. `store.wake` does
-not re-fire the timer it is taking.
+and drops the schedule. `at` is rounded up to the second, the schedule resolution, so a wake-up
+never comes early. An `at` already past when the step is applied (a writer that stopped before
+scheduling, resumed later) is published to the wake subject at once instead; that subject keeps
+one message, so a wake-up still waiting there is replaced, not doubled. `store.wake` does not
+re-fire the timer it is taking.
 
 `timers.reader(name)` reads due wake-ups; workers sharing a name share them, and a wake-up
 leaves the stream when acknowledged. Take one with `store.wake(&due.wake)`: the handle comes
@@ -112,7 +128,10 @@ for due in wakes.next_batch(10).await? {
 `PgSink` reads the audit stream as a durable reader and inserts each batch into
 `durable_events` in one transaction, primary key `(source, workflow, revision, kind)`,
 `ON CONFLICT DO NOTHING`. It acknowledges the batch after the commit. Nothing reads the table
-back.
+back. The table is created and migrated through a versioned `durable_schema_version` row, in one
+transaction under an advisory lock, so sinks opening at once migrate one after the other; a
+transient write is retried with backoff, and a revision that does not fit `bigint` fails with
+`Error::PostgresRevision`.
 
 ## Limits
 

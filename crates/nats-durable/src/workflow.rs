@@ -1,7 +1,7 @@
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
 use crate::checkpoints::{Armed, Effects, Pending, TimerOp, encode};
@@ -206,13 +206,25 @@ emitters!(Start);
 emitters!(Step<'a>);
 emitters!(Finish);
 
+/// `at` rounded up to the next whole second, or itself when already whole.
+fn whole_second_up(at: DateTime<Utc>) -> DateTime<Utc> {
+    let down = at.trunc_subsecs(0);
+    if down == at {
+        at
+    } else {
+        down + chrono::Duration::seconds(1)
+    }
+}
+
 macro_rules! wakers {
     ($ty:ident $(<$lt:lifetime>)?) => {
         impl<$($lt,)? T: State> $ty<$($lt,)? T> {
             /// Wake the workflow at `at` under `timer` once this step is stored; setting a
             /// timer again moves it. Read due wake-ups with [`Checkpoints::timers`] and take
-            /// them with [`Checkpoints::wake`].
+            /// them with [`Checkpoints::wake`]. `at` is rounded up to the second, the JetStream
+            /// schedule resolution, so the wake-up never comes before it.
             pub fn wake_at(mut self, timer: &str, at: DateTime<Utc>) -> Self {
+                let at = whole_second_up(at);
                 let op = TimerOp::Set {
                     timer: timer.to_string(),
                     at,
@@ -259,6 +271,7 @@ impl<T: State> IntoFuture for Start<T> {
                 other => other?,
             };
             store.apply(key, revision, &effects).await?;
+            tracing::debug!(workflow = key, revision, "workflow started");
             Ok(Workflow::new(store, key, state, revision, armed))
         })
     }
@@ -279,6 +292,7 @@ impl<'a, T: State> IntoFuture for Step<'a, T> {
                 .await?;
             workflow.revision = next;
             workflow.armed = armed;
+            tracing::debug!(workflow = %workflow.id, revision = next, "workflow advanced");
             workflow.store.apply(&workflow.id, next, &effects).await
         })
     }
@@ -298,6 +312,7 @@ impl<T: State> IntoFuture for Finish<T> {
                 .store
                 .swap(&workflow.id, body, workflow.revision)
                 .await?;
+            tracing::debug!(workflow = %workflow.id, revision = last, "workflow finished");
             workflow.store.apply(&workflow.id, last, &effects).await
         })
     }

@@ -446,10 +446,17 @@ impl<T: State> Checkpoints<T> {
                 TimerOp::Set { timer, at }
                     if taking.is_some_and(|w| w.timer == *timer && w.at == *at) => {}
                 TimerOp::Set { timer, at } if *at > Utc::now() => {
+                    tracing::debug!(workflow = key, timer = %timer, ?at, "scheduling timer");
                     timers.set(key, timer, *at).await?
                 }
-                TimerOp::Set { timer, at } => timers.fire(key, timer, *at).await?,
-                TimerOp::Cancel { timer } => timers.cancel(key, timer).await?,
+                TimerOp::Set { timer, at } => {
+                    tracing::debug!(workflow = key, timer = %timer, ?at, "firing an overdue timer");
+                    timers.fire(key, timer, *at).await?
+                }
+                TimerOp::Cancel { timer } => {
+                    tracing::debug!(workflow = key, timer = %timer, "cancelling timer");
+                    timers.cancel(key, timer).await?
+                }
             }
         }
         Ok(())
@@ -465,6 +472,7 @@ impl<T: State> Checkpoints<T> {
 
     async fn publish(&self, key: &str, revision: u64, events: &[Pending]) -> Result<(), Error> {
         for p in events {
+            tracing::debug!(workflow = key, revision, kind = %p.kind, "publishing audit event");
             self.inner
                 .audit
                 .record(&Event {
