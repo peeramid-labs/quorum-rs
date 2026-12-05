@@ -107,8 +107,8 @@ async fn a_workflow_starts_once_and_a_handle_taken_over_writes_nothing() {
     assert!(second.revision() > first.revision());
 
     first.state.step = 99;
-    assert!(matches!(first.advance().await, Err(Error::Conflict)));
-    assert!(matches!(first.finish().await, Err(Error::Conflict)));
+    assert!(matches!(first.advance().await, Err(Error::Conflict { .. })));
+    assert!(matches!(first.finish().await, Err(Error::Conflict { .. })));
     assert_eq!(
         fx.store.load("wf-1").await.unwrap().unwrap().state,
         counter(2)

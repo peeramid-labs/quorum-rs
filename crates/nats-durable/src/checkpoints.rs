@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -61,7 +61,7 @@ pub(crate) enum TimerOp {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Envelope<S, E, W, A> {
+struct Envelope<S, E, W, A, I> {
     v: u32,
     state: S,
     #[serde(default)]
@@ -71,6 +71,9 @@ struct Envelope<S, E, W, A> {
     /// The timers set and not yet handled, by when they are due.
     #[serde(default)]
     armed: A,
+    /// The inputs the workflow has applied, each recorded by the step that applied it.
+    #[serde(default)]
+    applied: I,
     /// Written by `finish`: the workflow is over, and only its last events remain to publish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     done: bool,
@@ -78,7 +81,9 @@ struct Envelope<S, E, W, A> {
 
 pub(crate) type Armed = BTreeMap<String, DateTime<Utc>>;
 
-type Stored = Envelope<serde_json::Value, Vec<Pending>, Vec<TimerOp>, Armed>;
+pub(crate) type Applied = BTreeSet<String>;
+
+type Stored = Envelope<serde_json::Value, Vec<Pending>, Vec<TimerOp>, Armed, Applied>;
 
 struct Inner {
     js: jetstream::Context,
@@ -342,6 +347,7 @@ impl<T: State> Checkpoints<T> {
             return Ok(None);
         }
         let armed = std::mem::take(&mut raw.armed);
+        let applied = std::mem::take(&mut raw.applied);
         let Checkpoint { state, revision } = checkpoint(revision, raw)?;
         Ok(Some(Workflow::new(
             self.clone(),
@@ -349,6 +355,7 @@ impl<T: State> Checkpoints<T> {
             state,
             revision,
             armed,
+            applied,
         )))
     }
 
@@ -396,9 +403,20 @@ impl<T: State> Checkpoints<T> {
     ) -> Result<u64, Error> {
         match self.inner.kv.update(key, body, revision).await {
             Ok(next) => Ok(next),
-            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Err(Error::Conflict),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                Err(self.lost(key).await?)
+            }
             Err(e) => Err(nats(e)),
         }
+    }
+
+    /// Why a write to `key` lost: the revision another writer moved it on to, or that it
+    /// finished.
+    async fn lost(&self, key: &str) -> Result<Error, Error> {
+        Ok(match self.read(key).await? {
+            Some((revision, raw)) if !raw.done => Error::Conflict { revision },
+            _ => Error::Finished,
+        })
     }
 
     /// Carry out the effects of the step stored at `revision`.
@@ -513,6 +531,7 @@ pub(crate) fn encode<T: State>(
     state: Option<&T>,
     effects: &Effects,
     armed: &Armed,
+    applied: &Applied,
 ) -> Result<bytes::Bytes, Error> {
     let body = serde_json::to_vec(&Envelope {
         v: T::VERSION,
@@ -520,6 +539,7 @@ pub(crate) fn encode<T: State>(
         events: &effects.events,
         timers: &effects.timers,
         armed,
+        applied,
         done: effects.done,
     })?;
     Ok(body.into())

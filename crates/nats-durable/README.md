@@ -20,6 +20,8 @@ flowchart LR
 - **O(1) state**: one KV entry per active workflow.
 - **No extra server**: library over JetStream.
 - **Compare-and-set + in-entry outbox**: events and timers commit with state.
+- **Inputs applied once**: a step records the inputs it applied with its state, so a redelivery
+  changes nothing, however late.
 - **Durable timers**: JetStream schedules; no worker held.
 - **History as stream**: sinks never block execution.
 
@@ -45,8 +47,8 @@ the armed timers.
 | `store.load(id)` | `Option<Checkpoint<T>>` | nothing | |
 | `store.load_revision(id, rev)` | `Option<Checkpoint<T>>` | nothing; the state as written at `rev` | |
 | `store.history(id)` | `Vec<Checkpoint<T>>` | nothing; every kept checkpoint, oldest first | |
-| `workflow.advance()` | | updates the key if the handle's revision is current | `Error::Conflict` |
-| `workflow.finish()` | | writes a final entry if the revision is current, publishes, cancels the workflow's timers, then purges the key's messages up to it | `Error::Conflict` |
+| `workflow.advance()` | | updates the key if the handle's revision is current | `Error::Conflict { revision }`, `Error::Finished` |
+| `workflow.finish()` | | writes a final entry if the revision is current, publishes, cancels the workflow's timers, then purges the key's messages up to it | `Error::Conflict { revision }`, `Error::Finished` |
 
 `open` and `open_in` keep one checkpoint per workflow, or whatever an existing bucket was created
 with. `open_with_history` / `open_in_with_history` keep 1 to 64 per workflow (`Error::HistoryRange`
@@ -63,19 +65,55 @@ A step (`start`, `advance`, `finish`) takes its effects before it is awaited:
 | `.emit_state(kind)` | event carrying the state as written |
 | `.wake_at(timer, at)` | schedules `timer` (not on `finish`); setting it again moves it; an `at` already past is delivered at once |
 | `.cancel_wake(timer)` | drops `timer` (not on `finish`) |
+| `.applies(input)` | records `input` as applied (not on `finish`); see [Inputs](#inputs) |
 
 - `kind` is anything `AsRef<str>`: `Lifecycle::{Started, Advanced, Finished}` for plain state
   tracking, a string or your own enum for domain events.
 - The effects of a step are stored in the same entry as the state and carried out after the
-  compare-and-set succeeds. A step that fails with `Error::Conflict` has no effects. If the
+  compare-and-set succeeds. A step that fails with `Error::Conflict` or `Error::Finished` has
+  no effects. If the
   writer stops between the write and the effects, `resume` (or `wake`, or `start` of the same
   id) carries them out.
 - `workflow.idempotency_key(step)` is `<store>:<id>:<revision>:<step>`. Pass it to the
   service performing a side effect: a retry after a crash resumes at the same revision and
   sends the same key; after the step is stored, the next key differs.
-- `finish` takes the handle by value. After `Error::Conflict`, drop the handle: another writer
-  has the workflow.
+- `finish` takes the handle by value. After `Error::Conflict { revision }`, drop the handle:
+  another writer moved the workflow on to `revision`; take it again to see its state. After
+  `Error::Finished`, another writer finished it and there is nothing to take.
 - An entry with an older `v` is passed to `State::migrate` on load.
+
+## Inputs
+
+A message that drives a workflow (a request, an event from another service) arrives at least
+once, and may reach two handlers at once. Name each input by what identifies it to its sender,
+check it on the handle, and record it in the step that applies it:
+
+```rust,ignore
+loop {
+    let Some(mut job) = jobs.resume(&id).await? else { break };
+    if job.applied("round:3") {
+        break;
+    }
+    job.state.settled.insert(3);
+    match job.advance().applies("round:3").await {
+        Err(Error::Conflict { .. }) => continue,
+        Err(Error::Finished) => break,
+        stored => {
+            stored?;
+            break;
+        }
+    }
+}
+```
+
+- The record is part of the entry the compare-and-set writes: of two handlers of one input, one
+  stores it and the other gets `Error::Conflict`, resumes, and finds it applied. A handler that
+  loses to a `finish` gets `Error::Finished` instead, and has nothing left to apply.
+- Inputs are kept for the workflow's life, with no time window: a redelivery days later is
+  still recognised. A finished workflow keeps nothing, so a handler should not start a workflow
+  for an input that may come after its finish.
+- A side effect the handler takes before its step can still run twice (two handlers, or a crash
+  before the step); pass the service a key that names the input, such as `<id>:round:3`.
 
 ## Audit
 
@@ -137,7 +175,9 @@ transient write is retried with backoff, and a revision that does not fit `bigin
 
 - No replay: state is what the caller checkpoints.
 - Steps are at-least-once. A step that has a side effect before its checkpoint repeats it after
-  a restart; send the service `idempotency_key`.
+  a restart; send the service `idempotency_key`, or a key naming the input it applies.
+- Applied inputs live in the entry: one that applies many thousands of inputs grows towards the
+  NATS payload limit.
 - The KV bucket is not a change log: it keeps one message per key, so tailing it skips
   revisions.
 
