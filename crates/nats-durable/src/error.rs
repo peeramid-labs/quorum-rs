@@ -4,10 +4,12 @@ pub enum Error {
     /// `start` found the workflow already running.
     #[error("the workflow already exists")]
     Exists,
-    /// `advance` was given a revision that is no longer the current one: another writer
-    /// moved the workflow on, or it finished.
-    #[error("the workflow moved on since that revision")]
-    Conflict,
+    /// A step was written from a revision that is no longer the current one: another writer
+    /// moved the workflow on to `revision`. Take the workflow again to see what it holds now.
+    #[error("the workflow moved on to revision {revision}")]
+    Conflict { revision: u64 },
+    #[error("the workflow has finished")]
+    Finished,
     /// A stored state has a version this code cannot read or migrate.
     #[error("state version {0} cannot be read")]
     Version(u32),

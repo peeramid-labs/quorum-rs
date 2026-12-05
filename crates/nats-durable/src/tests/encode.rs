@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoints::{Armed, Effects, Pending, TimerOp, encode};
+use crate::checkpoints::{Applied, Armed, Effects, Pending, TimerOp, encode};
 use crate::{Error, State};
 
 #[derive(Serialize, Deserialize)]
@@ -51,7 +51,9 @@ fn encode_round_trips_state_events_timers_and_armed() {
     let mut armed: Armed = BTreeMap::new();
     armed.insert("t".into(), when);
 
-    let body = encode(Some(&St { n: 2 }), &effects, &armed).unwrap();
+    let applied: Applied = ["round:1".to_string()].into();
+
+    let body = encode(Some(&St { n: 2 }), &effects, &armed, &applied).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["v"], 3);
@@ -71,6 +73,7 @@ fn encode_round_trips_state_events_timers_and_armed() {
         json["armed"],
         serde_json::json!({ "t": "2026-11-29T00:00:00Z" })
     );
+    assert_eq!(json["applied"], serde_json::json!(["round:1"]));
     assert!(
         json.get("done").is_none(),
         "a step that is not a finish must omit `done`"
@@ -79,7 +82,7 @@ fn encode_round_trips_state_events_timers_and_armed() {
 
 #[test]
 fn encode_omits_done_until_a_finish_marks_it() {
-    let body = encode::<St>(None, &Effects::default(), &BTreeMap::new()).unwrap();
+    let body = encode::<St>(None, &Effects::default(), &BTreeMap::new(), &Applied::new()).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(json.get("done").is_none());
     assert!(json["state"].is_null());
@@ -91,7 +94,7 @@ fn encode_omits_done_until_a_finish_marks_it() {
         done: true,
         ..Default::default()
     };
-    let body = encode::<St>(None, &done, &BTreeMap::new()).unwrap();
+    let body = encode::<St>(None, &done, &BTreeMap::new(), &Applied::new()).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["done"], true);
 }
@@ -102,7 +105,12 @@ fn encode_fails_when_the_state_does_not_serialize() {
         map: [((1, 2), 3)].into_iter().collect(),
     };
     assert!(matches!(
-        encode(Some(&state), &Effects::default(), &BTreeMap::new()),
+        encode(
+            Some(&state),
+            &Effects::default(),
+            &BTreeMap::new(),
+            &Applied::new()
+        ),
         Err(Error::Encoding(_))
     ));
 }

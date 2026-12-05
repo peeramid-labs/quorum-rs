@@ -117,7 +117,7 @@ async fn a_wake_is_taken_once_its_handling_step_is_stored() {
 
     assert!(fx.store.wake(&wake).await.unwrap().is_none());
     again.state.naps += 1;
-    assert!(matches!(again.advance().await, Err(Error::Conflict)));
+    assert!(matches!(again.advance().await, Err(Error::Conflict { .. })));
     assert_eq!(
         fx.store.load("room-2").await.unwrap().unwrap().state,
         Nap { naps: 1 }
