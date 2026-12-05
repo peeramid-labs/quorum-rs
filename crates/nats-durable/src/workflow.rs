@@ -4,7 +4,7 @@ use std::pin::Pin;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
-use crate::checkpoints::{Armed, Effects, Pending, TimerOp, encode};
+use crate::checkpoints::{Applied, Armed, Effects, Pending, TimerOp, encode};
 use crate::{Checkpoints, Error, State, names};
 
 type Boxed<'a, O> = Pin<Box<dyn Future<Output = Result<O, Error>> + Send + 'a>>;
@@ -18,6 +18,7 @@ pub struct Workflow<T> {
     pub state: T,
     revision: u64,
     pub(crate) armed: Armed,
+    applied: Applied,
 }
 
 impl<T: State> Workflow<T> {
@@ -27,6 +28,7 @@ impl<T: State> Workflow<T> {
         state: T,
         revision: u64,
         armed: Armed,
+        applied: Applied,
     ) -> Self {
         Self {
             store,
@@ -34,6 +36,7 @@ impl<T: State> Workflow<T> {
             state,
             revision,
             armed,
+            applied,
         }
     }
 
@@ -45,6 +48,13 @@ impl<T: State> Workflow<T> {
     /// The id this handle writes, as stored.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Whether a step stored `input` with [`Step::applies`] or [`Start::applies`]: the input
+    /// was applied, and a delivery of it again, however late, should change nothing. Inputs
+    /// are kept for the workflow's life.
+    pub fn applied(&self, input: &str) -> bool {
+        self.applied.contains(input)
     }
 
     /// The revision `state` was last written at.
@@ -61,7 +71,8 @@ impl<T: State> Workflow<T> {
 
     /// Write the current `state`, with the events added to the step, if this handle's
     /// revision is still the current one. Otherwise [`Error::Conflict`]: another writer
-    /// took the workflow over, and this handle should be dropped.
+    /// took the workflow over, and this handle should be dropped; or [`Error::Finished`]:
+    /// another writer finished it.
     pub fn advance(&mut self) -> Step<'_, T> {
         Step {
             workflow: self,
@@ -87,6 +98,7 @@ enum Payload {
 struct Events {
     queued: Vec<(String, Payload)>,
     ops: Vec<TimerOp>,
+    inputs: Vec<String>,
     error: Option<Error>,
 }
 
@@ -113,15 +125,18 @@ impl Events {
         }
     }
 
-    /// The effects of the step, and the armed timers after it.
+    /// The effects of the step, the armed timers after it, and the inputs applied after it.
     fn resolve<T: State>(
         self,
         state: Option<&T>,
         armed: &Armed,
-    ) -> Result<(Effects, Armed), Error> {
+        applied: &Applied,
+    ) -> Result<(Effects, Armed, Applied), Error> {
         if let Some(e) = self.error {
             return Err(e);
         }
+        let mut applied = applied.clone();
+        applied.extend(self.inputs);
         let mut after = armed.clone();
         for op in &self.ops {
             match op {
@@ -147,7 +162,7 @@ impl Events {
             timers: self.ops,
             done: false,
         };
-        Ok((effects, after))
+        Ok((effects, after, applied))
     }
 }
 
@@ -233,6 +248,14 @@ macro_rules! wakers {
                 self
             }
 
+            /// Record `input` as applied by this step, in the same write as the state it
+            /// changed, so [`Workflow::applied`] answers for it from then on. Name an input by
+            /// what identifies it to its sender (a message id, `round:3`), not by when it came.
+            pub fn applies(mut self, input: impl Into<String>) -> Self {
+                self.events.inputs.push(input.into());
+                self
+            }
+
             /// Drop `timer` once this step is stored, if it has not fired.
             pub fn cancel_wake(mut self, timer: &str) -> Self {
                 let op = TimerOp::Cancel {
@@ -262,8 +285,9 @@ impl<T: State> IntoFuture for Start<T> {
                 events,
             } = self;
             let key = names::workflow(&id)?;
-            let (effects, armed) = events.resolve(Some(&state), &Armed::new())?;
-            let body = encode(Some(&state), &effects, &armed)?;
+            let (effects, armed, applied) =
+                events.resolve(Some(&state), &Armed::new(), &Applied::new())?;
+            let body = encode(Some(&state), &effects, &armed, &applied)?;
             let revision = match store.create(key, body.clone()).await {
                 Err(Error::Exists) if store.resume(key).await?.is_none() => {
                     store.create(key, body).await?
@@ -272,7 +296,7 @@ impl<T: State> IntoFuture for Start<T> {
             };
             store.apply(key, revision, &effects).await?;
             tracing::debug!(workflow = key, revision, "workflow started");
-            Ok(Workflow::new(store, key, state, revision, armed))
+            Ok(Workflow::new(store, key, state, revision, armed, applied))
         })
     }
 }
@@ -284,14 +308,16 @@ impl<'a, T: State> IntoFuture for Step<'a, T> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let Step { workflow, events } = self;
-            let (effects, armed) = events.resolve(Some(&workflow.state), &workflow.armed)?;
-            let body = encode(Some(&workflow.state), &effects, &armed)?;
+            let (effects, armed, applied) =
+                events.resolve(Some(&workflow.state), &workflow.armed, &workflow.applied)?;
+            let body = encode(Some(&workflow.state), &effects, &armed, &applied)?;
             let next = workflow
                 .store
                 .swap(&workflow.id, body, workflow.revision)
                 .await?;
             workflow.revision = next;
             workflow.armed = armed;
+            workflow.applied = applied;
             tracing::debug!(workflow = %workflow.id, revision = next, "workflow advanced");
             workflow.store.apply(&workflow.id, next, &effects).await
         })
@@ -305,9 +331,10 @@ impl<T: State> IntoFuture for Finish<T> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let Finish { workflow, events } = self;
-            let (mut effects, _) = events.resolve(Some(&workflow.state), &Armed::new())?;
+            let (mut effects, _, _) =
+                events.resolve(Some(&workflow.state), &Armed::new(), &Applied::new())?;
             effects.done = true;
-            let body = encode::<T>(None, &effects, &Armed::new())?;
+            let body = encode::<T>(None, &effects, &Armed::new(), &Applied::new())?;
             let last = workflow
                 .store
                 .swap(&workflow.id, body, workflow.revision)

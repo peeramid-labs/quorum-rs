@@ -3,7 +3,8 @@
 //! - [`Checkpoints`]: the latest state of each workflow in a KV bucket. `start` and `resume`
 //!   hand out a [`Workflow`] that owns the id, state and revision, and writes with
 //!   compare-and-set. A step's events are stored with the state and published to the audit
-//!   stream; [`Checkpoints::resume`] republishes them.
+//!   stream; [`Checkpoints::resume`] republishes them. A step records the inputs it applied, so a
+//!   delivery seen again is recognised by [`Workflow::applied`].
 //! - [`Audit`]: events on a stream with interest retention, deduplicated within its
 //!   duplicate window. Readers receive an event at least once.
 //! - [`Timers`]: one-shot wake-ups held by JetStream message schedules until due, read by a
