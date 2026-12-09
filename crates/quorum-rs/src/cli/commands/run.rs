@@ -181,9 +181,14 @@ pub async fn run(
         }
     }
 
-    let job_id = match client.submit(&resolved.req).await {
+    // Read access to the directories this workspace shares (`quorum tui` →
+    // Workspace), answered from here while the job runs.
+    let mut req = resolved.req;
+    let local_tools = crate::cli::local_tools::offer_from_env(&mut req);
+    let job_id = match client.submit(&req).await {
         Ok(id) => {
             eprintln!("Job submitted: {id}");
+            crate::cli::local_tools::answer_job(&client, &id, local_tools.as_ref());
             id
         }
         Err(e) => {

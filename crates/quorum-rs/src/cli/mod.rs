@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod endpoint;
+pub mod local_tools;
 pub mod remote;
 pub use crate::request;
 pub mod thread;

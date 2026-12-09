@@ -1,6 +1,9 @@
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use std::sync::Arc;
+
+use crate::cli::local_tools::{self, LocalTools};
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
 use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id};
 use crate::cli::tui::event::DataEvent;
@@ -48,6 +51,24 @@ fn reconcile_decision(res: &Result<JobResult, RemoteError>) -> ReconcileAction {
 pub struct TuiClient {
     tx: mpsc::UnboundedSender<DataEvent>,
     sse_handle: Option<JoinHandle<()>>,
+}
+
+/// Submit `req`, offering read access to the workspace's shared directories
+/// (read fresh, so a change in the Workspace tab applies to the next send) and
+/// answering the job's calls to them once it has an id.
+async fn submit_offering(
+    remote: &RemoteOrchestrator,
+    mut req: DeliberationRequest,
+    tools: Option<Arc<LocalTools>>,
+) -> Result<String, RemoteError> {
+    if let Some(t) = &tools {
+        local_tools::offer(&mut req, t);
+    }
+    let job_id = remote.submit(&req).await?;
+    if let Some(t) = tools {
+        local_tools::spawn_responder(remote.clone(), job_id.clone(), t);
+    }
+    Ok(job_id)
 }
 
 impl TuiClient {
@@ -138,6 +159,13 @@ impl TuiClient {
         tokio::spawn(async move {
             if let Ok(jobs) = remote.deliberations().await {
                 let jobs = super::thread_jobs_from_list(&jobs);
+                // A job still running from an earlier session keeps getting its
+                // workspace reads answered.
+                if let Some(tools) = LocalTools::from_env().map(Arc::new) {
+                    for job_id in jobs.keys() {
+                        local_tools::spawn_responder(remote.clone(), job_id.clone(), tools.clone());
+                    }
+                }
                 if !jobs.is_empty() {
                     let _ = tx.send(DataEvent::ThreadJobsLoaded { jobs });
                 }
@@ -198,7 +226,9 @@ impl TuiClient {
     ) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            if let Ok(calls) = remote.pending_tool_calls(&job_id).await {
+            if let Ok(mut calls) = remote.pending_tool_calls(&job_id).await {
+                // Calls to the workspace tools are answered without the operator.
+                calls.retain(|c| !LocalTools::handles(&c.tool_name));
                 let _ = tx.send(DataEvent::ToolCallsLoaded { thread_id, calls });
             }
         });
@@ -385,7 +415,7 @@ impl TuiClient {
             if conversation_id.is_some() {
                 req.conversation_id = conversation_id;
             }
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -411,7 +441,7 @@ impl TuiClient {
     ) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -449,7 +479,7 @@ impl TuiClient {
             }
 
             // Step 2: submit
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -542,6 +572,44 @@ mod tests {
         assert_eq!(
             reconcile_decision(&Err(RemoteError::ParseError("x".into()))),
             Wait
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_offers_the_workspace_tools_only_when_shared() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .and(body_string_contains("workspace_read_file"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "j-tools"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "j-plain"})),
+            )
+            .mount(&server)
+            .await;
+        let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let tools = LocalTools::new(dir.path(), &["src".into()]).unwrap();
+
+        let req = build_request_raw_policy_id("p", "q");
+        let job = submit_offering(&remote, req, Some(Arc::new(tools)))
+            .await
+            .unwrap();
+        assert_eq!(job, "j-tools");
+        let req = build_request_raw_policy_id("p", "q");
+        assert_eq!(
+            submit_offering(&remote, req, None).await.unwrap(),
+            "j-plain"
         );
     }
 

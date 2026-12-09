@@ -89,6 +89,10 @@ pub struct ScopedGrepTool {
     max_results: usize,
     timeout: Duration,
     agent_name: String,
+    /// Directory names never descended into (`grep --exclude-dir`).
+    exclude_dirs: Vec<String>,
+    /// File-name globs never searched (`grep --exclude`).
+    exclude_files: Vec<String>,
 }
 
 impl ScopedGrepTool {
@@ -126,7 +130,16 @@ impl ScopedGrepTool {
             max_results,
             timeout: Duration::from_secs(timeout_secs.max(1)),
             agent_name,
+            exclude_dirs: Vec::new(),
+            exclude_files: Vec::new(),
         })
+    }
+
+    /// Skip these directory names and file-name globs on the recursive walk.
+    pub fn with_excludes(mut self, dirs: &[&str], files: &[&str]) -> Self {
+        self.exclude_dirs = dirs.iter().map(|d| d.to_string()).collect();
+        self.exclude_files = files.iter().map(|f| f.to_string()).collect();
+        self
     }
 
     /// Resolve the search-path argument. When `path` is supplied,
@@ -242,6 +255,12 @@ impl Tool for ScopedGrepTool {
         }
         if let Some(g) = &args.include {
             cmd.arg("--include").arg(g);
+        }
+        for d in &self.exclude_dirs {
+            cmd.arg(format!("--exclude-dir={d}"));
+        }
+        for f in &self.exclude_files {
+            cmd.arg(format!("--exclude={f}"));
         }
         cmd.arg("-e").arg(&args.pattern);
         for p in &search_paths {
@@ -509,6 +528,22 @@ mod tests {
         let out = tool.call(json!({"pattern": "NEEDLE"})).await.unwrap();
         assert!(out.contains("NEEDLE here"), "should find: {out}");
         assert!(out.contains("a.c:2:"), "should report path:line: {out}");
+    }
+
+    #[tokio::test]
+    async fn excluded_dirs_and_files_are_not_searched() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("target")).unwrap();
+        write(&root.path().join("keep.c"), "NEEDLE kept\n");
+        write(&root.path().join("target/out.c"), "NEEDLE built\n");
+        write(&root.path().join(".env"), "NEEDLE secret\n");
+        let tool = make(&root, "AgentX", 200).with_excludes(&["target"], &[".env"]);
+        let out = tool
+            .call(json!({"pattern": "NEEDLE", "limit": 50}))
+            .await
+            .unwrap();
+        assert!(out.contains("NEEDLE kept"), "{out}");
+        assert!(!out.contains("built") && !out.contains("secret"), "{out}");
     }
 
     #[tokio::test]

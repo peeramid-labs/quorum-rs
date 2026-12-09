@@ -36,6 +36,7 @@ cli = [
     "dep:owo-colors",
     "dep:rand",
     "dep:indicatif",
+    "dep:fuzzy-matcher",
 ]
 # Interactive terminal UI for `quorum tui` / `quorum run --tui`.
 tui = ["cli", "dep:ratatui", "dep:crossterm"]
@@ -96,6 +97,9 @@ dotenvy = { version = "0.15", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 crossterm = { version = "0.29", optional = true }
+# fzf-style matching: the Workspace tab's filter and the agents' file lookup
+# (already in the dependency tree through inquire).
+fuzzy-matcher = { version = "0.3", optional = true }
 comfy-table = { version = "7", optional = true }
 owo-colors = { version = "4", optional = true }
 rand = { version = "0.9", optional = true }

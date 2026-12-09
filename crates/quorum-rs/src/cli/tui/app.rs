@@ -26,6 +26,7 @@ pub enum ViewId {
         job_id: String,
         orchestrator: String,
     },
+    Workspace,
 }
 
 /// Central application state for the TUI.

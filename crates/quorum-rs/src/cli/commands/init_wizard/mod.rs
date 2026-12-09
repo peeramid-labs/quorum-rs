@@ -1050,8 +1050,9 @@ async fn wizard_remote_orchestrator()
     // order of friction:
     //   - existing token from `~/.nsed/operator.token` (returning
     //     operator) — surfaced only when the file exists
-    //   - bearer token they've been given out-of-band
-    //   - single-use invite code redeemed here-and-now
+    //   - an API token the operator issued themselves (`sig1.…`, from
+    //     the node's `/api/operators/tokens`) or a bearer given to them
+    //   - single-use invite code redeemed here-and-now (legacy onboarding)
     let existing_token_path = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| {
@@ -1065,7 +1066,7 @@ async fn wizard_remote_orchestrator()
     if let Some(ref path) = existing_token_path {
         auth_opts.push(format!("Use existing token ({})", path.display()));
     }
-    auth_opts.push("Bearer token (long-lived, pre-issued)".to_string());
+    auth_opts.push("API token (sig1.…, or another bearer you were given)".to_string());
     auth_opts.push("Invite code (single-use, redeem now)".to_string());
 
     let auth_method = match ask(Select::new("How do you want to authenticate?", auth_opts).prompt())
@@ -1103,7 +1104,7 @@ async fn wizard_remote_orchestrator()
                 None => return Ok(None),
             }
         } else {
-            let token = match ask(Text::new("Bearer token (or ${ENV_VAR}):")
+            let token = match ask(Text::new("API token (or ${ENV_VAR}):")
                 .with_default("${NSED_BEARER_TOKEN}")
                 .prompt())
             .map_err(|e| e.to_string())?

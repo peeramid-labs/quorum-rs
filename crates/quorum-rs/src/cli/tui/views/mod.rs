@@ -10,6 +10,7 @@ pub mod settings_menu;
 pub mod text_edit;
 pub mod thread;
 pub mod thread_list;
+pub mod workspace;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
