@@ -43,10 +43,14 @@ use views::{FetchRequest, StatusLevel, View, ViewAction};
 /// Top-level tabs shown in the persistent shell tab bar. The active tab's
 /// view is the navigation-stack root; sub-views (e.g. JobDetail) push on top
 /// and hide the bar until popped.
-const TOP_TABS: [(&str, ViewId); 2] = [
+const TOP_TABS: [(&str, ViewId); 3] = [
     ("Threads", ViewId::Threads),
+    ("Workspace", ViewId::Workspace),
     ("Settings", ViewId::SettingsMenu),
 ];
+
+/// Index of the Workspace tab in [`TOP_TABS`].
+const WORKSPACE_TAB: usize = 1;
 
 /// Resolve a key event to a target tab index: digits `1`–`5` jump directly,
 /// `Tab`/`BackTab` cycle. `None` for any other key.
@@ -229,6 +233,14 @@ async fn setup_and_run(
     app.active_model = resolve_thread_policy(&app.config, None);
     if initial_view != ViewId::Threads {
         app.push_view(initial_view);
+    } else if crate::cli::local_tools::share_unchosen() {
+        // First run in this directory: ask what agents may read before anything else.
+        app.active_tab = WORKSPACE_TAB;
+        app.view_stack = vec![ViewId::Workspace];
+        app.status_message = Some((
+            "Pick the directories agents may read (space), or n to share none".into(),
+            StatusLevel::Info,
+        ));
     }
 
     // Create data channel
@@ -546,6 +558,9 @@ fn create_view(view_id: &ViewId, app: &App) -> Box<dyn View> {
             orchestrator,
         } => Box::new(JobDetailView::new(job_id.clone(), orchestrator.clone())),
         ViewId::Threads => Box::new(ThreadListView::new(crate::cli::thread::ThreadStore::new())),
+        ViewId::Workspace => Box::new(views::workspace::WorkspaceView::new(
+            crate::cli::local_tools::workspace_base().unwrap_or_else(|| ".".into()),
+        )),
         ViewId::Thread { id } => {
             let store = crate::cli::thread::ThreadStore::new();
             let thread = match id.as_deref().and_then(|tid| store.load(tid)) {
@@ -1989,17 +2004,18 @@ mod tests {
         use crossterm::event::KeyCode;
         assert_eq!(tab_switch_target(&key(KeyCode::Char('1')), 1), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Char('2')), 0), Some(1));
-        // Out-of-range digit (2 tabs) is not a tab.
-        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), None);
+        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), Some(2));
+        // Out-of-range digit (3 tabs) is not a tab.
+        assert_eq!(tab_switch_target(&key(KeyCode::Char('4')), 0), None);
     }
 
     #[test]
     fn tab_switch_tab_and_backtab_cycle() {
         use crossterm::event::KeyCode;
-        // 2 tabs now → cycle modulo 2.
-        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 1), Some(0));
+        // 3 tabs → cycle modulo 3.
+        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 2), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Tab), 0), Some(1));
-        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(1));
+        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(2));
     }
 
     #[test]
@@ -2013,8 +2029,9 @@ mod tests {
     fn top_tabs_are_inbox_and_settings() {
         assert_eq!(TOP_TABS[0].1, ViewId::Threads);
         assert_eq!(TOP_TABS[0].0, "Threads");
-        assert_eq!(TOP_TABS[1].0, "Settings");
-        assert_eq!(TOP_TABS.len(), 2);
+        assert_eq!(TOP_TABS[WORKSPACE_TAB].1, ViewId::Workspace);
+        assert_eq!(TOP_TABS[2].0, "Settings");
+        assert_eq!(TOP_TABS.len(), 3);
         // Room / Policies / Agents are no longer top tabs — they live under
         // Settings so the inbox is the front door.
         assert!(!TOP_TABS.iter().any(|(_, v)| *v == ViewId::MainMenu));

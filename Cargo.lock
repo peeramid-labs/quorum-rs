@@ -3682,6 +3682,7 @@ dependencies = [
  "fs4",
  "futures",
  "futures-util",
+ "fuzzy-matcher",
  "hex",
  "hmac",
  "http-body-util",

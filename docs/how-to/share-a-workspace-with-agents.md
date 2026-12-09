@@ -1,0 +1,63 @@
+---
+title: Share a workspace with agents
+order: 11
+tagline: Let a deliberation's agents list, find, grep and read chosen directories of your checkout, read-only.
+---
+# Share a workspace with agents
+
+A deliberation runs on remote agents that cannot see your checkout. Share
+directories of it and every deliberation you start from that directory (`quorum
+tui` or `quorum run`) offers the agents four read-only tools, answered from your
+disk by the client while the job runs:
+
+| Tool (as the agent sees it) | Does |
+|---|---|
+| `user_workspace_list_files` | Lists a shared directory, `depth` levels down |
+| `user_workspace_find_files` | Finds files by an fzf-style fuzzy match on their path (`clitui` → `src/cli/tui/mod.rs`) |
+| `user_workspace_grep` | `grep -rEn` over the shared directories, paginated |
+| `user_workspace_read_file` | Reads a file with numbered lines, by `start_line`/`max_lines` |
+
+Nothing outside a shared directory is read, symlinks included. `.git`, `target`,
+`node_modules` and similar are never walked, and files that tend to hold
+credentials (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.creds`, `*.seed`, `*.token`,
+`.netrc`, …) are never listed, searched or read.
+
+## Choose what to share
+
+Run `quorum tui` in the directory. The first time, it opens on the **Workspace**
+tab (later: `2` or `Tab`):
+
+| Key | Does |
+|---|---|
+| `↑↓` / `jk` | Move |
+| `→` / `l` / `Enter` | Open a directory |
+| `←` / `h` | Close it, or go to its parent |
+| `Space` | Share / unshare (saved at once) |
+| `/` | Filter every directory by a fuzzy match; `Enter` stops typing, `Enter` again shows the pick in the tree, `Esc` clears |
+| `a` | Share the whole workspace |
+| `n` | Share nothing (stops the first-run prompt) |
+
+Sharing a directory takes in everything below it. The choice is saved to
+`.quorum/workspace.yml`:
+
+```yaml
+shared:
+- crates/quorum-rs/src
+- docs
+```
+
+Edit it by hand if you prefer; paths are relative to the directory, `.` shares
+all of it. Add `.quorum/` to `.gitignore` if the choice is yours alone.
+
+## Turn it off or move it
+
+- `QUORUM_LOCAL_TOOLS=0` offers no tools, whatever is shared.
+- `QUORUM_LOCAL_TOOLS_ROOT=/path` uses that directory (and its
+  `.quorum/workspace.yml`) instead of the working directory.
+
+## Limits
+
+An answer stays under the orchestrator's 32 KiB tool-answer cap: a read returns
+400 lines by default and says where to continue; a file over 8 MiB is refused
+(grep it instead). The client must keep running while the job does — it is what
+answers the calls. A TUI reopened on a running job picks the answering back up.
