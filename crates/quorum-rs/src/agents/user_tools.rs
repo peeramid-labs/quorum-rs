@@ -65,6 +65,234 @@ pub fn toolcalls_bucket_name(subject_prefix: &str, session_id: &str) -> String {
     )
 }
 
+/// How long an agent waits for the relay to take its call before going to the
+/// bucket itself.
+const RELAY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_ANSWER_GRACE: Duration = Duration::from_secs(15);
+
+/// Subject an agent asks the orchestrator's relay on for a user tool call:
+/// `{prefix}.{job}.toolcall.{agent}`. The agent is the last token, so a
+/// credential can be confined to calls made as itself.
+pub fn toolcall_relay_subject(subject_prefix: &str, session_id: &str, agent_id: &str) -> String {
+    format!(
+        "{}.{}.toolcall.{}",
+        crate::nats_utils::sanitize_subject_component(subject_prefix),
+        crate::nats_utils::sanitize_subject_component(session_id),
+        crate::nats_utils::sanitize_subject_component(agent_id)
+    )
+}
+
+/// A user tool call an agent hands to the relay.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RelayedToolCall {
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub round: u32,
+    pub phase: DeliberationPhase,
+    pub wait_ms: u64,
+    pub answer_to: String,
+}
+
+/// The relay's immediate reply: the call is placed, or why not.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RelayReply {
+    Accepted { call_id: String },
+    Refused { reason: String },
+}
+
+/// The call's outcome, sent to the agent's `answer_to` inbox.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RelayAnswer {
+    Responded { call_id: String, result: String },
+    Timeout { call_id: String },
+    Error { message: String },
+}
+
+/// The orchestrator's side of the relay: takes agents' user tool calls on
+/// `{prefix}.*.toolcall.*`, records each in its job's bucket under the agent
+/// the subject names, waits for the answer and sends it to the agent's inbox.
+///
+/// Only jobs that offered user tools have a bucket, and the relay never makes
+/// one, so a call naming any other job is refused.
+#[derive(Clone)]
+pub struct ToolCallRelay {
+    client: async_nats::Client,
+    js: async_nats::jetstream::Context,
+    subject_prefix: String,
+    max_pending_per_agent: usize,
+    /// The longest any one call is waited for, whatever the agent asks.
+    max_wait: Duration,
+}
+
+impl ToolCallRelay {
+    /// A relay taking calls on `{subject_prefix}.*.toolcall.*`.
+    pub fn new(
+        client: async_nats::Client,
+        js: async_nats::jetstream::Context,
+        subject_prefix: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            js,
+            subject_prefix: subject_prefix.into(),
+            max_pending_per_agent: 3,
+            max_wait: Duration::from_secs(30 * 60),
+        }
+    }
+
+    /// Refuse an agent's call while it has `max` unanswered (default 3).
+    pub fn with_max_pending_per_agent(mut self, max: usize) -> Self {
+        self.max_pending_per_agent = max;
+        self
+    }
+
+    /// Wait no call longer than `max_wait` (default 30 minutes).
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = max_wait;
+        self
+    }
+
+    /// Start taking calls; replicas share them as one queue group.
+    pub async fn serve(self) -> Result<tokio::task::JoinHandle<()>> {
+        let prefix = crate::nats_utils::sanitize_subject_component(&self.subject_prefix);
+        let mut calls = self
+            .client
+            .queue_subscribe(
+                format!("{prefix}.*.toolcall.*"),
+                "toolcall_relay".to_string(),
+            )
+            .await?;
+        Ok(tokio::spawn(async move {
+            while let Some(msg) = calls.next().await {
+                let relay = self.clone();
+                tokio::spawn(async move { relay.take(msg).await });
+            }
+        }))
+    }
+
+    async fn take(&self, msg: async_nats::Message) {
+        let Some(reply) = msg.reply.clone() else {
+            return;
+        };
+        let (accepted, settle) = self.place(&msg).await;
+        if let Ok(payload) = serde_json::to_vec(&accepted) {
+            let _ = self.client.publish(reply, payload.into()).await;
+        }
+        let Some((answer_to, answer)) = settle else {
+            return;
+        };
+        let answer = answer.await;
+        if let Ok(payload) = serde_json::to_vec(&answer) {
+            let _ = self.client.publish(answer_to, payload.into()).await;
+        }
+    }
+
+    /// Record the call, and the wait for its answer; or why it was refused.
+    async fn place(
+        &self,
+        msg: &async_nats::Message,
+    ) -> (
+        RelayReply,
+        Option<(
+            String,
+            futures_util::future::BoxFuture<'static, RelayAnswer>,
+        )>,
+    ) {
+        let refuse = |reason: &str| {
+            (
+                RelayReply::Refused {
+                    reason: reason.to_string(),
+                },
+                None,
+            )
+        };
+        let Some((job, agent)) = self.parse_subject(&msg.subject) else {
+            return refuse("malformed tool call subject");
+        };
+        let Ok(call) = serde_json::from_slice::<RelayedToolCall>(&msg.payload) else {
+            return refuse("malformed tool call");
+        };
+        if !is_inbox(&call.answer_to) {
+            return refuse("answer_to must be the caller's own inbox");
+        }
+        let Ok(store) = self
+            .js
+            .get_key_value(toolcalls_bucket_name(&self.subject_prefix, &job))
+            .await
+        else {
+            return refuse("this job offers no user tools");
+        };
+        let wait = Duration::from_millis(call.wait_ms).min(self.max_wait);
+        let handler = UserToolHandler::new(
+            self.client.clone(),
+            self.js.clone(),
+            job,
+            agent,
+            wait.as_secs_f64(),
+        )
+        .with_subject_prefix(self.subject_prefix.clone())
+        .with_max_pending_per_agent(self.max_pending_per_agent);
+        let (call_id, key) = match handler
+            .register(
+                &store,
+                &call.tool_name,
+                &call.arguments,
+                call.round,
+                call.phase,
+            )
+            .await
+        {
+            Ok(registered) => registered,
+            Err(refusal) => return refuse(&refusal),
+        };
+        let tool_name = call.tool_name.clone();
+        let settled_id = call_id.clone();
+        let answer = Box::pin(async move {
+            match handler
+                .await_answer(&store, &key, &settled_id, &tool_name, wait)
+                .await
+            {
+                WaitResult::Responded(result) => RelayAnswer::Responded {
+                    call_id: settled_id,
+                    result,
+                },
+                WaitResult::Timeout => RelayAnswer::Timeout {
+                    call_id: settled_id,
+                },
+                WaitResult::Error(message) => RelayAnswer::Error { message },
+            }
+        });
+        (
+            RelayReply::Accepted { call_id },
+            Some((call.answer_to, answer)),
+        )
+    }
+
+    /// `(job, agent)` from `{prefix}.{job}.toolcall.{agent}`.
+    fn parse_subject(&self, subject: &str) -> Option<(String, String)> {
+        let prefix = crate::nats_utils::sanitize_subject_component(&self.subject_prefix);
+        let mut parts = subject.split('.');
+        let (p, job, kind, agent) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none()
+            && p == prefix
+            && kind == "toolcall"
+            && !job.is_empty()
+            && !agent.is_empty())
+        .then(|| (job.to_string(), agent.to_string()))
+    }
+}
+
+/// A plain reply inbox: the relay publishes nowhere else on a caller's word.
+fn is_inbox(subject: &str) -> bool {
+    subject.starts_with("_INBOX.")
+        && subject.len() > "_INBOX.".len()
+        && !subject
+            .chars()
+            .any(|c| matches!(c, '*' | '>') || c.is_whitespace() || c.is_control())
+}
+
 /// Encapsulates the NATS state needed to handle user tool calls within the
 /// react loop. Created by the NatsNsedWorker and passed down to the agent.
 #[derive(Clone, Debug)]
@@ -206,7 +434,20 @@ impl UserToolHandler {
             }
         };
 
-        // 3. Get or create the toolcalls KV bucket
+        // Deadline from the budget measured before anything goes out.
+        let deadline = remaining.saturating_sub(reserve);
+
+        // 3. Through the orchestrator's relay, which holds the job's bucket. An
+        //    agent's credentials reach no bucket but its own, so this is the way
+        //    in wherever the orchestrator runs one.
+        if let Some(answer) = self
+            .call_through_relay(tool_name, &arguments, round, phase, deadline)
+            .await
+        {
+            return answer;
+        }
+
+        // 4. Directly on the job's bucket: an orchestrator without the relay.
         let bucket_name = self.bucket_name();
         let toolcall_store = match self.get_or_create_bucket(&bucket_name).await {
             Ok(store) => store,
@@ -215,15 +456,36 @@ impl UserToolHandler {
                 return format!("Error: Failed to register tool call: {}", e);
             }
         };
+        let (call_id, key) = match self
+            .register(&toolcall_store, tool_name, &arguments, round, phase)
+            .await
+        {
+            Ok(registered) => registered,
+            Err(refusal) => return refusal,
+        };
+        let waited = self
+            .await_answer(&toolcall_store, &key, &call_id, tool_name, deadline)
+            .await;
+        self.render(tool_name, &call_id, waited)
+    }
 
-        // 3. Rate limiting — count pending calls for this agent
-        match self.count_pending_for_agent(&toolcall_store).await {
+    /// Record a pending call in `store` and announce it; `(call_id, key)`, or
+    /// the refusal the model reads (too many pending, nothing stored).
+    async fn register(
+        &self,
+        toolcall_store: &async_nats::jetstream::kv::Store,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        round: u32,
+        phase: DeliberationPhase,
+    ) -> Result<(String, String), String> {
+        match self.count_pending_for_agent(toolcall_store).await {
             Ok(count) if count >= self.max_pending_per_agent => {
-                return format!(
+                return Err(format!(
                     "Error: Maximum pending tool calls ({}) reached for this agent. \
                      Wait for existing calls to be answered before making new ones.",
                     self.max_pending_per_agent
-                );
+                ));
             }
             Err(e) => {
                 warn!("Failed to check pending count: {}", e);
@@ -232,7 +494,6 @@ impl UserToolHandler {
             _ => {}
         }
 
-        // 4. Create PendingToolCall
         let call_id = Uuid::new_v4().to_string();
         let pending_call = PendingToolCall {
             call_id: call_id.clone(),
@@ -247,76 +508,85 @@ impl UserToolHandler {
             responded_at: None,
             result: None,
         };
-
-        // 5. Store in KV
         let key = format!("call_{}", call_id);
-        let data = match serde_json::to_vec(&pending_call) {
-            Ok(d) => d,
-            Err(e) => return format!("Error: Failed to serialize tool call: {}", e),
-        };
-        if let Err(e) = toolcall_store.put(&key, data.into()).await {
-            return format!("Error: Failed to store pending tool call: {}", e);
-        }
+        let record = serde_json::to_vec(&pending_call)
+            .map_err(|e| format!("Error: Failed to serialize tool call: {}", e))?;
+        toolcall_store
+            .put(&key, record.into())
+            .await
+            .map_err(|e| format!("Error: Failed to store pending tool call: {}", e))?;
 
-        // 6. Publish SSE event
         self.publish_sse_event(
             "tool_call_pending",
             &serde_json::json!({
                 "call_id": &call_id,
                 "agent_id": &self.agent_id,
                 "tool_name": tool_name,
-                "arguments": &arguments,
+                "arguments": arguments,
                 "round": round,
                 "phase": &phase,
             }),
         )
         .await;
-
         info!(
             agent = %self.agent_id,
             tool = %tool_name,
             call_id = %call_id,
             "User tool call published. Waiting for response..."
         );
+        Ok((call_id, key))
+    }
 
-        // Deadline from the budget measured before publishing. Re-reading it here
-        // would only shave off the microseconds the publish took.
-        let deadline = remaining.saturating_sub(reserve);
-
-        // 8. Watch for response with timeout
-        let result = self
-            .wait_for_response(&toolcall_store, &key, deadline)
-            .await;
-
-        match result {
-            WaitResult::Responded(response_text) => {
+    /// Wait up to `deadline` for the call's answer; announce it, or expire the
+    /// call when none came.
+    async fn await_answer(
+        &self,
+        toolcall_store: &async_nats::jetstream::kv::Store,
+        key: &str,
+        call_id: &str,
+        tool_name: &str,
+        deadline: Duration,
+    ) -> WaitResult {
+        let waited = self.wait_for_response(toolcall_store, key, deadline).await;
+        match &waited {
+            WaitResult::Responded(_) => {
                 self.publish_sse_event(
                     "tool_call_responded",
                     &serde_json::json!({
-                        "call_id": &call_id,
+                        "call_id": call_id,
                         "agent_id": &self.agent_id,
                         "tool_name": tool_name,
                     }),
                 )
                 .await;
-                info!(
-                    agent = %self.agent_id,
-                    call_id = %call_id,
-                    "User tool call responded."
-                );
+                info!(agent = %self.agent_id, call_id = %call_id, "User tool call responded.");
+            }
+            WaitResult::Timeout => {
+                self.expire_call(toolcall_store, key, call_id, tool_name)
+                    .await;
+            }
+            WaitResult::Error(e) => {
+                warn!(call_id = %call_id, error = %e, "Error waiting for tool call response");
+            }
+        }
+        waited
+    }
+
+    /// What the model reads for a call's outcome.
+    fn render(&self, tool_name: &str, call_id: &str, waited: WaitResult) -> String {
+        match waited {
+            WaitResult::Responded(response_text) => {
                 // Wrap in tags to delimit untrusted content; escape to prevent XML breakout.
                 // Attribute values use escape_xml_attr (includes quote escaping).
                 let escaped = escape_xml(&response_text);
                 let safe_tool = escape_xml_attr(tool_name);
-                let safe_call = escape_xml_attr(&call_id);
+                let safe_call = escape_xml_attr(call_id);
                 format!(
                     "<user_tool_result tool=\"{}\" call_id=\"{}\">{}</user_tool_result>",
                     safe_tool, safe_call, escaped
                 )
             }
             WaitResult::Timeout => {
-                self.expire_call(&toolcall_store, &key, &call_id, tool_name)
-                    .await;
                 let remaining_after = self.remaining_budget();
                 format!(
                     "[No response yet — you have {:.0}s remaining to finalize your proposal \
@@ -325,11 +595,61 @@ impl UserToolHandler {
                     remaining_after.as_secs_f64()
                 )
             }
-            WaitResult::Error(e) => {
-                warn!(call_id = %call_id, error = %e, "Error waiting for tool call response");
-                format!("Error waiting for user response: {}", e)
-            }
+            WaitResult::Error(e) => format!("Error waiting for user response: {}", e),
         }
+    }
+
+    /// Ask the orchestrator's relay to place the call and bring back its answer.
+    /// `None` when there is no relay to ask (an older orchestrator, or the
+    /// request not allowed), so the caller can go to the bucket itself.
+    async fn call_through_relay(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        round: u32,
+        phase: DeliberationPhase,
+        deadline: Duration,
+    ) -> Option<String> {
+        let subject =
+            toolcall_relay_subject(&self.subject_prefix, &self.session_id, &self.agent_id);
+        // Subscribe before asking, so an answer can never arrive unheard.
+        let answer_to = self.nats_client.new_inbox();
+        let mut answers = self.nats_client.subscribe(answer_to.clone()).await.ok()?;
+        let request = RelayedToolCall {
+            tool_name: tool_name.to_string(),
+            arguments: arguments.clone(),
+            round,
+            phase,
+            wait_ms: deadline.as_millis().min(u64::MAX as u128) as u64,
+            answer_to,
+        };
+        let payload = serde_json::to_vec(&request).ok()?;
+        let acked = tokio::time::timeout(
+            RELAY_ACK_TIMEOUT,
+            self.nats_client.request(subject, payload.into()),
+        )
+        .await;
+        let ack = match acked {
+            Ok(Ok(msg)) => msg,
+            // No responders, a refused publish, or silence: no relay here.
+            _ => return None,
+        };
+        let call_id = match serde_json::from_slice::<RelayReply>(&ack.payload).ok()? {
+            RelayReply::Accepted { call_id } => call_id,
+            RelayReply::Refused { reason } => return Some(format!("Error: {reason}")),
+        };
+        let answer = tokio::time::timeout(deadline + RELAY_ANSWER_GRACE, answers.next()).await;
+        let waited = match answer {
+            Ok(Some(msg)) => match serde_json::from_slice::<RelayAnswer>(&msg.payload) {
+                Ok(RelayAnswer::Responded { result, .. }) => WaitResult::Responded(result),
+                Ok(RelayAnswer::Timeout { .. }) => WaitResult::Timeout,
+                Ok(RelayAnswer::Error { message }) => WaitResult::Error(message),
+                Err(e) => WaitResult::Error(format!("unreadable relay answer: {e}")),
+            },
+            Ok(None) => WaitResult::Error("the relay's answer subscription closed".into()),
+            Err(_) => WaitResult::Timeout,
+        };
+        Some(self.render(tool_name, &call_id, waited))
     }
 
     async fn get_or_create_bucket(
@@ -672,6 +992,165 @@ mod tests {
             js.get_key_value(&bucket).await.is_err(),
             "a question that cannot be waited for must not create {bucket}"
         );
+    }
+
+    #[test]
+    fn the_relay_subject_ends_in_the_agent_so_a_grant_can_be_confined_to_it() {
+        assert_eq!(
+            toolcall_relay_subject("nsed", "thread-1", "Corepunk42"),
+            "nsed.thread-1.toolcall.Corepunk42"
+        );
+        // Ids cannot add tokens or wildcards.
+        assert_eq!(
+            toolcall_relay_subject("nsed", "a.b", "x.>"),
+            "nsed.a_b.toolcall.x__"
+        );
+    }
+
+    #[test]
+    fn the_relay_answers_only_inboxes() {
+        assert!(is_inbox("_INBOX.abc.def"));
+        for bad in [
+            "_INBOX.",
+            "nsed.job.result.x",
+            "_INBOX.>",
+            "_INBOX.*",
+            "_INBOX.a b",
+            "",
+        ] {
+            assert!(!is_inbox(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn relay_messages_carry_their_outcome() {
+        let reply = serde_json::to_value(RelayReply::Accepted {
+            call_id: "c".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({"outcome": "accepted", "call_id": "c"})
+        );
+        let answer: RelayAnswer =
+            serde_json::from_value(serde_json::json!({"outcome": "timeout", "call_id": "c"}))
+                .unwrap();
+        assert_eq!(
+            answer,
+            RelayAnswer::Timeout {
+                call_id: "c".into()
+            }
+        );
+    }
+
+    /// Answer the first pending call that appears in `bucket` with `result`, as
+    /// the client does through `POST /deliberation/{id}/tool-calls/{call}`.
+    async fn answer_first_call(
+        js: async_nats::jetstream::Context,
+        bucket: String,
+        result: &'static str,
+    ) {
+        let store = js.get_key_value(&bucket).await.unwrap();
+        let mut watch = store.watch_all().await.unwrap();
+        while let Some(Ok(entry)) = watch.next().await {
+            let Ok(mut call) = serde_json::from_slice::<PendingToolCall>(&entry.value) else {
+                continue;
+            };
+            if call.status != ToolCallStatus::Pending {
+                continue;
+            }
+            call.status = ToolCallStatus::Responded;
+            call.result = Some(result.to_string());
+            store
+                .update(
+                    &entry.key,
+                    serde_json::to_vec(&call).unwrap().into(),
+                    entry.revision,
+                )
+                .await
+                .unwrap();
+            return;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_goes_through_the_relay_under_the_agent_the_subject_names() {
+        let Some((client, js)) = js().await else {
+            eprintln!("Skipping: NATS unavailable");
+            return;
+        };
+        let prefix = format!("relay{}", Uuid::new_v4().simple());
+        let job = "job-1".to_string();
+        let bucket = toolcalls_bucket_name(&prefix, &job);
+        // The orchestrator makes the bucket when the job offers user tools.
+        js.create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.clone(),
+            history: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let relay = ToolCallRelay::new(client.clone(), js.clone(), prefix.clone())
+            .serve()
+            .await
+            .unwrap();
+        let answering = tokio::spawn(answer_first_call(js.clone(), bucket.clone(), "forty-two"));
+
+        let handler = UserToolHandler::new(
+            client.clone(),
+            js.clone(),
+            job.clone(),
+            "ALPHA".into(),
+            60.0,
+        )
+        .with_subject_prefix(prefix.clone())
+        .with_finalization_reserve(1.0, 0.01);
+        let answer = handler
+            .handle_call(
+                "user_workspace_read_file",
+                r#"{"path":"a.rs"}"#,
+                1,
+                DeliberationPhase::Proposing,
+            )
+            .await;
+        assert!(
+            answer.contains("<user_tool_result tool=\"user_workspace_read_file\""),
+            "{answer}"
+        );
+        assert!(answer.contains("forty-two"), "{answer}");
+        answering.await.unwrap();
+
+        // Recorded under the agent from the subject.
+        let store = js.get_key_value(&bucket).await.unwrap();
+        let mut keys = store.keys().await.unwrap();
+        let key = keys.next().await.unwrap().unwrap();
+        let call: PendingToolCall =
+            serde_json::from_slice(&store.get(&key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(call.agent_id, "ALPHA");
+        assert_eq!(call.status, ToolCallStatus::Responded);
+
+        // A job that offered no user tools has no bucket: refused, none made.
+        let other = UserToolHandler::new(
+            client.clone(),
+            js.clone(),
+            "job-2".into(),
+            "ALPHA".into(),
+            60.0,
+        )
+        .with_subject_prefix(prefix.clone())
+        .with_finalization_reserve(1.0, 0.01);
+        let refused = other
+            .handle_call("user_x", "{}", 1, DeliberationPhase::Proposing)
+            .await;
+        assert!(refused.contains("offers no user tools"), "{refused}");
+        assert!(
+            js.get_key_value(toolcalls_bucket_name(&prefix, "job-2"))
+                .await
+                .is_err()
+        );
+
+        relay.abort();
+        let _ = js.delete_key_value(&bucket).await;
     }
 
     #[test]
