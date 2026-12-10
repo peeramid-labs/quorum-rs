@@ -3,6 +3,7 @@ pub mod common;
 pub mod job_detail;
 pub mod main_menu;
 pub mod orchestrators;
+pub mod pending_editor;
 pub mod policies;
 pub mod rooms;
 pub mod settings;

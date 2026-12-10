@@ -3,7 +3,8 @@ use tokio::task::JoinHandle;
 
 use std::sync::Arc;
 
-use crate::cli::local_tools::{self, LocalTools};
+use crate::cli::local_tools::{self, JobTools, LocalTools};
+use crate::cli::pending_files::WriteGrant;
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
 use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id};
 use crate::cli::tui::event::DataEvent;
@@ -51,23 +52,25 @@ fn reconcile_decision(res: &Result<JobResult, RemoteError>) -> ReconcileAction {
 pub struct TuiClient {
     tx: mpsc::UnboundedSender<DataEvent>,
     sse_handle: Option<JoinHandle<()>>,
+    /// Files the next submitted job may write (its thread's pending files).
+    next_writes: std::sync::Mutex<Option<Arc<WriteGrant>>>,
 }
 
-/// Submit `req`, offering read access to the workspace's shared directories
-/// (read fresh, so a change in the Workspace tab applies to the next send) and
-/// answering the job's calls to them once it has an id.
+/// Submit `req`, offering `tools`, and answer the job's calls to them once it
+/// has an id. What a write grant created is reported as `FilesWritten`.
 async fn submit_offering(
     remote: &RemoteOrchestrator,
     mut req: DeliberationRequest,
-    tools: Option<Arc<LocalTools>>,
+    tools: JobTools,
+    tx: &mpsc::UnboundedSender<DataEvent>,
 ) -> Result<String, RemoteError> {
-    if let Some(t) = &tools {
-        local_tools::offer(&mut req, t);
-    }
+    tools.offer(&mut req);
     let job_id = remote.submit(&req).await?;
-    if let Some(t) = tools {
-        local_tools::spawn_responder(remote.clone(), job_id.clone(), t);
-    }
+    let tx = tx.clone();
+    let on_written: local_tools::OnWritten = Box::new(move |report| {
+        let _ = tx.send(DataEvent::FilesWritten(report));
+    });
+    local_tools::spawn_responder(remote.clone(), job_id.clone(), tools, Some(on_written));
     Ok(job_id)
 }
 
@@ -76,6 +79,21 @@ impl TuiClient {
         Self {
             tx,
             sse_handle: None,
+            next_writes: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Let the next job submitted write `grant`'s files.
+    pub fn write_next_job(&self, grant: Option<WriteGrant>) {
+        if let Ok(mut slot) = self.next_writes.lock() {
+            *slot = grant.map(Arc::new);
+        }
+    }
+
+    fn job_tools(&self) -> JobTools {
+        JobTools {
+            read: LocalTools::from_env().map(Arc::new),
+            write: self.next_writes.lock().ok().and_then(|mut g| g.take()),
         }
     }
 
@@ -161,10 +179,17 @@ impl TuiClient {
                 let jobs = super::thread_jobs_from_list(&jobs);
                 // A job still running from an earlier session keeps getting its
                 // workspace reads answered.
-                if let Some(tools) = LocalTools::from_env().map(Arc::new) {
-                    for job_id in jobs.keys() {
-                        local_tools::spawn_responder(remote.clone(), job_id.clone(), tools.clone());
-                    }
+                let tools = JobTools {
+                    read: LocalTools::from_env().map(Arc::new),
+                    write: None,
+                };
+                for job_id in jobs.keys() {
+                    local_tools::spawn_responder(
+                        remote.clone(),
+                        job_id.clone(),
+                        tools.clone(),
+                        None,
+                    );
                 }
                 if !jobs.is_empty() {
                     let _ = tx.send(DataEvent::ThreadJobsLoaded { jobs });
@@ -382,6 +407,7 @@ impl TuiClient {
         conversation_id: Option<String>,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
             let policies = match remote.discover_policies().await {
                 Ok(p) => p,
@@ -415,7 +441,7 @@ impl TuiClient {
             if conversation_id.is_some() {
                 req.conversation_id = conversation_id;
             }
-            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -440,8 +466,9 @@ impl TuiClient {
         orch_name: String,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
-            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -468,6 +495,7 @@ impl TuiClient {
         orch_name: String,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
             // Step 1: push policy
             if let Err(e) = remote.push_policy(&policy_name, &policy_config).await {
@@ -479,7 +507,7 @@ impl TuiClient {
             }
 
             // Step 2: submit
-            match submit_offering(&remote, req, LocalTools::from_env().map(Arc::new)).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -602,13 +630,18 @@ mod tests {
         let tools = LocalTools::new(dir.path(), &["src".into()]).unwrap();
 
         let req = build_request_raw_policy_id("p", "q");
-        let job = submit_offering(&remote, req, Some(Arc::new(tools)))
-            .await
-            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let with = JobTools {
+            read: Some(Arc::new(tools)),
+            write: None,
+        };
+        let job = submit_offering(&remote, req, with, &tx).await.unwrap();
         assert_eq!(job, "j-tools");
         let req = build_request_raw_policy_id("p", "q");
         assert_eq!(
-            submit_offering(&remote, req, None).await.unwrap(),
+            submit_offering(&remote, req, JobTools::default(), &tx)
+                .await
+                .unwrap(),
             "j-plain"
         );
     }
