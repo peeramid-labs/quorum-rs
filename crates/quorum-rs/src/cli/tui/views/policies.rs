@@ -269,6 +269,7 @@ impl View for PoliciesView {
                             h_chunks[1],
                             policy,
                             self.eligible.get(&policy.policy_id),
+                            "Press Enter to create a room from this policy",
                         );
                     }
                 } else {
@@ -506,11 +507,12 @@ fn eligible_lines(eligible: Option<&LoadState<Vec<EligibleAgent>>>) -> Vec<Line<
 }
 
 /// Render a detail panel for a single policy.
-fn draw_policy_detail(
+pub(crate) fn draw_policy_detail(
     frame: &mut Frame,
     area: Rect,
     policy: &PolicyInfo,
     eligible: Option<&LoadState<Vec<EligibleAgent>>>,
+    hint: &str,
 ) {
     let policy_type = if policy.is_role_based {
         "Role-based"
@@ -558,7 +560,7 @@ fn draw_policy_detail(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Press Enter to create a room from this policy",
+        hint.to_string(),
         Style::default().fg(Color::DarkGray),
     )));
 
