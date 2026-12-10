@@ -7,7 +7,7 @@ tagline: Let a deliberation's agents list, find, grep and read chosen directorie
 
 A deliberation runs on remote agents that cannot see your checkout. Share
 directories of it and every deliberation you start from that directory (`quorum
-tui` or `quorum run`) offers the agents four read-only tools, answered from your
+tui` or `quorum run`) offers the agents read-only tools, answered from your
 disk by the client while the job runs:
 
 | Tool (as the agent sees it) | Does |
@@ -17,6 +17,7 @@ disk by the client while the job runs:
 | `user_workspace_grep` | `grep -rEn` over the shared directories, paginated |
 | `user_workspace_read_file` | Reads a file with numbered lines, by `start_line`/`max_lines` |
 | `user_workspace_git` | Read-only git in a shared repository: `grep`, `log`, `show`, `diff`, `blame`, `ls-files`, `ls-tree`, `shortlog`, `status`, `rev-parse`, `describe`, and `branch`/`tag` to list. `filter` (regex, `invert`) and `max_lines` narrow the output as `\| grep -E … \| head` would |
+| `user_workspace_ast` | Syntax search over the shared directories via ast-grep: a pattern like `console.log($ARGS)` or `fn $NAME() {}` matches every node of that shape. `lang` restricts to one of rust, typescript, tsx, javascript, python, go, json or yaml (omit to auto-detect per file). Returns `path:line:col: source` per match |
 
 Nothing outside a shared directory is read, symlinks included. `user_workspace_git`
 is offered only for repositories shared from their root, since history would
