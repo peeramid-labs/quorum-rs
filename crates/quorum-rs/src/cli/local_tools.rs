@@ -28,6 +28,10 @@ use crate::cli::remote::RemoteOrchestrator;
 use crate::request::DeliberationRequest;
 use crate::tools::{ScopedGrepTool, Tool};
 
+#[path = "local_ast.rs"]
+mod ast;
+pub use ast::AST;
+
 #[path = "local_git.rs"]
 mod git;
 pub use git::GIT;
@@ -371,6 +375,7 @@ impl LocalTools {
             },
         ];
         defs.extend(self.git_definition());
+        defs.extend(self.ast_definition());
         defs
     }
 
@@ -379,7 +384,7 @@ impl LocalTools {
     pub fn handles(tool_name: &str) -> bool {
         matches!(
             tool_name.strip_prefix("user_").unwrap_or(tool_name),
-            LIST_FILES | READ_FILE | GREP | FIND_FILES | GIT
+            LIST_FILES | READ_FILE | GREP | FIND_FILES | GIT | AST
         )
     }
 
@@ -392,6 +397,7 @@ impl LocalTools {
             GREP => self.grep(arguments).await,
             FIND_FILES => self.find(arguments),
             GIT => self.git(arguments).await,
+            AST => self.ast(arguments),
             other => Err(format!("unknown tool {other:?}")),
         };
         let text = answer.unwrap_or_else(|e| json!({ "error": e }).to_string());
@@ -1277,7 +1283,10 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        assert_eq!(names, ["ask_user", LIST_FILES, READ_FILE, FIND_FILES, GREP]);
+        assert_eq!(
+            names,
+            ["ask_user", LIST_FILES, READ_FILE, FIND_FILES, GREP, AST]
+        );
     }
 
     #[test]
