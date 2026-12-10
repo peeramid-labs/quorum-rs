@@ -2262,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_asks_for_each_highlighted_policys_agents() {
+    fn the_picker_asks_for_each_highlighted_policies_agents() {
         use crate::cli::tui::event::{DataEvent, PolicyInfo};
         let (_t, mut v) = view();
         let policy = |id: &str, name: &str| -> PolicyInfo {
