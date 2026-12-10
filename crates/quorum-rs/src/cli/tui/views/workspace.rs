@@ -1,10 +1,14 @@
 //! Workspace tab: choose which directories of the working directory agents may
-//! read during a deliberation.
+//! read during a deliberation, and queue new files for a council to write.
 //!
 //! A directory tree (expand/collapse) with an fzf-style filter over every
 //! directory path. Each toggle is saved at once to `.quorum/workspace.yml`
 //! (see [`crate::cli::local_tools`]), so the next deliberation offers exactly
 //! what is ticked here.
+//!
+//! `+` queues a pending file (name and spec) under the selected directory, as
+//! often as wanted; `t` assigns the pending files to a thread, new or existing,
+//! and opens it to write the prompt (see [`crate::cli::pending_files`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -19,8 +23,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 
 use super::common::{ListState, render_key_hints};
+use super::pending_editor::{EditorOutcome, PendingEditor, PickerOutcome, ThreadPicker};
 use super::{StatusLevel, View, ViewAction};
 use crate::cli::local_tools::{SKIPPED_DIRS, ShareSettings};
+use crate::cli::pending_files::{PendingFiles, PendingItem};
+use crate::cli::thread::{Thread, ThreadStore};
+use crate::cli::tui::app::ViewId;
 use crate::cli::tui::event::{self, AppEvent};
 
 /// The workspace itself, as a shared entry and the tree's root row.
@@ -37,6 +45,8 @@ struct Row {
     rel: String,
     depth: usize,
     has_children: bool,
+    /// A queued file or directory, not on disk yet.
+    pending: bool,
 }
 
 /// How a directory stands against the share.
@@ -64,11 +74,22 @@ pub struct WorkspaceView {
     index: Option<Vec<String>>,
     /// The operator has never chosen for this workspace.
     first_run: bool,
+    /// Files and directories queued for a council to write.
+    pending: PendingFiles,
+    editor: Option<PendingEditor>,
+    picker: Option<ThreadPicker>,
+    store: ThreadStore,
 }
 
 impl WorkspaceView {
     pub fn new(base: PathBuf) -> Self {
+        Self::with_store(base, ThreadStore::new())
+    }
+
+    /// The tab over the workspace at `base`, keeping threads it makes in `store`.
+    pub fn with_store(base: PathBuf, store: ThreadStore) -> Self {
         let saved = ShareSettings::load(&base);
+        let pending = PendingFiles::load(&base);
         let first_run = saved.is_none();
         let shared: BTreeSet<String> = saved.unwrap_or_default().shared.into_iter().collect();
         let mut expanded = BTreeSet::new();
@@ -83,6 +104,10 @@ impl WorkspaceView {
             typing: false,
             index: None,
             first_run,
+            pending,
+            editor: None,
+            picker: None,
+            store,
         };
         view.rebuild();
         view
@@ -139,16 +164,41 @@ impl WorkspaceView {
 
     fn push_tree(&self, rel: &str, depth: usize, rows: &mut Vec<Row>) {
         let children = Self::subdirs(&self.abs(rel));
+        let queued: Vec<&PendingItem> = self
+            .pending
+            .items
+            .iter()
+            .filter(|i| self.anchor(&i.path) == rel)
+            .collect();
         rows.push(Row {
             rel: rel.to_string(),
             depth,
-            has_children: !children.is_empty(),
+            has_children: !children.is_empty() || !queued.is_empty(),
+            pending: false,
         });
         if self.expanded.contains(rel) {
             for name in children {
                 self.push_tree(&Self::join(rel, &name), depth + 1, rows);
             }
+            rows.extend(queued.into_iter().map(|i| Row {
+                rel: i.path.clone(),
+                depth: depth + 1,
+                has_children: false,
+                pending: true,
+            }));
         }
+    }
+
+    /// The deepest directory on disk that a queued path sits under.
+    fn anchor(&self, path: &str) -> String {
+        let mut p = Path::new(path).parent();
+        while let Some(dir) = p.filter(|d| !d.as_os_str().is_empty()) {
+            if self.base.join(dir).is_dir() {
+                return dir.to_string_lossy().into_owned();
+            }
+            p = dir.parent();
+        }
+        WHOLE.to_string()
     }
 
     fn build_index(&self) -> Vec<String> {
@@ -190,6 +240,7 @@ impl WorkspaceView {
                 rel: p.clone(),
                 depth: 0,
                 has_children: false,
+                pending: false,
             })
             .collect()
     }
@@ -232,7 +283,14 @@ impl WorkspaceView {
     }
 
     fn toggle(&mut self) -> Option<ViewAction> {
-        let rel = self.rows.get(self.list.selected)?.rel.clone();
+        let row = self.rows.get(self.list.selected)?;
+        if row.pending {
+            return Some(ViewAction::SetStatus(
+                "A pending file is written by a council, not shared — e to edit, d to drop".into(),
+                StatusLevel::Info,
+            ));
+        }
+        let rel = row.rel.clone();
         match self.mark(&rel) {
             Mark::Shared => {
                 self.shared.remove(&rel);
@@ -347,6 +405,193 @@ impl WorkspaceView {
 }
 
 impl WorkspaceView {
+    /// The directory a new pending file goes in: the selected directory, or
+    /// the one a selected pending file sits under.
+    fn target_dir(&self) -> String {
+        match self.rows.get(self.list.selected) {
+            Some(r) if r.pending => self.anchor(&r.rel),
+            Some(r) => r.rel.clone(),
+            None => WHOLE.to_string(),
+        }
+    }
+
+    fn selected_pending(&self) -> Option<PendingItem> {
+        let row = self.rows.get(self.list.selected).filter(|r| r.pending)?;
+        self.pending
+            .items
+            .iter()
+            .find(|i| i.path == row.rel)
+            .cloned()
+    }
+
+    fn save_pending(&mut self, done: String) -> ViewAction {
+        match self.pending.save(&self.base) {
+            Ok(()) => ViewAction::SetStatus(done, StatusLevel::Success),
+            Err(e) => ViewAction::SetStatus(format!("Not saved: {e}"), StatusLevel::Error),
+        }
+    }
+
+    fn open_editor(&mut self) {
+        self.editor = Some(match self.selected_pending() {
+            Some(item) => {
+                let dir = self.anchor(&item.path);
+                let name = match item.path.strip_prefix(&format!("{dir}/")) {
+                    Some(n) if dir != WHOLE => n.to_string(),
+                    _ => item.path.clone(),
+                };
+                let name = if item.dir { format!("{name}/") } else { name };
+                PendingEditor::edit(dir, item.path, name, item.spec)
+            }
+            None => PendingEditor::new(self.target_dir()),
+        });
+    }
+
+    /// Queue (or re-queue, when editing) what the editor holds. The editor
+    /// stays open on a refused name, so it can be fixed.
+    fn finish_editor(&mut self, name: &str, spec: &str) -> ViewAction {
+        let Some(editor) = self.editor.clone() else {
+            return ViewAction::SetStatus(String::new(), StatusLevel::Info);
+        };
+        let full = if editor.dir == WHOLE {
+            name.to_string()
+        } else {
+            format!("{}/{name}", editor.dir)
+        };
+        let before = self.pending.clone();
+        let thread = editor.editing.as_deref().and_then(|old| {
+            let t = self
+                .pending
+                .items
+                .iter()
+                .find(|i| i.path == old)?
+                .thread
+                .clone();
+            self.pending.remove(old);
+            t
+        });
+        match self.pending.add(&self.base, &full, spec) {
+            Ok(path) => {
+                if let Some(item) = self.pending.items.iter_mut().find(|i| i.path == path) {
+                    item.thread = thread;
+                }
+                self.editor = None;
+                self.expanded.insert(self.anchor(&path));
+                self.rebuild();
+                if let Some(i) = self.rows.iter().position(|r| r.pending && r.rel == path) {
+                    self.list.selected = i;
+                }
+                self.save_pending(format!(
+                    "{path} pending — + for another, t to hand them to a thread"
+                ))
+            }
+            Err(e) => {
+                self.pending = before;
+                ViewAction::SetStatus(e, StatusLevel::Error)
+            }
+        }
+    }
+
+    fn drop_pending(&mut self) -> Option<ViewAction> {
+        let dropped = self.selected_pending()?;
+        self.pending.remove(&dropped.path);
+        self.rebuild();
+        Some(self.save_pending(format!("{} dropped", dropped.path)))
+    }
+
+    fn open_picker(&mut self) -> ViewAction {
+        let count = self.pending.unassigned().count();
+        if count == 0 {
+            return ViewAction::SetStatus(
+                "Nothing pending to assign — + adds a file".into(),
+                StatusLevel::Info,
+            );
+        }
+        let threads = self
+            .store
+            .list()
+            .into_iter()
+            .map(|t| (t.id, t.subject))
+            .collect();
+        self.picker = Some(ThreadPicker::new(threads, count));
+        ViewAction::SetStatus(String::new(), StatusLevel::Info)
+    }
+
+    /// Assign the unassigned pending files to `thread` (a new one when `None`)
+    /// and open it, to write the prompt.
+    fn assign(&mut self, thread: Option<String>) -> ViewAction {
+        self.picker = None;
+        let id = match thread {
+            Some(id) => id,
+            None => {
+                let names: Vec<String> = self
+                    .pending
+                    .unassigned()
+                    .map(|i| i.path.rsplit('/').next().unwrap_or(&i.path).to_string())
+                    .collect();
+                let subject = format!("Write {}", names.join(", "));
+                let t = Thread::new(super::common::truncate(&subject, 60));
+                if let Err(e) = self.store.save(&t) {
+                    return ViewAction::SetStatus(
+                        format!("No thread made: {e}"),
+                        StatusLevel::Error,
+                    );
+                }
+                t.id
+            }
+        };
+        self.pending.assign_unassigned(&id);
+        if let Err(e) = self.pending.save(&self.base) {
+            return ViewAction::SetStatus(format!("Not saved: {e}"), StatusLevel::Error);
+        }
+        ViewAction::Push(ViewId::Thread { id: Some(id) })
+    }
+
+    /// The overlays, when one is open: it takes every key.
+    fn update_overlay(&mut self, event: &Event) -> Option<Option<ViewAction>> {
+        if let Some(editor) = self.editor.as_mut() {
+            return Some(match editor.update(event) {
+                EditorOutcome::Continue => None,
+                EditorOutcome::Cancel => {
+                    self.editor = None;
+                    None
+                }
+                EditorOutcome::Save { name, spec } => Some(self.finish_editor(&name, &spec)),
+            });
+        }
+        let picker = self.picker.as_mut()?;
+        Some(match picker.update(event) {
+            PickerOutcome::Continue => None,
+            PickerOutcome::Cancel => {
+                self.picker = None;
+                None
+            }
+            PickerOutcome::Pick(t) => Some(self.assign(t)),
+        })
+    }
+
+    /// Pending keys: `+` queues a file, `e` edits one, `d` drops it, `t`
+    /// assigns them to a thread.
+    fn update_pending(&mut self, event: &Event) -> Option<Option<ViewAction>> {
+        let on_pending = self.selected_pending().is_some();
+        if event::is_key(event, 't') {
+            return Some(Some(self.open_picker()));
+        }
+        if on_pending && event::is_key(event, 'd') {
+            return Some(self.drop_pending());
+        }
+        if event::is_key(event, '+') {
+            self.editor = Some(PendingEditor::new(self.target_dir()));
+            return Some(None);
+        }
+        if on_pending && (event::is_key(event, 'e') || event::is_enter(event)) {
+            self.open_editor();
+            return Some(None);
+        }
+        None
+    }
+}
+
+impl WorkspaceView {
     /// Share keys: `Space` toggles, `a` shares all, `n` none.
     fn update_share(&mut self, event: &Event) -> Option<Option<ViewAction>> {
         if event::is_key(event, ' ') {
@@ -414,6 +659,7 @@ impl WorkspaceView {
                     Style::default().fg(Color::DarkGray),
                 ),
             ]),
+            self.pending_line(),
         ])
         .wrap(Wrap { trim: true })
         .block(Block::default().borders(Borders::BOTTOM));
@@ -438,7 +684,77 @@ impl WorkspaceView {
         );
     }
 
+    fn pending_line(&self) -> Line<'static> {
+        let unassigned = self.pending.unassigned().count();
+        let assigned = self.pending.items.len() - unassigned;
+        let mut spans = vec![Span::styled(
+            "Pending: ",
+            Style::default().fg(Color::Yellow),
+        )];
+        if unassigned > 0 {
+            spans.push(Span::styled(
+                format!("{unassigned} to assign — t: hand them to a thread"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::raw(
+                "+ on a directory queues a new file for a council to write",
+            ));
+        }
+        if assigned > 0 {
+            spans.push(Span::styled(
+                format!("   ({assigned} waiting in threads)"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    fn pending_item(&self, row: &Row, selected: bool) -> ListItem<'static> {
+        let queued = self.pending.items.iter().find(|i| i.path == row.rel);
+        let anchor = self.anchor(&row.rel);
+        let name = match row.rel.strip_prefix(&format!("{anchor}/")) {
+            Some(n) if anchor != WHOLE => n.to_string(),
+            _ => row.rel.clone(),
+        };
+        let (name, state) = match queued {
+            Some(i) if i.dir => (format!("{name}/"), i.thread.as_ref()),
+            Some(i) => (name, i.thread.as_ref()),
+            None => (name, None),
+        };
+        let state = if state.is_some() {
+            "assigned"
+        } else {
+            "pending"
+        };
+        let spec = queued
+            .map(|i| i.spec.lines().next().unwrap_or_default().to_string())
+            .unwrap_or_default();
+        let style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(if selected {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            });
+        ListItem::new(Line::from(vec![
+            Span::raw(if selected { "▸" } else { " " }),
+            Span::raw("  ".repeat(row.depth)),
+            Span::styled("✚   ", Style::default().fg(Color::Yellow)),
+            Span::styled(name, style),
+            Span::styled(
+                format!("  {state}  {}", super::common::truncate(&spec, 50)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]))
+    }
+
     fn row_item(&self, row: &Row, selected: bool) -> ListItem<'static> {
+        if row.pending {
+            return self.pending_item(row, selected);
+        }
         let (box_, color) = match self.mark(&row.rel) {
             Mark::Shared => ("[x]", Color::Green),
             Mark::Covered => ("[+]", Color::Green),
@@ -488,8 +804,10 @@ impl WorkspaceView {
                 ("→←", "Open/close"),
                 ("Space", "Share"),
                 ("/", "Filter"),
-                ("a", "Share all"),
-                ("n", "Share none"),
+                ("+", "New file"),
+                ("e/d", "Edit/drop"),
+                ("t", "To thread"),
+                ("a/n", "Share all/none"),
             ]
         };
         render_key_hints(frame, area, hints);
@@ -498,13 +816,16 @@ impl WorkspaceView {
 
 impl View for WorkspaceView {
     fn captures_input(&self) -> bool {
-        self.typing
+        self.typing || self.editor.is_some() || self.picker.is_some()
     }
 
     fn update(&mut self, app_event: &AppEvent) -> Option<ViewAction> {
         let AppEvent::Terminal(event) = app_event else {
             return None;
         };
+        if let Some(action) = self.update_overlay(event) {
+            return action;
+        }
         if self.typing {
             return self.update_typing(event);
         }
@@ -522,6 +843,9 @@ impl View for WorkspaceView {
             self.filter.get_or_insert_with(String::new);
             return None;
         }
+        if let Some(action) = self.update_pending(event) {
+            return action;
+        }
         if let Some(action) = self.update_share(event) {
             return action;
         }
@@ -532,7 +856,7 @@ impl View for WorkspaceView {
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
         let filter_h = if self.filter.is_some() { 1 } else { 0 };
         let chunks = Layout::vertical([
-            Constraint::Length(4),
+            Constraint::Length(5),
             Constraint::Length(filter_h),
             Constraint::Min(0),
             Constraint::Length(1),
@@ -557,6 +881,12 @@ impl View for WorkspaceView {
             chunks[2],
         );
         self.draw_hints(frame, chunks[3]);
+        if let Some(editor) = &self.editor {
+            editor.draw(frame, area);
+        }
+        if let Some(picker) = self.picker.as_mut() {
+            picker.draw(frame, area);
+        }
     }
 }
 
@@ -704,6 +1034,146 @@ mod tests {
         assert!(v.filter.is_none());
         assert!(!v.captures_input());
         assert_eq!(rels(&v), [".", "docs", "src"]);
+    }
+
+    fn view_with_threads(d: &tempfile::TempDir, threads: &tempfile::TempDir) -> WorkspaceView {
+        WorkspaceView::with_store(
+            d.path().to_path_buf(),
+            ThreadStore::with_dir(threads.path().to_path_buf()),
+        )
+    }
+
+    fn type_(v: &mut WorkspaceView, s: &str) {
+        for c in s.chars() {
+            v.update(&key(KeyCode::Char(c)));
+        }
+    }
+
+    fn ctrl_s() -> AppEvent {
+        AppEvent::Terminal(Event::Key(KeyEvent {
+            code: KeyCode::Char('s'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }))
+    }
+
+    #[test]
+    fn plus_queues_files_under_the_selected_directory_repeatedly() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
+        v.update(&key(KeyCode::Char('+')));
+        assert!(v.captures_input());
+        type_(&mut v, "new/mod.rs");
+        v.update(&key(KeyCode::Enter));
+        type_(&mut v, "the module");
+        let a = v.update(&ctrl_s());
+        assert!(
+            matches!(a, Some(ViewAction::SetStatus(_, StatusLevel::Success))),
+            "{a:?}"
+        );
+        assert!(!v.captures_input());
+        // Shown under src/, selected, and saved.
+        assert_eq!(v.rows[v.list.selected].rel, "src/new/mod.rs");
+        assert!(v.rows[v.list.selected].pending);
+        // Again, a directory this time.
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "fixtures/");
+        v.update(&key(KeyCode::Enter));
+        let saved = PendingFiles::load(d.path());
+        let paths: Vec<_> = saved
+            .items
+            .iter()
+            .map(|i| (i.path.as_str(), i.dir))
+            .collect();
+        assert_eq!(paths, [("src/new/mod.rs", false), ("src/fixtures", true)]);
+        assert_eq!(saved.items[0].spec, "the module");
+    }
+
+    #[test]
+    fn a_refused_name_keeps_the_editor_open() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "../escape.rs");
+        let a = v.update(&ctrl_s());
+        assert!(matches!(
+            a,
+            Some(ViewAction::SetStatus(_, StatusLevel::Error))
+        ));
+        assert!(v.editor.is_some());
+        assert!(PendingFiles::load(d.path()).items.is_empty());
+    }
+
+    #[test]
+    fn pending_files_are_edited_and_dropped() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "docs");
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "a.md");
+        v.update(&ctrl_s());
+        v.update(&key(KeyCode::Char('e')));
+        type_(&mut v, "more");
+        v.update(&ctrl_s());
+        assert_eq!(PendingFiles::load(d.path()).items[0].spec, "more");
+        assert_eq!(PendingFiles::load(d.path()).items[0].path, "docs/a.md");
+        v.update(&key(KeyCode::Char('d')));
+        assert!(PendingFiles::load(d.path()).items.is_empty());
+        assert!(!v.rows.iter().any(|r| r.pending));
+    }
+
+    #[test]
+    fn t_assigns_pending_files_to_a_new_thread_and_opens_it() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        let a = v.update(&key(KeyCode::Char('t')));
+        assert!(matches!(a, Some(ViewAction::SetStatus(m, _)) if m.contains("Nothing pending")));
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "notes.md");
+        v.update(&ctrl_s());
+        v.update(&key(KeyCode::Char('t')));
+        assert!(v.picker.is_some());
+        let a = v.update(&key(KeyCode::Enter)); // ＋ New thread
+        let Some(ViewAction::Push(ViewId::Thread { id: Some(id) })) = a else {
+            panic!("expected the thread to open, got {a:?}");
+        };
+        let store = ThreadStore::with_dir(th.path().to_path_buf());
+        assert_eq!(store.load(&id).unwrap().subject, "Write notes.md");
+        assert_eq!(PendingFiles::load(d.path()).for_thread(&id).count(), 1);
+    }
+
+    #[test]
+    fn t_assigns_to_an_existing_thread() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let store = ThreadStore::with_dir(th.path().to_path_buf());
+        let existing = Thread::new("Old talk");
+        store.save(&existing).unwrap();
+        let mut v = view_with_threads(&d, &th);
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "x.rs");
+        v.update(&ctrl_s());
+        v.update(&key(KeyCode::Char('t')));
+        v.update(&key(KeyCode::Down));
+        let a = v.update(&key(KeyCode::Enter));
+        assert_eq!(
+            a,
+            Some(ViewAction::Push(ViewId::Thread {
+                id: Some(existing.id.clone())
+            }))
+        );
+        assert_eq!(
+            PendingFiles::load(d.path())
+                .for_thread(&existing.id)
+                .count(),
+            1
+        );
     }
 
     #[test]

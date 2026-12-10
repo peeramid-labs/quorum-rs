@@ -335,6 +335,10 @@ async fn setup_and_run(
             }
             continue;
         }
+        if let AppEvent::Data(DataEvent::FilesWritten(ref report)) = app_event {
+            app.status_message = Some(files_written_status(report));
+            continue;
+        }
         if let AppEvent::Data(DataEvent::ThreadJobsLoaded { ref jobs }) = app_event {
             merge_thread_jobs(&mut app.job_thread, jobs);
             if !jobs.is_empty() {
@@ -518,6 +522,30 @@ async fn setup_and_run(
     }
 
     Ok(())
+}
+
+/// The status line for what a job's write grant created.
+fn files_written_status(report: &crate::cli::pending_files::WriteReport) -> (String, StatusLevel) {
+    let skipped = report
+        .skipped
+        .iter()
+        .map(|(p, why)| format!("{p} ({why})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (report.written.is_empty(), skipped.is_empty()) {
+        (false, true) => (
+            format!("Council wrote {}", report.written.join(", ")),
+            StatusLevel::Success,
+        ),
+        (false, false) => (
+            format!(
+                "Council wrote {} — not written: {skipped}",
+                report.written.join(", ")
+            ),
+            StatusLevel::Info,
+        ),
+        _ => (format!("No files written: {skipped}"), StatusLevel::Error),
+    }
 }
 
 /// Create a view instance from a `ViewId`.
@@ -830,6 +858,12 @@ fn launch_thread_job(
     // Remember the launching thread until its JobSubmitted arrives with the
     // job id; the loop promotes it into `job_thread` there.
     app.pending_thread_launch = thread_id.map(str::to_string);
+    // The thread's pending files: this job may write them.
+    tui_client.write_next_job(
+        thread_id
+            .zip(crate::cli::local_tools::workspace_base())
+            .and_then(|(tid, base)| crate::cli::pending_files::WriteGrant::for_thread(&base, tid)),
+    );
     app.status_message = Some((format!("Submitting to {orchestrator}…"), StatusLevel::Info));
 
     let local = app.config.policies.get(&label).cloned();
@@ -863,6 +897,7 @@ fn launch_thread_job(
                 Err(e) => {
                     // No job was submitted — don't strand the pending launch.
                     app.pending_thread_launch = None;
+                    tui_client.write_next_job(None);
                     app.status_message =
                         Some((format!("Failed to build request: {e}"), StatusLevel::Error))
                 }
@@ -1083,6 +1118,9 @@ fn handle_action(
             conversation_id,
             new_turn,
         } => {
+            // Only a thread launch may write files (its pending ones); never let
+            // a grant from an earlier, failed launch ride along.
+            tui_client.write_next_job(None);
             // Resolve room → policy from config
             let room_name = match room {
                 Some(r) => r.clone(),
@@ -2023,6 +2061,31 @@ mod tests {
         use crossterm::event::KeyCode;
         assert_eq!(tab_switch_target(&key(KeyCode::Char('q')), 0), None);
         assert_eq!(tab_switch_target(&key(KeyCode::Enter), 0), None);
+    }
+
+    #[test]
+    fn files_written_status_says_what_was_and_was_not_written() {
+        use crate::cli::pending_files::WriteReport;
+        let report = |written: &[&str], skipped: &[(&str, &str)]| WriteReport {
+            job_id: "j".into(),
+            winner: Some("a".into()),
+            written: written.iter().map(|s| s.to_string()).collect(),
+            skipped: skipped
+                .iter()
+                .map(|(p, w)| (p.to_string(), w.to_string()))
+                .collect(),
+        };
+        let (msg, level) = files_written_status(&report(&["a.rs"], &[]));
+        assert_eq!(
+            (msg.as_str(), level),
+            ("Council wrote a.rs", StatusLevel::Success)
+        );
+        let (msg, level) = files_written_status(&report(&["a.rs"], &[("b.rs", "missing")]));
+        assert!(msg.contains("not written: b.rs (missing)"), "{msg}");
+        assert_eq!(level, StatusLevel::Info);
+        let (msg, level) = files_written_status(&report(&[], &[("*", "failed")]));
+        assert_eq!(msg, "No files written: * (failed)");
+        assert_eq!(level, StatusLevel::Error);
     }
 
     #[test]

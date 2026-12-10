@@ -61,3 +61,29 @@ An answer stays under the orchestrator's 32 KiB tool-answer cap: a read returns
 400 lines by default and says where to continue; a file over 8 MiB is refused
 (grep it instead). The client must keep running while the job does — it is what
 answers the calls. A TUI reopened on a running job picks the answering back up.
+
+## Have a council write new files
+
+The Workspace tab also queues files for a deliberation to write. This creates
+new files only; editing existing files isn't supported yet.
+
+1. Select a directory and press `+`. Type the file name (subdirectories are
+   allowed, e.g. `new/mod.rs`; end with `/` for a directory), `Enter`, then the
+   spec: what the file should hold. `Ctrl-S` saves. Repeat for as many files
+   and directories as you want. They show as `✚` rows (`e` edits, `d` drops)
+   and are kept in `.quorum/pending.yml`.
+2. Press `t`, then pick **＋ New thread** or an existing thread. The thread
+   opens on its compose box, showing the files it will ask for.
+3. Write the prompt and send. The turn lists the files and their specs, and
+   the agents are offered `user_workspace_write_file`, which accepts only those
+   paths.
+
+Each agent's writes are staged in the client, not written. When the
+deliberation completes, the files the **winning proposal's author** staged are
+created, along with any queued directories, and the status line says what was
+written. A path that exists by then is never overwritten. A failed or
+cancelled job writes nothing. Files that were written leave the queue; the rest
+stay assigned to the thread for another turn.
+
+Staged writes live in the running TUI: if it is closed before the job ends,
+nothing is written.

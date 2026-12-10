@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agents::UserToolDefinition;
+use crate::cli::pending_files::{WRITE_FILE, WriteGrant, WriteReport};
 use crate::cli::remote::RemoteOrchestrator;
 use crate::request::DeliberationRequest;
 use crate::tools::{ScopedGrepTool, Tool};
@@ -734,78 +735,170 @@ pub fn offer_from_env(req: &mut DeliberationRequest) -> Option<Arc<LocalTools>> 
 
 /// Answer `job_id`'s workspace calls with `tools`, when a request offered them.
 pub fn answer_job(remote: &RemoteOrchestrator, job_id: &str, tools: Option<&Arc<LocalTools>>) {
-    if let Some(t) = tools {
-        spawn_responder(remote.clone(), job_id.to_string(), t.clone());
+    let tools = JobTools {
+        read: tools.cloned(),
+        write: None,
+    };
+    spawn_responder(remote.clone(), job_id.to_string(), tools, None);
+}
+
+/// The client-answered tools one job was offered.
+#[derive(Clone, Default)]
+pub struct JobTools {
+    pub read: Option<Arc<LocalTools>>,
+    pub write: Option<Arc<WriteGrant>>,
+}
+
+impl JobTools {
+    /// Nothing for the client to answer: no responder is needed.
+    pub fn is_empty(&self) -> bool {
+        self.read.is_none() && self.write.is_none()
+    }
+
+    /// Offer them on `req`, beside whatever it already offers.
+    pub fn offer(&self, req: &mut DeliberationRequest) {
+        if let Some(r) = &self.read {
+            offer(req, r);
+        }
+        if let Some(w) = &self.write {
+            let defs = req.user_tools.get_or_insert_with(Vec::new);
+            if !defs.iter().any(|d| d.name == WRITE_FILE) {
+                defs.push(w.definition());
+            }
+        }
+    }
+
+    fn handles(&self, tool_name: &str) -> bool {
+        (self.read.is_some() && LocalTools::handles(tool_name))
+            || (self.write.is_some() && WriteGrant::handles(tool_name))
+    }
+
+    async fn answer(&self, call: &crate::agents::PendingToolCall) -> String {
+        match (&self.write, &self.read) {
+            (Some(w), _) if WriteGrant::handles(&call.tool_name) => {
+                w.stage(&call.agent_id, &call.arguments)
+            }
+            (_, Some(r)) => r.answer(&call.tool_name, &call.arguments).await,
+            _ => json!({"error": "tool not offered"}).to_string(),
+        }
     }
 }
+
+/// Called once with what a job's write grant created.
+pub type OnWritten = Box<dyn FnOnce(WriteReport) + Send>;
 
 /// Jobs a responder is answering for, so re-attaching (a TUI reopened on a
 /// running job) never starts a second one.
 static ANSWERING: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Answer the job's calls to these tools until it ends. Calls to other tools
-/// (`ask_user`) are left for the operator. `None` when a responder already
-/// answers this job.
+/// Answer the job's calls to `tools` until it ends; calls to other tools
+/// (`ask_user`) are left for the operator. When the job had a write grant, its
+/// winner's files are created at the end and `on_written` hears what happened.
+/// `None` when a responder already answers this job.
 pub fn spawn_responder(
     remote: RemoteOrchestrator,
     job_id: String,
-    tools: Arc<LocalTools>,
+    tools: JobTools,
+    on_written: Option<OnWritten>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !ANSWERING
-        .lock()
-        .map(|mut set| set.insert(job_id.clone()))
-        .unwrap_or(false)
+    if tools.is_empty()
+        || !ANSWERING
+            .lock()
+            .map(|mut set| set.insert(job_id.clone()))
+            .unwrap_or(false)
     {
         return None;
     }
     Some(tokio::spawn(async move {
         let mut answered: HashSet<String> = HashSet::new();
         let mut tick: u32 = 0;
-        loop {
+        let status = loop {
             tokio::time::sleep(POLL_INTERVAL).await;
             tick = tick.wrapping_add(1);
-            if let Ok(calls) = remote.pending_tool_calls(&job_id).await {
-                let fresh: Vec<_> = calls
-                    .into_iter()
-                    .filter(|c| LocalTools::handles(&c.tool_name))
-                    .filter(|c| !answered.contains(&c.call_id))
-                    .collect();
-                let replies = fresh.iter().map(|c| {
-                    let (remote, tools, job_id) = (&remote, &tools, &job_id);
-                    async move {
-                        let result = tools.answer(&c.tool_name, &c.arguments).await;
-                        if let Err(e) = remote
-                            .respond_to_tool_call(job_id, &c.call_id, &result)
-                            .await
-                        {
-                            tracing::warn!(
-                                job_id, call_id = %c.call_id, error = %e,
-                                "local tool answer not delivered"
-                            );
-                        }
-                        c.call_id.clone()
-                    }
-                });
-                // A refused answer (already answered, expired) is not retried.
-                answered.extend(futures_util::future::join_all(replies).await);
-            }
+            answer_pending(&remote, &job_id, &tools, &mut answered).await;
             // Every few seconds, stop once the job has ended (or is gone).
-            if tick % 5 == 0 {
-                let ended = match remote.result(&job_id).await {
-                    Ok(r) => job_ended(&r.status),
-                    Err(crate::cli::remote::RemoteError::ApiError { status: 404, .. }) => true,
-                    Err(_) => false,
-                };
-                if ended {
-                    if let Ok(mut set) = ANSWERING.lock() {
-                        set.remove(&job_id);
-                    }
-                    return;
-                }
+            if tick % 5 == 0
+                && let Some(status) = ended_status(&remote, &job_id).await
+            {
+                break status;
+            }
+        };
+        // Calls made just before the end still get their answer.
+        answer_pending(&remote, &job_id, &tools, &mut answered).await;
+        if let Ok(mut set) = ANSWERING.lock() {
+            set.remove(&job_id);
+        }
+        if let Some(grant) = tools.write {
+            let report = finish_writes(&remote, &job_id, &status, &grant).await;
+            if let Some(cb) = on_written {
+                cb(report);
             }
         }
     }))
+}
+
+async fn answer_pending(
+    remote: &RemoteOrchestrator,
+    job_id: &str,
+    tools: &JobTools,
+    answered: &mut HashSet<String>,
+) {
+    let Ok(calls) = remote.pending_tool_calls(job_id).await else {
+        return;
+    };
+    let fresh: Vec<_> = calls
+        .into_iter()
+        .filter(|c| tools.handles(&c.tool_name) && !answered.contains(&c.call_id))
+        .collect();
+    let replies = fresh.iter().map(|call| async move {
+        let answer = tools.answer(call).await;
+        if let Err(e) = remote
+            .respond_to_tool_call(job_id, &call.call_id, &answer)
+            .await
+        {
+            tracing::warn!(job_id, call_id = %call.call_id, error = %e, "local tool answer not delivered");
+        }
+        call.call_id.clone()
+    });
+    // A refused answer (already answered, expired) is not retried.
+    answered.extend(futures_util::future::join_all(replies).await);
+}
+
+/// The job's status once it has ended (`gone` when the orchestrator no longer
+/// knows it); `None` while it runs.
+async fn ended_status(remote: &RemoteOrchestrator, job_id: &str) -> Option<String> {
+    match remote.result(job_id).await {
+        Ok(r) if job_ended(&r.status) => Some(r.status),
+        Err(crate::cli::remote::RemoteError::ApiError { status: 404, .. }) => Some("gone".into()),
+        _ => None,
+    }
+}
+
+/// Create the winning proposal's files, when the job completed.
+async fn finish_writes(
+    remote: &RemoteOrchestrator,
+    job_id: &str,
+    status: &str,
+    grant: &WriteGrant,
+) -> WriteReport {
+    if !status.trim().to_ascii_lowercase().starts_with("completed") {
+        return WriteReport {
+            job_id: job_id.to_string(),
+            skipped: vec![(
+                "*".into(),
+                format!("the job ended {status}; nothing written"),
+            )],
+            ..Default::default()
+        };
+    }
+    let winner = remote
+        .details(job_id)
+        .await
+        .ok()
+        .and_then(|d| d.final_result)
+        .map(|r| r.author_agent_id);
+    grant.materialize(job_id, winner.as_deref())
 }
 
 /// `completed`, or `failed: …`; anything else is still running.
@@ -1060,13 +1153,100 @@ mod tests {
             .await;
 
         let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
-        let handle =
-            spawn_responder(remote.clone(), "job-1".into(), Arc::new(src_only(&d))).unwrap();
+        let tools = JobTools {
+            read: Some(Arc::new(src_only(&d))),
+            write: None,
+        };
+        let handle = spawn_responder(remote.clone(), "job-1".into(), tools.clone(), None).unwrap();
         // A second responder for the same job is refused.
-        assert!(spawn_responder(remote, "job-1".into(), Arc::new(src_only(&d))).is_none());
+        assert!(spawn_responder(remote, "job-1".into(), tools, None).is_none());
         tokio::time::sleep(Duration::from_millis(2500)).await;
         handle.abort();
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_winners_staged_writes_land_when_the_job_completes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let d = tree();
+        let mut queue = crate::cli::pending_files::PendingFiles::default();
+        queue.add(d.path(), "src/gen.rs", "generated").unwrap();
+        queue.assign_unassigned("t1");
+        queue.save(d.path()).unwrap();
+        let grant = WriteGrant::for_thread(d.path(), "t1").unwrap();
+
+        let server = MockServer::start().await;
+        let write = |id: &str, agent: &str, content: &str| {
+            json!({
+                "call_id": id, "job_id": "job-w", "agent_id": agent,
+                "tool_name": "user_workspace_write_file",
+                "arguments": {"path": "src/gen.rs", "content": content},
+                "round": 1, "phase": "Proposing", "status": "Pending", "created_at": 0
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/deliberation/job-w/tool-calls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tool_calls": [write("c1", "loser", "bad"), write("c2", "winner", "good")]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation/job-w/tool-calls/c1"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation/job-w/tool-calls/c2"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/deliberation/job-w/result"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"job_id": "job-w", "status": "completed", "result": "done"}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/deliberation/job-w/details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "job_id": "job-w", "history": [],
+                "final_result": {"round": 1, "author_agent_id": "winner",
+                                 "proposal": {"content": "x"}, "evaluations": []}
+            })))
+            .mount(&server)
+            .await;
+
+        let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tools = JobTools {
+            read: None,
+            write: Some(Arc::new(grant)),
+        };
+        let on_written: OnWritten = Box::new(move |r| {
+            let _ = tx.send(r);
+        });
+        spawn_responder(remote, "job-w".into(), tools, Some(on_written)).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .expect("the job's end is reported")
+            .unwrap();
+        assert_eq!(report.winner.as_deref(), Some("winner"));
+        assert_eq!(report.written, ["src/gen.rs"]);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("src/gen.rs")).unwrap(),
+            "good"
+        );
+        assert!(
+            crate::cli::pending_files::PendingFiles::load(d.path())
+                .items
+                .is_empty()
+        );
     }
 
     #[test]

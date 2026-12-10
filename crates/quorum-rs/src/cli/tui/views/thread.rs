@@ -95,6 +95,9 @@ pub struct ThreadView {
     /// scroll offset is `full_scroll`. Esc returns to the reader.
     full_view: Option<String>,
     full_scroll: u16,
+    /// Files queued in the Workspace tab for this thread: the next turn asks the
+    /// council to write them.
+    attachments: Vec<crate::cli::pending_files::PendingItem>,
 }
 
 impl ThreadView {
@@ -142,6 +145,43 @@ impl ThreadView {
             expanded: std::collections::HashSet::new(),
             full_view: None,
             full_scroll: 0,
+            attachments: Vec::new(),
+        }
+        .with_workspace_attachments()
+    }
+
+    /// Pick up the files queued for this thread in the workspace.
+    fn with_workspace_attachments(mut self) -> Self {
+        self.load_workspace_attachments();
+        self
+    }
+
+    fn load_workspace_attachments(&mut self) {
+        if let Some(base) = crate::cli::local_tools::workspace_base() {
+            self.load_attachments(&base);
+        }
+    }
+
+    #[cfg(test)]
+    fn with_attachments_from(mut self, base: &std::path::Path) -> Self {
+        self.load_attachments(base);
+        self
+    }
+
+    /// Pick up the files queued for this thread in the workspace at `base`; a
+    /// thread handed files opens on the compose box, for the prompt.
+    fn load_attachments(&mut self, base: &std::path::Path) {
+        self.attachments = crate::cli::pending_files::PendingFiles::load(base)
+            .for_thread(&self.thread.id)
+            .cloned()
+            .collect();
+        if !self.attachments.is_empty() {
+            self.mode = Mode::Compose;
+            self.focus = if self.has_subject() {
+                Focus::Message
+            } else {
+                Focus::Subject
+            };
         }
     }
 
@@ -515,6 +555,16 @@ impl ThreadView {
         // reply under the captured target (the node the cursor was on), else
         // continue from the tip. The context is the target's root→node path, so
         // a reply under an older node carries only its lineage (a fork).
+        // Queued files ride on the turn, so the council is told what to write
+        // and the transcript shows what was asked.
+        let msg = if self.attachments.is_empty() {
+            msg
+        } else {
+            format!(
+                "{msg}\n\n{}",
+                crate::cli::pending_files::manifest(&self.attachments)
+            )
+        };
         let parent_id = if self.compose_root {
             None
         } else {
@@ -556,6 +606,20 @@ impl ThreadView {
         })
     }
 
+    fn attachment_names(&self) -> String {
+        self.attachments
+            .iter()
+            .map(|a| {
+                if a.dir {
+                    format!("{}/", a.path)
+                } else {
+                    a.path.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Render the Message compose box (its own focus border + title/hints).
     fn render_message_box(&self, frame: &mut Frame, area: Rect, composing: bool) {
         let bs = if self.focus == Focus::Message {
@@ -563,12 +627,16 @@ impl ThreadView {
         } else {
             Style::default().fg(Color::DarkGray)
         };
+        let files = match self.attachments.len() {
+            0 => String::new(),
+            n => format!("· {n} file(s) to write: {} ", self.attachment_names()),
+        };
         let title = if self.awaiting_reply() {
-            " Message — waiting for reply… ".to_string()
+            format!(" Message — waiting for reply… {files}")
         } else if composing {
-            " Message (Tab · Enter send · ^P model · ^E effort) ".to_string()
+            format!(" Message (Tab · Enter send · ^P model · ^E effort) {files}")
         } else {
-            " Message (Enter send · ^P model · ^E effort) ".to_string()
+            format!(" Message (Enter send · ^P model · ^E effort) {files}")
         };
         // Char-wrap (not ratatui's word Wrap) so the wrapped rows line up exactly
         // with set_compose_cursor's `n / inner_w` math — otherwise the caret
@@ -1353,7 +1421,8 @@ impl View for ThreadView {
         // with the cursor already ON it — row 0 is the pinned root, row 1 (when it
         // exists) is the newest turn. Starting at `None` left no visible cursor, so
         // the reader had to press ↑ then ↓ before anything highlighted.
-        if self.has_subject() {
+        self.load_workspace_attachments();
+        if self.has_subject() && self.attachments.is_empty() {
             self.mode = Mode::Read;
             self.scroll = 0;
             let rows = self.display_order().len();
@@ -1890,6 +1959,34 @@ mod tests {
             }
             other => panic!("expected LaunchJob, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attached_files_open_compose_and_ride_on_the_turn() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let threads_dir = tempfile::TempDir::new().unwrap();
+        let store = ThreadStore::with_dir(threads_dir.path().to_path_buf());
+        let thread = Thread::new("Write lib");
+        let mut queue = crate::cli::pending_files::PendingFiles::default();
+        queue.add(ws.path(), "src/lib2.rs", "a second lib").unwrap();
+        queue.assign_unassigned(&thread.id);
+        queue.save(ws.path()).unwrap();
+
+        let mut v = ThreadView::with_thread(thread, store, "orch".into(), vec![])
+            .with_attachments_from(ws.path());
+        assert_eq!(v.mode, Mode::Compose);
+        v.store.save(&v.thread).unwrap();
+        // Opening it (on_enter) keeps the compose box for the prompt.
+        v.load_attachments(ws.path());
+        assert_eq!(v.mode, Mode::Compose);
+        assert_eq!(v.focus, Focus::Message);
+        v.message_input = "make it idiomatic".into();
+        let Some(ViewAction::LaunchJob { task, new_turn, .. }) = v.send() else {
+            panic!("expected a launch");
+        };
+        assert!(task.contains("make it idiomatic"), "{task}");
+        assert!(task.contains("- `src/lib2.rs`: a second lib"), "{task}");
+        assert!(new_turn.unwrap().contains("workspace_write_file"));
     }
 
     #[test]
