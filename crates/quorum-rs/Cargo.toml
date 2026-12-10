@@ -36,6 +36,9 @@ cli = [
     "dep:owo-colors",
     "dep:rand",
     "dep:indicatif",
+    "dep:fuzzy-matcher",
+    "dep:ast-grep-core",
+    "dep:ast-grep-language",
 ]
 # Interactive terminal UI for `quorum tui` / `quorum run --tui`.
 tui = ["cli", "dep:ratatui", "dep:crossterm"]
@@ -96,6 +99,22 @@ dotenvy = { version = "0.15", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 crossterm = { version = "0.29", optional = true }
+# fzf-style matching: the Workspace tab's filter and the agents' file lookup
+# (already in the dependency tree through inquire).
+fuzzy-matcher = { version = "0.3", optional = true }
+# AST-precise search over the shared files (the `workspace_ast` tool). The
+# language crate is compiled with a curated grammar set rather than all 28, so
+# `cargo` does not pay for every tree-sitter parser on every build.
+ast-grep-core = { version = "0.51.3", optional = true }
+ast-grep-language = { version = "0.51.3", optional = true, default-features = false, features = [
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-javascript",
+    "tree-sitter-python",
+    "tree-sitter-go",
+    "tree-sitter-json",
+    "tree-sitter-yaml",
+] }
 comfy-table = { version = "7", optional = true }
 owo-colors = { version = "4", optional = true }
 rand = { version = "0.9", optional = true }

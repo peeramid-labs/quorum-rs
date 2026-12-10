@@ -43,10 +43,14 @@ use views::{FetchRequest, StatusLevel, View, ViewAction};
 /// Top-level tabs shown in the persistent shell tab bar. The active tab's
 /// view is the navigation-stack root; sub-views (e.g. JobDetail) push on top
 /// and hide the bar until popped.
-const TOP_TABS: [(&str, ViewId); 2] = [
+const TOP_TABS: [(&str, ViewId); 3] = [
     ("Threads", ViewId::Threads),
+    ("Workspace", ViewId::Workspace),
     ("Settings", ViewId::SettingsMenu),
 ];
+
+/// Index of the Workspace tab in [`TOP_TABS`].
+const WORKSPACE_TAB: usize = 1;
 
 /// Resolve a key event to a target tab index: digits `1`–`5` jump directly,
 /// `Tab`/`BackTab` cycle. `None` for any other key.
@@ -229,6 +233,14 @@ async fn setup_and_run(
     app.active_model = resolve_thread_policy(&app.config, None);
     if initial_view != ViewId::Threads {
         app.push_view(initial_view);
+    } else if crate::cli::local_tools::share_unchosen() {
+        // First run in this directory: ask what agents may read before anything else.
+        app.active_tab = WORKSPACE_TAB;
+        app.view_stack = vec![ViewId::Workspace];
+        app.status_message = Some((
+            "Pick the directories agents may read (space), or n to share none".into(),
+            StatusLevel::Info,
+        ));
     }
 
     // Create data channel
@@ -269,7 +281,10 @@ async fn setup_and_run(
                 current_view.draw(frame, body);
             }
             // The active view's model (a thread's) wins over the app default.
-            let model = current_view.active_model().or(app.active_model.as_deref());
+            let model = current_view
+                .active_model()
+                .or(app.active_model.as_deref())
+                .map(|m| app.policy_names.get(m).map_or(m, String::as_str));
             render_footer(frame, footer_area, &app, model, app.active_effort);
             // The HITL question modal draws last, over everything.
             if ask_modal.is_active() {
@@ -321,6 +336,14 @@ async fn setup_and_run(
             for a in actions {
                 handle_action(&mut app, &mut tui_client, &data_tx, &a, config_path);
             }
+            continue;
+        }
+        if let AppEvent::Data(DataEvent::PoliciesLoaded { ref policies, .. }) = app_event {
+            remember_policy_names(&mut app, policies);
+            // Falls through: the view that asked shows them.
+        }
+        if let AppEvent::Data(DataEvent::FilesWritten(ref report)) = app_event {
+            app.status_message = Some(files_written_status(report));
             continue;
         }
         if let AppEvent::Data(DataEvent::ThreadJobsLoaded { ref jobs }) = app_event {
@@ -508,6 +531,44 @@ async fn setup_and_run(
     Ok(())
 }
 
+/// Learn the policies' names, and drop the "Fetching…" status their load set.
+fn remember_policy_names(app: &mut App, policies: &[event::PolicyInfo]) {
+    for p in policies {
+        app.policy_names.insert(p.policy_id.clone(), p.name.clone());
+    }
+    if app
+        .status_message
+        .as_ref()
+        .is_some_and(|(m, _)| m.starts_with("Fetching from"))
+    {
+        app.status_message = None;
+    }
+}
+
+/// The status line for what a job's write grant created.
+fn files_written_status(report: &crate::cli::pending_files::WriteReport) -> (String, StatusLevel) {
+    let skipped = report
+        .skipped
+        .iter()
+        .map(|(p, why)| format!("{p} ({why})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (report.written.is_empty(), skipped.is_empty()) {
+        (false, true) => (
+            format!("Council wrote {}", report.written.join(", ")),
+            StatusLevel::Success,
+        ),
+        (false, false) => (
+            format!(
+                "Council wrote {} — not written: {skipped}",
+                report.written.join(", ")
+            ),
+            StatusLevel::Info,
+        ),
+        _ => (format!("No files written: {skipped}"), StatusLevel::Error),
+    }
+}
+
 /// Create a view instance from a `ViewId`.
 fn create_view(view_id: &ViewId, app: &App) -> Box<dyn View> {
     // Determine default remote orchestrator for API-dependent views.
@@ -546,6 +607,9 @@ fn create_view(view_id: &ViewId, app: &App) -> Box<dyn View> {
             orchestrator,
         } => Box::new(JobDetailView::new(job_id.clone(), orchestrator.clone())),
         ViewId::Threads => Box::new(ThreadListView::new(crate::cli::thread::ThreadStore::new())),
+        ViewId::Workspace => Box::new(views::workspace::WorkspaceView::new(
+            crate::cli::local_tools::workspace_base().unwrap_or_else(|| ".".into()),
+        )),
         ViewId::Thread { id } => {
             let store = crate::cli::thread::ThreadStore::new();
             let thread = match id.as_deref().and_then(|tid| store.load(tid)) {
@@ -815,6 +879,12 @@ fn launch_thread_job(
     // Remember the launching thread until its JobSubmitted arrives with the
     // job id; the loop promotes it into `job_thread` there.
     app.pending_thread_launch = thread_id.map(str::to_string);
+    // The thread's pending files: this job may write them.
+    tui_client.write_next_job(
+        thread_id
+            .zip(crate::cli::local_tools::workspace_base())
+            .and_then(|(tid, base)| crate::cli::pending_files::WriteGrant::for_thread(&base, tid)),
+    );
     app.status_message = Some((format!("Submitting to {orchestrator}…"), StatusLevel::Info));
 
     let local = app.config.policies.get(&label).cloned();
@@ -848,6 +918,7 @@ fn launch_thread_job(
                 Err(e) => {
                     // No job was submitted — don't strand the pending launch.
                     app.pending_thread_launch = None;
+                    tui_client.write_next_job(None);
                     app.status_message =
                         Some((format!("Failed to build request: {e}"), StatusLevel::Error))
                 }
@@ -897,6 +968,16 @@ fn handle_action(
                         tui_client.fetch_policies(remote, name.clone(), tag);
                     });
                     (name, result)
+                }
+                FetchRequest::PolicyAgents {
+                    orchestrator,
+                    policy_id,
+                } => {
+                    let name = orchestrator.clone();
+                    let started = build_remote(app, &name).map(|remote| {
+                        tui_client.fetch_policy_agents(remote, policy_id.clone());
+                    });
+                    (name, started)
                 }
                 FetchRequest::Rooms { orchestrator } => {
                     let name = orchestrator.clone();
@@ -1030,6 +1111,7 @@ fn handle_action(
                         FetchRequest::Health { .. } => "health",
                         FetchRequest::Agents { .. } => "agents",
                         FetchRequest::Policies { .. } => "policies",
+                        FetchRequest::PolicyAgents { .. } => "policy_agents",
                         FetchRequest::Rooms { .. }
                         | FetchRequest::CreateRoom { .. }
                         | FetchRequest::DeleteRoom { .. } => "rooms",
@@ -1068,6 +1150,9 @@ fn handle_action(
             conversation_id,
             new_turn,
         } => {
+            // Only a thread launch may write files (its pending ones); never let
+            // a grant from an earlier, failed launch ride along.
+            tui_client.write_next_job(None);
             // Resolve room → policy from config
             let room_name = match room {
                 Some(r) => r.clone(),
@@ -1989,17 +2074,18 @@ mod tests {
         use crossterm::event::KeyCode;
         assert_eq!(tab_switch_target(&key(KeyCode::Char('1')), 1), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Char('2')), 0), Some(1));
-        // Out-of-range digit (2 tabs) is not a tab.
-        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), None);
+        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), Some(2));
+        // Out-of-range digit (3 tabs) is not a tab.
+        assert_eq!(tab_switch_target(&key(KeyCode::Char('4')), 0), None);
     }
 
     #[test]
     fn tab_switch_tab_and_backtab_cycle() {
         use crossterm::event::KeyCode;
-        // 2 tabs now → cycle modulo 2.
-        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 1), Some(0));
+        // 3 tabs → cycle modulo 3.
+        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 2), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Tab), 0), Some(1));
-        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(1));
+        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(2));
     }
 
     #[test]
@@ -2010,11 +2096,59 @@ mod tests {
     }
 
     #[test]
+    fn loaded_policies_name_ids_and_clear_the_fetching_status() {
+        let mut app = App::new(
+            crate::cli::workspace::WorkspaceConfig {
+                policies: Default::default(),
+                orchestrators: Default::default(),
+                rooms: Default::default(),
+                shared: None,
+                default_room: None,
+                agents: None,
+            },
+            std::path::PathBuf::from("nsed.yaml"),
+        );
+        app.status_message = Some(("Fetching from remote...".into(), StatusLevel::Info));
+        let p: event::PolicyInfo =
+            serde_json::from_value(serde_json::json!({"policy_id": "abc", "name": "us:frontier"}))
+                .unwrap();
+        remember_policy_names(&mut app, &[p]);
+        assert_eq!(app.policy_names["abc"], "us:frontier");
+        assert!(app.status_message.is_none());
+    }
+
+    #[test]
+    fn files_written_status_says_what_was_and_was_not_written() {
+        use crate::cli::pending_files::WriteReport;
+        let report = |written: &[&str], skipped: &[(&str, &str)]| WriteReport {
+            job_id: "j".into(),
+            winner: Some("a".into()),
+            written: written.iter().map(|s| s.to_string()).collect(),
+            skipped: skipped
+                .iter()
+                .map(|(p, w)| (p.to_string(), w.to_string()))
+                .collect(),
+        };
+        let (msg, level) = files_written_status(&report(&["a.rs"], &[]));
+        assert_eq!(
+            (msg.as_str(), level),
+            ("Council wrote a.rs", StatusLevel::Success)
+        );
+        let (msg, level) = files_written_status(&report(&["a.rs"], &[("b.rs", "missing")]));
+        assert!(msg.contains("not written: b.rs (missing)"), "{msg}");
+        assert_eq!(level, StatusLevel::Info);
+        let (msg, level) = files_written_status(&report(&[], &[("*", "failed")]));
+        assert_eq!(msg, "No files written: * (failed)");
+        assert_eq!(level, StatusLevel::Error);
+    }
+
+    #[test]
     fn top_tabs_are_inbox_and_settings() {
         assert_eq!(TOP_TABS[0].1, ViewId::Threads);
         assert_eq!(TOP_TABS[0].0, "Threads");
-        assert_eq!(TOP_TABS[1].0, "Settings");
-        assert_eq!(TOP_TABS.len(), 2);
+        assert_eq!(TOP_TABS[WORKSPACE_TAB].1, ViewId::Workspace);
+        assert_eq!(TOP_TABS[2].0, "Settings");
+        assert_eq!(TOP_TABS.len(), 3);
         // Room / Policies / Agents are no longer top tabs — they live under
         // Settings so the inbox is the front door.
         assert!(!TOP_TABS.iter().any(|(_, v)| *v == ViewId::MainMenu));

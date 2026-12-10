@@ -1,6 +1,10 @@
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use std::sync::Arc;
+
+use crate::cli::local_tools::{self, JobTools, LocalTools};
+use crate::cli::pending_files::WriteGrant;
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
 use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id};
 use crate::cli::tui::event::DataEvent;
@@ -48,6 +52,26 @@ fn reconcile_decision(res: &Result<JobResult, RemoteError>) -> ReconcileAction {
 pub struct TuiClient {
     tx: mpsc::UnboundedSender<DataEvent>,
     sse_handle: Option<JoinHandle<()>>,
+    /// Files the next submitted job may write (its thread's pending files).
+    next_writes: std::sync::Mutex<Option<Arc<WriteGrant>>>,
+}
+
+/// Submit `req`, offering `tools`, and answer the job's calls to them once it
+/// has an id. What a write grant created is reported as `FilesWritten`.
+async fn submit_offering(
+    remote: &RemoteOrchestrator,
+    mut req: DeliberationRequest,
+    tools: JobTools,
+    tx: &mpsc::UnboundedSender<DataEvent>,
+) -> Result<String, RemoteError> {
+    tools.offer(&mut req);
+    let job_id = remote.submit(&req).await?;
+    let tx = tx.clone();
+    let on_written: local_tools::OnWritten = Box::new(move |report| {
+        let _ = tx.send(DataEvent::FilesWritten(report));
+    });
+    local_tools::spawn_responder(remote.clone(), job_id.clone(), tools, Some(on_written));
+    Ok(job_id)
 }
 
 impl TuiClient {
@@ -55,6 +79,21 @@ impl TuiClient {
         Self {
             tx,
             sse_handle: None,
+            next_writes: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Let the next job submitted write `grant`'s files.
+    pub fn write_next_job(&self, grant: Option<WriteGrant>) {
+        if let Ok(mut slot) = self.next_writes.lock() {
+            *slot = grant.map(Arc::new);
+        }
+    }
+
+    fn job_tools(&self) -> JobTools {
+        JobTools {
+            read: LocalTools::from_env().map(Arc::new),
+            write: self.next_writes.lock().ok().and_then(|mut g| g.take()),
         }
     }
 
@@ -138,6 +177,20 @@ impl TuiClient {
         tokio::spawn(async move {
             if let Ok(jobs) = remote.deliberations().await {
                 let jobs = super::thread_jobs_from_list(&jobs);
+                // A job still running from an earlier session keeps getting its
+                // workspace reads answered.
+                let tools = JobTools {
+                    read: LocalTools::from_env().map(Arc::new),
+                    write: None,
+                };
+                for job_id in jobs.keys() {
+                    local_tools::spawn_responder(
+                        remote.clone(),
+                        job_id.clone(),
+                        tools.clone(),
+                        None,
+                    );
+                }
                 if !jobs.is_empty() {
                     let _ = tx.send(DataEvent::ThreadJobsLoaded { jobs });
                 }
@@ -198,7 +251,9 @@ impl TuiClient {
     ) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            if let Ok(calls) = remote.pending_tool_calls(&job_id).await {
+            if let Ok(mut calls) = remote.pending_tool_calls(&job_id).await {
+                // Calls to the workspace tools are answered without the operator.
+                calls.retain(|c| !LocalTools::handles(&c.tool_name));
                 let _ = tx.send(DataEvent::ToolCallsLoaded { thread_id, calls });
             }
         });
@@ -231,6 +286,27 @@ impl TuiClient {
             }
         });
         self.sse_handle = Some(handle);
+    }
+
+    /// Fetch a policy's eligible agents and name their models from `GET /agents`.
+    pub fn fetch_policy_agents(&self, remote: RemoteOrchestrator, policy_id: String) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (listed, all) = tokio::join!(remote.policy_agents(&policy_id), remote.agents());
+            match listed {
+                Ok(listed) => {
+                    let agents =
+                        crate::cli::remote::eligible_agents(listed, &all.unwrap_or_default());
+                    let _ = tx.send(DataEvent::PolicyAgentsLoaded { policy_id, agents });
+                }
+                Err(e) => {
+                    let _ = tx.send(DataEvent::FetchError {
+                        context: "policy_agents".into(),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        });
     }
 
     /// Fetch policies from a remote orchestrator.
@@ -352,6 +428,7 @@ impl TuiClient {
         conversation_id: Option<String>,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
             let policies = match remote.discover_policies().await {
                 Ok(p) => p,
@@ -385,7 +462,7 @@ impl TuiClient {
             if conversation_id.is_some() {
                 req.conversation_id = conversation_id;
             }
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -410,8 +487,9 @@ impl TuiClient {
         orch_name: String,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -438,6 +516,7 @@ impl TuiClient {
         orch_name: String,
     ) {
         let tx = self.tx.clone();
+        let tools = self.job_tools();
         tokio::spawn(async move {
             // Step 1: push policy
             if let Err(e) = remote.push_policy(&policy_name, &policy_config).await {
@@ -449,7 +528,7 @@ impl TuiClient {
             }
 
             // Step 2: submit
-            match remote.submit(&req).await {
+            match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {
                         job_id,
@@ -543,6 +622,86 @@ mod tests {
             reconcile_decision(&Err(RemoteError::ParseError("x".into()))),
             Wait
         );
+    }
+
+    #[tokio::test]
+    async fn submit_offers_the_workspace_tools_only_when_shared() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .and(body_string_contains("workspace_read_file"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "j-tools"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "j-plain"})),
+            )
+            .mount(&server)
+            .await;
+        let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let tools = LocalTools::new(dir.path(), &["src".into()]).unwrap();
+
+        let req = build_request_raw_policy_id("p", "q");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let with = JobTools {
+            read: Some(Arc::new(tools)),
+            write: None,
+        };
+        let job = submit_offering(&remote, req, with, &tx).await.unwrap();
+        assert_eq!(job, "j-tools");
+        let req = build_request_raw_policy_id("p", "q");
+        assert_eq!(
+            submit_offering(&remote, req, JobTools::default(), &tx)
+                .await
+                .unwrap(),
+            "j-plain"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_agents_load_with_models_or_report_the_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/policies/p1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "agents": [{"agent_id": "a", "capability_tags": ["model:m1"], "is_online": true}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/policies/missing/agents"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = TuiClient::new(tx);
+        let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+
+        client.fetch_policy_agents(remote.clone(), "p1".into());
+        match rx.recv().await.unwrap() {
+            DataEvent::PolicyAgentsLoaded { policy_id, agents } => {
+                assert_eq!(policy_id, "p1");
+                assert_eq!(agents[0].model, "m1");
+            }
+            other => panic!("expected PolicyAgentsLoaded, got {other:?}"),
+        }
+        client.fetch_policy_agents(remote, "missing".into());
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DataEvent::FetchError { context, .. } if context == "policy_agents"
+        ));
     }
 
     #[test]

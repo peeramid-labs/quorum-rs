@@ -15,6 +15,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
+use std::collections::HashMap;
+
+use super::agents::LoadState;
 use super::text_edit::{next_word_boundary, prev_word_boundary};
 use super::{FetchRequest, StatusLevel, View, ViewAction};
 use crate::cli::thread::{Message, Thread, ThreadStore};
@@ -95,6 +98,15 @@ pub struct ThreadView {
     /// scroll offset is `full_scroll`. Esc returns to the reader.
     full_view: Option<String>,
     full_scroll: u16,
+    /// Files queued in the Workspace tab for this thread: the next turn asks the
+    /// council to write them.
+    attachments: Vec<crate::cli::pending_files::PendingItem>,
+    /// The orchestrator's policies by name, for the picker's detail pane.
+    policy_info: HashMap<String, crate::cli::tui::event::PolicyInfo>,
+    /// Each highlighted policy's eligible agents, by policy id.
+    eligible: HashMap<String, LoadState<Vec<crate::cli::remote::EligibleAgent>>>,
+    /// The policy whose agents were asked for last, for a failed fetch.
+    eligible_pending: Option<String>,
 }
 
 impl ThreadView {
@@ -142,6 +154,46 @@ impl ThreadView {
             expanded: std::collections::HashSet::new(),
             full_view: None,
             full_scroll: 0,
+            attachments: Vec::new(),
+            policy_info: HashMap::new(),
+            eligible: HashMap::new(),
+            eligible_pending: None,
+        }
+        .with_workspace_attachments()
+    }
+
+    /// Pick up the files queued for this thread in the workspace.
+    fn with_workspace_attachments(mut self) -> Self {
+        self.load_workspace_attachments();
+        self
+    }
+
+    fn load_workspace_attachments(&mut self) {
+        if let Some(base) = crate::cli::local_tools::workspace_base() {
+            self.load_attachments(&base);
+        }
+    }
+
+    #[cfg(test)]
+    fn with_attachments_from(mut self, base: &std::path::Path) -> Self {
+        self.load_attachments(base);
+        self
+    }
+
+    /// Pick up the files queued for this thread in the workspace at `base`; a
+    /// thread handed files opens on the compose box, for the prompt.
+    fn load_attachments(&mut self, base: &std::path::Path) {
+        self.attachments = crate::cli::pending_files::PendingFiles::load(base)
+            .for_thread(&self.thread.id)
+            .cloned()
+            .collect();
+        if !self.attachments.is_empty() {
+            self.mode = Mode::Compose;
+            self.focus = if self.has_subject() {
+                Focus::Message
+            } else {
+                Focus::Subject
+            };
         }
     }
 
@@ -295,6 +347,86 @@ impl ThreadView {
         }
     }
 
+    /// Offer `names` in the picker too, after the local ones, once each.
+    fn add_models(&mut self, names: impl Iterator<Item = String>) {
+        let mut remote: Vec<String> = names
+            .filter(|n| !n.trim().is_empty() && !self.models.contains(n))
+            .collect();
+        remote.sort();
+        remote.dedup();
+        self.models.extend(remote);
+    }
+
+    /// Ask for the highlighted policy's eligible agents, unless already asked.
+    fn fetch_highlighted(&mut self) -> Option<ViewAction> {
+        let name = self.models.get(self.picking?)?;
+        let id = self.policy_info.get(name)?.policy_id.clone();
+        if self.eligible.contains_key(&id) {
+            return None;
+        }
+        self.eligible.insert(id.clone(), LoadState::Loading);
+        self.eligible_pending = Some(id.clone());
+        Some(ViewAction::Fetch(FetchRequest::PolicyAgents {
+            orchestrator: self.orchestrator.clone(),
+            policy_id: id,
+        }))
+    }
+
+    /// The picker: the models on the left, the highlighted one's details and
+    /// eligible agents on the right.
+    fn draw_picker(&self, frame: &mut Frame, area: Rect, sel: usize) {
+        let cols = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(area);
+        let items: Vec<ratatui::widgets::ListItem> = self
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let style = if i == sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let prefix = if i == sel { "▸ " } else { "  " };
+                ratatui::widgets::ListItem::new(Line::from(Span::styled(
+                    format!("{prefix}{m}"),
+                    style,
+                )))
+            })
+            .collect();
+        let mut state = ratatui::widgets::ListState::default().with_selected(Some(sel));
+        frame.render_stateful_widget(
+            ratatui::widgets::List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Pick a model (↑↓ · Enter · Esc) "),
+            ),
+            cols[0],
+            &mut state,
+        );
+        let name = self.models.get(sel);
+        match name.and_then(|n| self.policy_info.get(n)) {
+            Some(info) => super::policies::draw_policy_detail(
+                frame,
+                cols[1],
+                info,
+                self.eligible.get(&info.policy_id),
+                "Enter makes it this thread's model",
+            ),
+            None => frame.render_widget(
+                Paragraph::new(match name {
+                    Some(_) => "A policy from this workspace's config — see Settings → Policies.",
+                    None => "No models yet.",
+                })
+                .style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL)),
+                cols[1],
+            ),
+        }
+    }
+
     /// Open the model picker, highlighting the thread's current model.
     fn open_picker(&mut self) {
         let start = self
@@ -440,11 +572,11 @@ impl ThreadView {
         }
         if event::is_up(ev) {
             self.picking = Some(i.saturating_sub(1));
-            return None;
+            return self.fetch_highlighted();
         }
         if event::is_down(ev) {
             self.picking = Some((i + 1).min(self.models.len().saturating_sub(1)));
-            return None;
+            return self.fetch_highlighted();
         }
         if event::is_enter(ev) {
             self.picking = None;
@@ -515,6 +647,16 @@ impl ThreadView {
         // reply under the captured target (the node the cursor was on), else
         // continue from the tip. The context is the target's root→node path, so
         // a reply under an older node carries only its lineage (a fork).
+        // Queued files ride on the turn, so the council is told what to write
+        // and the transcript shows what was asked.
+        let msg = if self.attachments.is_empty() {
+            msg
+        } else {
+            format!(
+                "{msg}\n\n{}",
+                crate::cli::pending_files::manifest(&self.attachments)
+            )
+        };
         let parent_id = if self.compose_root {
             None
         } else {
@@ -556,6 +698,20 @@ impl ThreadView {
         })
     }
 
+    fn attachment_names(&self) -> String {
+        self.attachments
+            .iter()
+            .map(|a| {
+                if a.dir {
+                    format!("{}/", a.path)
+                } else {
+                    a.path.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Render the Message compose box (its own focus border + title/hints).
     fn render_message_box(&self, frame: &mut Frame, area: Rect, composing: bool) {
         let bs = if self.focus == Focus::Message {
@@ -563,12 +719,16 @@ impl ThreadView {
         } else {
             Style::default().fg(Color::DarkGray)
         };
+        let files = match self.attachments.len() {
+            0 => String::new(),
+            n => format!("· {n} file(s) to write: {} ", self.attachment_names()),
+        };
         let title = if self.awaiting_reply() {
-            " Message — waiting for reply… ".to_string()
+            format!(" Message — waiting for reply… {files}")
         } else if composing {
-            " Message (Tab · Enter send · ^P model · ^E effort) ".to_string()
+            format!(" Message (Tab · Enter send · ^P model · ^E effort) {files}")
         } else {
-            " Message (Enter send · ^P model · ^E effort) ".to_string()
+            format!(" Message (Enter send · ^P model · ^E effort) {files}")
         };
         // Char-wrap (not ratatui's word Wrap) so the wrapped rows line up exactly
         // with set_compose_cursor's `n / inner_w` math — otherwise the caret
@@ -899,7 +1059,7 @@ impl ThreadView {
                 self.message_input.clear();
                 self.cursor = 0;
                 self.open_picker();
-                return None;
+                return self.fetch_highlighted();
             }
             let action = self.send();
             // A launched turn returns to the reader (newest-first, at the top).
@@ -1233,6 +1393,33 @@ impl View for ThreadView {
                 crate::cli::tui::event::SseEvent::JobComplete { .. },
             )) | AppEvent::Data(crate::cli::tui::event::DataEvent::ThreadReconciled { .. })
         );
+        if let AppEvent::Data(crate::cli::tui::event::DataEvent::PoliciesLoaded {
+            policies, ..
+        }) = app_event
+        {
+            self.add_models(policies.iter().map(|p| p.name.clone()));
+            self.policy_info
+                .extend(policies.iter().map(|p| (p.name.clone(), p.clone())));
+            // The picker may be open on a policy whose details just arrived.
+            return self.fetch_highlighted();
+        }
+        if let AppEvent::Data(crate::cli::tui::event::DataEvent::PolicyAgentsLoaded {
+            policy_id,
+            agents,
+        }) = app_event
+        {
+            self.eligible
+                .insert(policy_id.clone(), LoadState::Loaded(agents.clone()));
+            return None;
+        }
+        if let AppEvent::Data(crate::cli::tui::event::DataEvent::FetchError { context, error }) =
+            app_event
+            && context == "policy_agents"
+            && let Some(id) = self.eligible_pending.take()
+        {
+            self.eligible.insert(id, LoadState::Error(error.clone()));
+            return None;
+        }
         if reply_landed {
             let before = self.thread.messages.len();
             if let Some(fresh) = self.store.load(&self.thread.id) {
@@ -1262,7 +1449,7 @@ impl View for ThreadView {
         // Global (both modes): model picker, effort, deliberation detail.
         if is_ctrl(ev, 'p') {
             self.open_picker();
-            return None;
+            return self.fetch_highlighted();
         }
         if is_ctrl(ev, 'e') {
             return Some(self.cycle_effort());
@@ -1288,31 +1475,7 @@ impl View for ThreadView {
 
     fn draw(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(sel) = self.picking {
-            let items: Vec<ratatui::widgets::ListItem> = self
-                .models
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let style = if i == sel {
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    };
-                    let prefix = if i == sel { "▸ " } else { "  " };
-                    ratatui::widgets::ListItem::new(Line::from(Span::styled(
-                        format!("{prefix}{m}"),
-                        style,
-                    )))
-                })
-                .collect();
-            let list = ratatui::widgets::List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Pick a model (↑↓ · Enter · Esc) "),
-            );
-            frame.render_widget(list, area);
+            self.draw_picker(frame, area, sel);
             return;
         }
 
@@ -1353,7 +1516,8 @@ impl View for ThreadView {
         // with the cursor already ON it — row 0 is the pinned root, row 1 (when it
         // exists) is the newest turn. Starting at `None` left no visible cursor, so
         // the reader had to press ↑ then ↓ before anything highlighted.
-        if self.has_subject() {
+        self.load_workspace_attachments();
+        if self.has_subject() && self.attachments.is_empty() {
             self.mode = Mode::Read;
             self.scroll = 0;
             let rows = self.display_order().len();
@@ -1363,9 +1527,17 @@ impl View for ThreadView {
         }
         // Ask the orchestrator which of the caller's jobs are running so ^D / stop
         // resolve this thread's live job from the server, not local state.
-        let mut actions = vec![ViewAction::Fetch(FetchRequest::RefreshThreadJobs {
-            orchestrator: self.orchestrator.clone(),
-        })];
+        let mut actions = vec![
+            ViewAction::Fetch(FetchRequest::RefreshThreadJobs {
+                orchestrator: self.orchestrator.clone(),
+            }),
+            // The orchestrator's policies join the ^P picker: a workspace whose
+            // rooms bind remote policies has no local ones to offer.
+            ViewAction::Fetch(FetchRequest::Policies {
+                orchestrator: self.orchestrator.clone(),
+                tag: None,
+            }),
+        ];
         // A pending job whose reply never landed (the TUI was closed when the
         // deliberation finished) — reconcile it against the server.
         if let Some(job_id) = self.thread.pending_job.clone()
@@ -1893,6 +2065,34 @@ mod tests {
     }
 
     #[test]
+    fn attached_files_open_compose_and_ride_on_the_turn() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let threads_dir = tempfile::TempDir::new().unwrap();
+        let store = ThreadStore::with_dir(threads_dir.path().to_path_buf());
+        let thread = Thread::new("Write lib");
+        let mut queue = crate::cli::pending_files::PendingFiles::default();
+        queue.add(ws.path(), "src/lib2.rs", "a second lib").unwrap();
+        queue.assign_unassigned(&thread.id);
+        queue.save(ws.path()).unwrap();
+
+        let mut v = ThreadView::with_thread(thread, store, "orch".into(), vec![])
+            .with_attachments_from(ws.path());
+        assert_eq!(v.mode, Mode::Compose);
+        v.store.save(&v.thread).unwrap();
+        // Opening it (on_enter) keeps the compose box for the prompt.
+        v.load_attachments(ws.path());
+        assert_eq!(v.mode, Mode::Compose);
+        assert_eq!(v.focus, Focus::Message);
+        v.message_input = "make it idiomatic".into();
+        let Some(ViewAction::LaunchJob { task, new_turn, .. }) = v.send() else {
+            panic!("expected a launch");
+        };
+        assert!(task.contains("make it idiomatic"), "{task}");
+        assert!(task.contains("- `src/lib2.rs`: a second lib"), "{task}");
+        assert!(new_turn.unwrap().contains("workspace_write_file"));
+    }
+
+    #[test]
     fn send_second_turn_includes_prior_context() {
         let (_t, mut v) = view();
         v.thread.push_message(Message::now("user", "what is rust?"));
@@ -2059,6 +2259,71 @@ mod tests {
         AppEvent::Terminal(crossterm::event::Event::Key(
             crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
         ))
+    }
+
+    #[test]
+    fn the_picker_asks_for_each_highlighted_policies_agents() {
+        use crate::cli::tui::event::{DataEvent, PolicyInfo};
+        let (_t, mut v) = view();
+        let policy = |id: &str, name: &str| -> PolicyInfo {
+            serde_json::from_value(serde_json::json!({"policy_id": id, "name": name})).unwrap()
+        };
+        v.models.clear();
+        v.update(&AppEvent::Data(DataEvent::PoliciesLoaded {
+            orchestrator: "orch".into(),
+            policies: vec![policy("p1", "a"), policy("p2", "b")],
+        }));
+        v.open_picker();
+        assert!(matches!(
+            v.fetch_highlighted(),
+            Some(ViewAction::Fetch(FetchRequest::PolicyAgents { ref policy_id, .. })) if policy_id == "p1"
+        ));
+        v.update(&AppEvent::Data(DataEvent::PolicyAgentsLoaded {
+            policy_id: "p1".into(),
+            agents: vec![],
+        }));
+        assert!(matches!(v.eligible.get("p1"), Some(LoadState::Loaded(_))));
+        let down = v.picker_key(&crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Down,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ));
+        assert!(matches!(
+            down,
+            Some(ViewAction::Fetch(FetchRequest::PolicyAgents { ref policy_id, .. })) if policy_id == "p2"
+        ));
+        // Back up: p1 is known, nothing to fetch.
+        let up = v.picker_key(&crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ));
+        assert_eq!(up, None);
+    }
+
+    #[test]
+    fn remote_policies_join_the_model_picker() {
+        use crate::cli::tui::event::{DataEvent, PolicyInfo};
+        let (_t, mut v) = view();
+        assert!(v.on_enter().iter().any(|a| matches!(
+            a,
+            ViewAction::Fetch(FetchRequest::Policies { tag: None, .. })
+        )));
+        let policy = |name: &str| -> PolicyInfo {
+            serde_json::from_value(serde_json::json!({"policy_id": "id", "name": name})).unwrap()
+        };
+        v.models = vec!["local".into()];
+        v.update(&AppEvent::Data(DataEvent::PoliciesLoaded {
+            orchestrator: "orch".into(),
+            policies: vec![
+                policy("us:frontier:0v2"),
+                policy("local"),
+                policy("a:cheap"),
+            ],
+        }));
+        assert_eq!(v.models, ["local", "a:cheap", "us:frontier:0v2"]);
     }
 
     #[test]

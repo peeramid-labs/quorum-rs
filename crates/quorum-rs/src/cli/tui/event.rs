@@ -60,6 +60,12 @@ pub enum DataEvent {
     ThreadReconciled {
         thread_id: String,
     },
+    /// The agents eligible under a policy, with their declared models.
+    PolicyAgentsLoaded {
+        policy_id: String,
+        agents: Vec<crate::cli::remote::EligibleAgent>,
+    },
+    FilesWritten(crate::cli::pending_files::WriteReport),
     /// The caller's active deliberations (`GET /deliberations`), mapped job_id →
     /// thread_id. Merged into the in-memory job↔thread map so `^D`/stop resolve a
     /// thread's running job from the orchestrator.
