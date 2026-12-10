@@ -48,6 +48,24 @@ pub struct PendingItem {
 pub struct PendingFiles {
     #[serde(default)]
     pub items: Vec<PendingItem>,
+    /// A file being written in the editor and not saved yet; kept so neither
+    /// Esc nor a restart loses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+/// The editor's unsaved name and spec.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// The directory the name is relative to (`.` for the workspace).
+    pub dir: String,
+    /// The queued path being edited, `None` for a new file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editing: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub spec: String,
 }
 
 impl PendingFiles {
@@ -114,6 +132,26 @@ impl PendingFiles {
         self.items
             .iter()
             .filter(move |i| i.thread.as_deref() == Some(thread))
+    }
+
+    /// Forget everything planned: every queued item and the draft.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.draft = None;
+    }
+
+    /// Hand back to the queue the items of threads that never sent a turn
+    /// (the thread was opened, then left without sending, or is gone);
+    /// whether any were.
+    pub fn release_unsent(&mut self, sent: impl Fn(&str) -> bool) -> bool {
+        let mut released = false;
+        for i in self.items.iter_mut() {
+            if i.thread.as_deref().is_some_and(|t| !sent(t)) {
+                i.thread = None;
+                released = true;
+            }
+        }
+        released
     }
 
     /// Assign every unassigned item to `thread`; how many were.
@@ -324,20 +362,17 @@ impl WriteGrant {
                     .push((f.clone(), "the winning proposal did not write it".into())),
             }
         }
-        self.forget_written(&report);
+        self.forget_thread();
         report
     }
 
-    fn forget_written(&self, report: &WriteReport) {
+    /// The job completed: its thread's plan is done with, written or not.
+    fn forget_thread(&self) {
         let mut queue = PendingFiles::load(&self.base);
         let before = queue.items.len();
-        queue.items.retain(|i| {
-            let done = report
-                .written
-                .iter()
-                .any(|w| w.trim_end_matches('/') == i.path);
-            !(done && i.thread.as_deref() == Some(self.thread.as_str()))
-        });
+        queue
+            .items
+            .retain(|i| i.thread.as_deref() != Some(self.thread.as_str()));
         if queue.items.len() != before
             && let Err(e) = queue.save(&self.base)
         {
@@ -437,6 +472,35 @@ mod tests {
     }
 
     #[test]
+    fn the_draft_survives_a_reload_and_clear_drops_everything() {
+        let d = tempfile::tempdir().unwrap();
+        let mut q = queued(d.path());
+        q.draft = Some(Draft {
+            dir: "src".into(),
+            name: "half".into(),
+            spec: "typed so far".into(),
+            ..Default::default()
+        });
+        q.save(d.path()).unwrap();
+        let mut back = PendingFiles::load(d.path());
+        assert_eq!(back.draft.as_ref().unwrap().spec, "typed so far");
+        back.clear();
+        assert!(back.items.is_empty() && back.draft.is_none());
+    }
+
+    #[test]
+    fn items_of_threads_that_never_sent_go_back_to_the_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let mut q = queued(d.path());
+        q.items[0].thread = Some("sent".into());
+        q.items[1].thread = Some("left".into());
+        assert!(q.release_unsent(|t| t == "sent"));
+        assert_eq!(q.items[0].thread.as_deref(), Some("sent"));
+        assert_eq!(q.items[1].thread, None);
+        assert!(!q.release_unsent(|_| true));
+    }
+
+    #[test]
     fn manifest_lists_files_specs_and_directories() {
         let d = tempfile::tempdir().unwrap();
         let m = manifest(&queued(d.path()).items);
@@ -517,9 +581,8 @@ mod tests {
             std::fs::read_to_string(d.path().join("src/new/mod.rs")).unwrap(),
             "mine"
         );
-        // The file stays queued; the directory is done.
-        let left = PendingFiles::load(d.path());
-        assert_eq!(left.items.len(), 1);
+        // The job completed: the thread's plan is cleared, written or not.
+        assert!(PendingFiles::load(d.path()).items.is_empty());
 
         let d2 = tempfile::tempdir().unwrap();
         let r2 = grant(&d2).materialize("j", Some("nobody"));
