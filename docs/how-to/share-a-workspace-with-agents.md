@@ -16,8 +16,12 @@ disk by the client while the job runs:
 | `user_workspace_find_files` | Finds files by an fzf-style fuzzy match on their path (`clitui` → `src/cli/tui/mod.rs`) |
 | `user_workspace_grep` | `grep -rEn` over the shared directories, paginated |
 | `user_workspace_read_file` | Reads a file with numbered lines, by `start_line`/`max_lines` |
+| `user_workspace_git` | Read-only git in a shared repository: `grep`, `log`, `show`, `diff`, `blame`, `ls-files`, `ls-tree`, `shortlog`, `status`, `rev-parse`, `describe`, and `branch`/`tag` to list. `filter` (regex, `invert`) and `max_lines` narrow the output as `\| grep -E … \| head` would |
 
-Nothing outside a shared directory is read, symlinks included. `.git`, `target`,
+Nothing outside a shared directory is read, symlinks included. `user_workspace_git`
+is offered only for repositories shared from their root, since history would
+otherwise show the unshared part, and it refuses flags that write, run a program
+or reach outside the repository (`--output`, `--no-index`, `--ext-diff`, `-c`, …). `.git`, `target`,
 `node_modules` and similar are never walked, and files that tend to hold
 credentials (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.creds`, `*.seed`, `*.token`,
 `.netrc`, …) are never listed, searched or read.
