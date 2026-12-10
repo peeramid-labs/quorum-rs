@@ -860,6 +860,7 @@ fn launch_thread_job(
     thread_id: Option<&str>,
     conversation_id: Option<&str>,
     new_turn: Option<&str>,
+    parent_job_id: Option<&str>,
 ) {
     let Some(label) = resolve_thread_policy(&app.config, policy) else {
         app.status_message = Some((
@@ -903,6 +904,9 @@ fn launch_thread_job(
                     if let Some(nt) = new_turn {
                         req.new_turn = Some(nt.to_string());
                     }
+                    if let Some(pid) = parent_job_id {
+                        req.parent_job_id = Some(pid.to_string());
+                    }
                     if pc.roles.is_some() {
                         tui_client.push_policy_and_submit(
                             remote,
@@ -932,6 +936,7 @@ fn launch_thread_job(
             task.to_string(),
             effort_override,
             conversation_id.map(str::to_string),
+            parent_job_id.map(str::to_string),
         ),
     }
 }
@@ -1149,6 +1154,7 @@ fn handle_action(
             thread_id,
             conversation_id,
             new_turn,
+            parent_job_id,
         } => {
             // Only a thread launch may write files (its pending ones); never let
             // a grant from an earlier, failed launch ride along.
@@ -1169,6 +1175,7 @@ fn handle_action(
                         thread_id.as_deref(),
                         conversation_id.as_deref(),
                         new_turn.as_deref(),
+                        parent_job_id.as_deref(),
                     );
                     return;
                 }
@@ -1203,6 +1210,7 @@ fn handle_action(
                             task.clone(),
                             *effort_override,
                             conversation_id.clone(),
+                            parent_job_id.clone(),
                         );
                     }
                     Err(e) => app.status_message = Some((e, StatusLevel::Error)),
@@ -1241,7 +1249,7 @@ fn handle_action(
             }
 
             // Build the deliberation request
-            let req = match build_request(&room_name, &policy_config, task) {
+            let mut req = match build_request(&room_name, &policy_config, task) {
                 Ok(r) => r,
                 Err(e) => {
                     app.status_message =
@@ -1249,6 +1257,7 @@ fn handle_action(
                     return;
                 }
             };
+            req.parent_job_id = parent_job_id.clone();
 
             // Build remote client
             let remote = match build_remote(app, orchestrator) {
@@ -1545,6 +1554,7 @@ mod tests {
                 thread_id: Some("thread-x".into()),
                 conversation_id: None,
                 new_turn: None,
+                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1578,6 +1588,7 @@ mod tests {
                 thread_id: Some("thread-42".into()),
                 conversation_id: None,
                 new_turn: None,
+                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1912,6 +1923,7 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
+                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1952,6 +1964,7 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
+                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1984,6 +1997,7 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
+                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );

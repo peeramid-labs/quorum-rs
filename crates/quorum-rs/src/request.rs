@@ -52,6 +52,11 @@ pub struct DeliberationRequest {
     /// (which the session already holds). `None` for the first turn / non-thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_turn: Option<String>,
+    /// The job id of the turn this one replies to, so the server can build the
+    /// thread lineage (the edge inside a conversation). `None` for a fresh root
+    /// turn. `conversation_id` groups the thread; this links the edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_job_id: Option<String>,
     /// Generic per-job variables, forwarded verbatim to the job manifest and
     /// on to every seat's context. Interpreted by the deployment's own agent
     /// code, never by this client.
@@ -116,6 +121,7 @@ pub fn build_request_raw_policy_id(policy_id: &str, task: &str) -> DeliberationR
         timeout_seconds: None,
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
+        parent_job_id: None,
     }
 }
 
@@ -172,6 +178,7 @@ pub fn build_request(
         timeout_seconds,
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
+        parent_job_id: None,
         variables: policy.variables.clone().unwrap_or_default(),
     })
 }

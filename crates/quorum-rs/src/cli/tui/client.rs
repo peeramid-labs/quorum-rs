@@ -426,6 +426,7 @@ impl TuiClient {
         task: String,
         effort: Option<f32>,
         conversation_id: Option<String>,
+        parent_job_id: Option<String>,
     ) {
         let tx = self.tx.clone();
         let tools = self.job_tools();
@@ -462,6 +463,7 @@ impl TuiClient {
             if conversation_id.is_some() {
                 req.conversation_id = conversation_id;
             }
+            req.parent_job_id = parent_job_id;
             match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {

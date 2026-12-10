@@ -56,6 +56,9 @@ pub enum ViewAction {
         /// delta prompt carries just this, not the whole flattened `task`. `None`
         /// for the first turn (fresh — needs the full task).
         new_turn: Option<String>,
+        /// The job id of the turn this one replies to, so the server can build
+        /// the thread lineage. `None` for a fresh root turn.
+        parent_job_id: Option<String>,
     },
     /// Apply a config mutation to nsed.yaml.
     WriteConfig(ConfigMutation),
