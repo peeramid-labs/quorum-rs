@@ -107,6 +107,7 @@ pub struct JobDetailView {
     eval_scroll: ListState,
     orchestrator: String,
     stream_started: bool,
+    pub disconnect_reason: Option<String>,
 }
 
 /// Final job result data.
@@ -150,6 +151,7 @@ impl JobDetailView {
             eval_scroll: ListState::new(0),
             orchestrator,
             stream_started: false,
+            disconnect_reason: None,
         }
     }
 
@@ -158,6 +160,7 @@ impl JobDetailView {
         match event {
             SseEvent::Connected => {
                 self.status = JobStatus::Running;
+                self.disconnect_reason = None;
             }
             SseEvent::RoundStart {
                 round,
@@ -523,6 +526,14 @@ impl View for JobDetailView {
                 if event::is_escape(event) || event::is_key(event, 'q') {
                     return Some(ViewAction::Pop);
                 }
+                if event::is_key(event, 'r') && self.status == JobStatus::Disconnected {
+                    self.status = JobStatus::Connecting;
+                    self.disconnect_reason = None;
+                    return Some(ViewAction::Fetch(FetchRequest::StartSseStream {
+                        orchestrator: self.orchestrator.clone(),
+                        job_id: self.job_id.clone(),
+                    }));
+                }
                 // Round history navigation. ← (or `h`, or `[`, or
                 // PgUp) steps back one round; → (or `l`, or `]`, or
                 // PgDn) steps forward; `=` returns to live. Arrow keys
@@ -613,12 +624,13 @@ impl View for JobDetailView {
                 self.injection_count += 1;
                 None
             }
-            AppEvent::Data(DataEvent::FetchError { context, .. })
+            AppEvent::Data(DataEvent::FetchError { context, error })
                 if context.starts_with("sse_stream") =>
             {
                 // SSE stream ended or failed — only transition if no terminal status yet
                 if self.status != JobStatus::Complete && self.status != JobStatus::Failed {
                     self.status = JobStatus::Disconnected;
+                    self.disconnect_reason = Some(error.clone());
                 }
                 None
             }
@@ -689,6 +701,8 @@ impl View for JobDetailView {
             if self.status == JobStatus::Running {
                 h.push(("/", "Steer"));
                 h.push(("^C/x", "Stop"));
+            } else if self.status == JobStatus::Disconnected {
+                h.push(("r", "Reconnect"));
             }
             h.push(("Esc", "Back"));
             h
@@ -838,6 +852,15 @@ impl JobDetailView {
             String::new()
         };
 
+        // The reason the stream ended, shown right after the status, so a
+        // dropped stream says what happened instead of a bare Disconnected.
+        let disconnect_info = match (&self.status, &self.disconnect_reason) {
+            (JobStatus::Disconnected, Some(reason)) if !reason.trim().is_empty() => {
+                format!(" ({})", truncate(reason.trim(), 48))
+            }
+            _ => String::new(),
+        };
+
         // When the convergence palette is active it carries the signal;
         // the per-span semantic colors (status green/red, cyan, magenta)
         // become low-contrast noise against a saturated bg. Force every
@@ -852,6 +875,9 @@ impl JobDetailView {
         };
 
         let mut spans = vec![styled(status_str.to_string(), status_color)];
+        if !disconnect_info.is_empty() {
+            spans.push(styled(disconnect_info, status_color));
+        }
         if let Some(h) = heart {
             spans.push(Span::raw(h));
         }
@@ -1835,6 +1861,18 @@ mod tests {
         let action = view.update(&event);
         assert!(action.is_none());
         assert_eq!(view.status, JobStatus::Disconnected);
+        assert_eq!(
+            view.disconnect_reason.as_deref(),
+            Some("SSE stream ended unexpectedly")
+        );
+
+        let reconnect = view.update(&make_key(KeyCode::Char('r')));
+        assert!(matches!(
+            reconnect,
+            Some(ViewAction::Fetch(FetchRequest::StartSseStream { .. }))
+        ));
+        assert_eq!(view.status, JobStatus::Connecting);
+        assert!(view.disconnect_reason.is_none());
     }
 
     #[test]
