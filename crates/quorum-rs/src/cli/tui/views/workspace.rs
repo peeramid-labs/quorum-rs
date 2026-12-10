@@ -26,7 +26,7 @@ use super::common::{ListState, render_key_hints};
 use super::pending_editor::{EditorOutcome, PendingEditor, PickerOutcome, ThreadPicker};
 use super::{StatusLevel, View, ViewAction};
 use crate::cli::local_tools::{SKIPPED_DIRS, ShareSettings};
-use crate::cli::pending_files::{PendingFiles, PendingItem};
+use crate::cli::pending_files::{Draft, PendingFiles, PendingItem};
 use crate::cli::thread::{Thread, ThreadStore};
 use crate::cli::tui::app::ViewId;
 use crate::cli::tui::event::{self, AppEvent};
@@ -662,9 +662,12 @@ impl WorkspaceView {
             return Some(self.drop_pending());
         }
         if event::is_key(event, '+') {
+            // A new file goes where the cursor is; a draft brings back only
+            // what was typed, not the directory it was started in.
+            let dir = self.target_dir();
             self.editor = Some(match self.pending.draft.clone() {
-                Some(d) if d.editing.is_none() => PendingEditor::from_draft(d),
-                _ => PendingEditor::new(self.target_dir()),
+                Some(d) if d.editing.is_none() => PendingEditor::from_draft(Draft { dir, ..d }),
+                _ => PendingEditor::new(dir),
             });
             return Some(None);
         }
@@ -1294,6 +1297,7 @@ mod tests {
         assert!(v.editor.is_none());
         // A fresh view (as after a restart) resumes it on +.
         let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
         v.update(&key(KeyCode::Char('+')));
         type_(&mut v, " more");
         v.update(&ctrl_s());
@@ -1301,6 +1305,22 @@ mod tests {
         assert_eq!(saved.items[0].path, "src/half.rs");
         assert_eq!(saved.items[0].spec, "half a spec more");
         assert!(saved.draft.is_none());
+    }
+
+    #[test]
+    fn a_resumed_draft_goes_in_the_directory_selected_now() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "moved.md");
+        v.update(&key(KeyCode::Esc));
+        select(&mut v, "docs");
+        v.update(&key(KeyCode::Char('+')));
+        assert_eq!(v.editor.as_ref().unwrap().dir, "docs");
+        v.update(&ctrl_s());
+        assert_eq!(PendingFiles::load(d.path()).items[0].path, "docs/moved.md");
     }
 
     #[test]
