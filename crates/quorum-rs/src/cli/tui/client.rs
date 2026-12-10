@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cli::local_tools::{self, JobTools, LocalTools};
 use crate::cli::pending_files::WriteGrant;
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
-use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id};
+use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id, room_id_with_nonce};
 use crate::cli::tui::event::DataEvent;
 use crate::cli::workspace::PolicyConfig;
 
@@ -454,7 +454,7 @@ impl TuiClient {
                 return;
             };
             let mut req = build_request_raw_policy_id(&policy_id, &task);
-            req.room_id = room;
+            req.room_id = room_id_with_nonce(&room);
             if let Some(e) = effort {
                 req.effort = Some(e);
             }

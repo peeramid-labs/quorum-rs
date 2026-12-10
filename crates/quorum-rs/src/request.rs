@@ -10,6 +10,17 @@ fn rand_u64() -> u64 {
         .finish()
 }
 
+/// A fresh, unique room id for one run: `{prefix}_{nonce:016x}`.
+///
+/// The prefix is the stable thread key (or "adhoc"); the nonce makes each
+/// turn's room id distinct so a follow-up turn on the same thread gets a new
+/// job/tenancy identity instead of colliding with the previous turn's
+/// write-once tenancy record. The stable `conversation_id` is what resumes
+/// the session across turns.
+pub fn room_id_with_nonce(prefix: &str) -> String {
+    format!("{prefix}_{:016x}", rand_u64())
+}
+
 /// Deliberation request matching the orchestrator's POST /deliberation JSON contract.
 #[derive(Debug, Serialize)]
 pub struct DeliberationRequest {
@@ -90,8 +101,7 @@ pub fn ask_user_tool() -> crate::agents::UserToolDefinition {
 /// bypassing local policy lookup. Uses defaults for rounds/effort since
 /// the orchestrator owns the policy config.
 pub fn build_request_raw_policy_id(policy_id: &str, task: &str) -> DeliberationRequest {
-    let nonce: u64 = rand_u64();
-    let room_id = format!("adhoc_{nonce:016x}");
+    let room_id = room_id_with_nonce("adhoc");
 
     DeliberationRequest {
         variables: Default::default(),
@@ -146,8 +156,7 @@ pub fn build_request(
 
     // Generate a unique room_id per run to avoid 409 conflicts.
     // Format: {room_name}_{nonce} — human-readable prefix + random suffix.
-    let nonce: u64 = rand_u64();
-    let room_id = format!("{room_name}_{nonce:016x}");
+    let room_id = room_id_with_nonce(room_name);
 
     Ok(DeliberationRequest {
         room_id,
@@ -244,6 +253,15 @@ mod tests {
         assert_eq!(req.effort, Some(0.85));
         assert!(req.scope.is_none());
         assert!(req.timeout_seconds.is_none());
+    }
+
+    #[test]
+    fn room_id_with_nonce_is_unique_per_run() {
+        let a = room_id_with_nonce("thread");
+        let b = room_id_with_nonce("thread");
+        assert!(a.starts_with("thread_"), "{a}");
+        assert!(b.starts_with("thread_"), "{b}");
+        assert_ne!(a, b, "each run must get a fresh room id");
     }
 
     #[test]
