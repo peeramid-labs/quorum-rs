@@ -28,6 +28,10 @@ use crate::cli::remote::RemoteOrchestrator;
 use crate::request::DeliberationRequest;
 use crate::tools::{ScopedGrepTool, Tool};
 
+#[path = "local_git.rs"]
+mod git;
+pub use git::GIT;
+
 /// List the shared tree.
 pub const LIST_FILES: &str = "workspace_list_files";
 pub const READ_FILE: &str = "workspace_read_file";
@@ -164,6 +168,8 @@ pub struct LocalTools {
     /// The shared directories, canonical. Never empty.
     roots: Vec<PathBuf>,
     grep: ScopedGrepTool,
+    /// Git repositories shared from their root, canonical.
+    repos: Vec<PathBuf>,
 }
 
 impl LocalTools {
@@ -206,7 +212,13 @@ impl LocalTools {
             20,
         )?
         .with_excludes(SKIPPED_DIRS, SECRET_FILES);
-        Ok(Self { base, roots, grep })
+        let repos = git::find_repos(&roots);
+        Ok(Self {
+            base,
+            roots,
+            grep,
+            repos,
+        })
     }
 
     /// Tools over the workspace's saved share; `None` when nothing is shared,
@@ -255,7 +267,7 @@ impl LocalTools {
                 "File or directory to search, relative to the workspace; omit for every shared directory."
             );
         }
-        vec![
+        let mut defs = vec![
             UserToolDefinition {
                 name: LIST_FILES.to_string(),
                 description: format!(
@@ -357,7 +369,9 @@ impl LocalTools {
                 parameters: grep_params,
                 strict: Some(false),
             },
-        ]
+        ];
+        defs.extend(self.git_definition());
+        defs
     }
 
     /// Whether a pending call's tool (as the agent named it, `user_`-prefixed
@@ -365,7 +379,7 @@ impl LocalTools {
     pub fn handles(tool_name: &str) -> bool {
         matches!(
             tool_name.strip_prefix("user_").unwrap_or(tool_name),
-            LIST_FILES | READ_FILE | GREP | FIND_FILES
+            LIST_FILES | READ_FILE | GREP | FIND_FILES | GIT
         )
     }
 
@@ -377,6 +391,7 @@ impl LocalTools {
             READ_FILE => self.read(arguments),
             GREP => self.grep(arguments).await,
             FIND_FILES => self.find(arguments),
+            GIT => self.git(arguments).await,
             other => Err(format!("unknown tool {other:?}")),
         };
         let text = answer.unwrap_or_else(|e| json!({ "error": e }).to_string());
