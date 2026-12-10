@@ -48,6 +48,24 @@ pub struct PendingItem {
 pub struct PendingFiles {
     #[serde(default)]
     pub items: Vec<PendingItem>,
+    /// A file being written in the editor and not saved yet; kept so neither
+    /// Esc nor a restart loses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+/// The editor's unsaved name and spec.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// The directory the name is relative to (`.` for the workspace).
+    pub dir: String,
+    /// The queued path being edited, `None` for a new file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editing: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub spec: String,
 }
 
 impl PendingFiles {
@@ -74,7 +92,7 @@ impl PendingFiles {
 
     /// Queue a file (or, with a trailing `/`, a directory) at `raw`, relative to
     /// the workspace. Refused when the path is malformed, already exists on
-    /// disk, or is already queued.
+    /// disk (a queued file is never overwritten), or is already queued.
     pub fn add(&mut self, base: &Path, raw: &str, spec: &str) -> Result<String, String> {
         let dir = raw.trim().ends_with('/');
         let path = normalize(raw)?;
@@ -114,6 +132,26 @@ impl PendingFiles {
         self.items
             .iter()
             .filter(move |i| i.thread.as_deref() == Some(thread))
+    }
+
+    /// Forget everything planned: every queued item and the draft.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.draft = None;
+    }
+
+    /// Hand back to the queue the items of threads that never sent a turn
+    /// (the thread was opened, then left without sending, or is gone);
+    /// whether any were.
+    pub fn release_unsent(&mut self, sent: impl Fn(&str) -> bool) -> bool {
+        let mut released = false;
+        for i in self.items.iter_mut() {
+            if i.thread.as_deref().is_some_and(|t| !sent(t)) {
+                i.thread = None;
+                released = true;
+            }
+        }
+        released
     }
 
     /// Assign every unassigned item to `thread`; how many were.
@@ -194,7 +232,6 @@ pub struct WriteReport {
 /// each agent has staged so far.
 pub struct WriteGrant {
     base: PathBuf,
-    thread: String,
     files: Vec<String>,
     dirs: Vec<String>,
     /// agent id → path → content.
@@ -211,7 +248,6 @@ impl WriteGrant {
         }
         Some(Self {
             base: base.to_path_buf(),
-            thread: thread.to_string(),
             files: files.into_iter().map(|i| i.path.clone()).collect(),
             dirs: dirs.into_iter().map(|i| i.path.clone()).collect(),
             staged: Mutex::new(HashMap::new()),
@@ -293,8 +329,8 @@ impl WriteGrant {
         .to_string()
     }
 
-    /// Create the queued directories and `winner`'s staged files, dropping
-    /// what was created from the queue.
+    /// Write the queued directories and `winner`'s staged files. A file that is
+    /// created leaves the queue; the rest stay cached for the next job.
     pub fn materialize(&self, job_id: &str, winner: Option<&str>) -> WriteReport {
         let mut report = WriteReport {
             job_id: job_id.to_string(),
@@ -313,10 +349,14 @@ impl WriteGrant {
                 Err(e) => report.skipped.push((d.clone(), e.to_string())),
             }
         }
+        let mut created: Vec<String> = Vec::new();
         for f in &self.files {
             match staged.get(f) {
                 Some(content) => match create_new(&self.base.join(f), content) {
-                    Ok(()) => report.written.push(f.clone()),
+                    Ok(()) => {
+                        report.written.push(f.clone());
+                        created.push(f.clone());
+                    }
                     Err(e) => report.skipped.push((f.clone(), e)),
                 },
                 None => report
@@ -324,20 +364,21 @@ impl WriteGrant {
                     .push((f.clone(), "the winning proposal did not write it".into())),
             }
         }
-        self.forget_written(&report);
+        // A created file's plan is done with; the rest stay assigned so a
+        // direct reply to the thread re-attempts them.
+        self.forget_written(&created);
         report
     }
 
-    fn forget_written(&self, report: &WriteReport) {
+    /// Drop the created files from the queue, leaving the uncreated plans
+    /// assigned to their thread.
+    fn forget_written(&self, created: &[String]) {
+        if created.is_empty() {
+            return;
+        }
         let mut queue = PendingFiles::load(&self.base);
         let before = queue.items.len();
-        queue.items.retain(|i| {
-            let done = report
-                .written
-                .iter()
-                .any(|w| w.trim_end_matches('/') == i.path);
-            !(done && i.thread.as_deref() == Some(self.thread.as_str()))
-        });
+        queue.items.retain(|i| !created.contains(&i.path));
         if queue.items.len() != before
             && let Err(e) = queue.save(&self.base)
         {
@@ -372,7 +413,7 @@ fn create_new(path: &Path, content: &str) -> Result<(), String> {
         .create_new(true)
         .open(path)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => "it exists now; not overwritten".to_string(),
+            std::io::ErrorKind::AlreadyExists => "it exists; not overwritten".to_string(),
             _ => e.to_string(),
         })?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())
@@ -437,6 +478,35 @@ mod tests {
     }
 
     #[test]
+    fn the_draft_survives_a_reload_and_clear_drops_everything() {
+        let d = tempfile::tempdir().unwrap();
+        let mut q = queued(d.path());
+        q.draft = Some(Draft {
+            dir: "src".into(),
+            name: "half".into(),
+            spec: "typed so far".into(),
+            ..Default::default()
+        });
+        q.save(d.path()).unwrap();
+        let mut back = PendingFiles::load(d.path());
+        assert_eq!(back.draft.as_ref().unwrap().spec, "typed so far");
+        back.clear();
+        assert!(back.items.is_empty() && back.draft.is_none());
+    }
+
+    #[test]
+    fn items_of_threads_that_never_sent_go_back_to_the_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let mut q = queued(d.path());
+        q.items[0].thread = Some("sent".into());
+        q.items[1].thread = Some("left".into());
+        assert!(q.release_unsent(|t| t == "sent"));
+        assert_eq!(q.items[0].thread.as_deref(), Some("sent"));
+        assert_eq!(q.items[1].thread, None);
+        assert!(!q.release_unsent(|_| true));
+    }
+
+    #[test]
     fn manifest_lists_files_specs_and_directories() {
         let d = tempfile::tempdir().unwrap();
         let m = manifest(&queued(d.path()).items);
@@ -477,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn materializes_the_winners_writes_and_clears_them_from_the_queue() {
+    fn materializes_the_winners_writes_and_removes_created_files() {
         let d = tempfile::tempdir().unwrap();
         let g = grant(&d);
         g.stage(
@@ -500,11 +570,15 @@ mod tests {
             "v2"
         );
         assert!(d.path().join("docs/guide").is_dir());
-        assert!(PendingFiles::load(d.path()).items.is_empty());
+        // The created file left the queue; the directory stays assigned.
+        let items = PendingFiles::load(d.path()).items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "docs/guide");
+        assert_eq!(items[0].thread.as_deref(), Some("t1"));
     }
 
     #[test]
-    fn never_overwrites_and_reports_what_the_winner_left_out() {
+    fn never_overwrites_an_existing_file_and_keeps_its_plan() {
         let d = tempfile::tempdir().unwrap();
         let g = grant(&d);
         g.stage("w", &json!({"path": "src/new/mod.rs", "content": "new"}));
@@ -517,9 +591,10 @@ mod tests {
             std::fs::read_to_string(d.path().join("src/new/mod.rs")).unwrap(),
             "mine"
         );
-        // The file stays queued; the directory is done.
-        let left = PendingFiles::load(d.path());
-        assert_eq!(left.items.len(), 1);
+        // Not created → the plan stays cached, still assigned to its thread.
+        let items = PendingFiles::load(d.path()).items;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.thread.as_deref() == Some("t1")));
 
         let d2 = tempfile::tempdir().unwrap();
         let r2 = grant(&d2).materialize("j", Some("nobody"));

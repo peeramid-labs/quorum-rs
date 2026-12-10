@@ -71,9 +71,13 @@ new files only; editing existing files isn't supported yet.
    allowed, e.g. `new/mod.rs`; end with `/` for a directory), `Enter`, then the
    spec: what the file should hold. `Ctrl-S` saves. Repeat for as many files
    and directories as you want. They show as `✚` rows (`e` edits, `d` drops)
-   and are kept in `.quorum/pending.yml`.
+   and are kept in `.quorum/pending.yml`. What you type in the editor is saved
+   there as you type: `Esc` closes it with the draft kept, and `+` picks the
+   draft up again, after a restart too. `X` twice clears every planned file and
+   the draft.
 2. Press `t`, then pick **＋ New thread** or an existing thread. The thread
-   opens on its compose box, showing the files it will ask for.
+   opens on its compose box, showing the files it will ask for. If you leave
+   it without sending, the files go back to "to assign" in the Workspace tab.
 3. Write the prompt and send. The turn lists the files and their specs, and
    the agents are offered `user_workspace_write_file`, which accepts only those
    paths.
@@ -81,9 +85,10 @@ new files only; editing existing files isn't supported yet.
 Each agent's writes are staged in the client, not written. When the
 deliberation completes, the files the **winning proposal's author** staged are
 created, along with any queued directories, and the status line says what was
-written. A path that exists by then is never overwritten. A failed or
-cancelled job writes nothing. Files that were written leave the queue; the rest
-stay assigned to the thread for another turn.
+written. A path that exists by then is never overwritten. Once the job
+completes, the thread's planned files are cleared from the queue, written or
+not; queue the missing ones again for another turn. A failed or cancelled job
+writes nothing and leaves the plan as it was.
 
 Staged writes live in the running TUI: if it is closed before the job ends,
 nothing is written.

@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use super::common::{ListState, centered_rect, render_key_hints};
+use crate::cli::pending_files::Draft;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -60,6 +61,37 @@ impl PendingEditor {
             spec,
             field: Field::Spec,
         }
+    }
+
+    /// Pick up an unsaved draft where it was left.
+    pub fn from_draft(d: Draft) -> Self {
+        let field = if d.name.trim().is_empty() {
+            Field::Name
+        } else {
+            Field::Spec
+        };
+        Self {
+            dir: d.dir,
+            editing: d.editing,
+            name: d.name,
+            spec: d.spec,
+            field,
+        }
+    }
+
+    /// What is typed so far, to keep across Esc and restarts.
+    pub fn to_draft(&self) -> Draft {
+        Draft {
+            dir: self.dir.clone(),
+            editing: self.editing.clone(),
+            name: self.name.clone(),
+            spec: self.spec.clone(),
+        }
+    }
+
+    /// Nothing typed: no draft worth keeping.
+    pub fn is_blank(&self) -> bool {
+        self.name.trim().is_empty() && self.spec.trim().is_empty()
     }
 
     fn buf(&mut self) -> &mut String {
@@ -187,7 +219,11 @@ impl PendingEditor {
         render_key_hints(
             frame,
             rows[2],
-            &[("Tab", "Field"), ("^S", "Save"), ("Esc", "Cancel")],
+            &[
+                ("Tab", "Field"),
+                ("^S", "Save"),
+                ("Esc", "Close, draft kept"),
+            ],
         );
     }
 }
@@ -368,6 +404,24 @@ mod tests {
                 spec: "x\ny".into()
             }
         );
+    }
+
+    #[test]
+    fn a_draft_resumes_on_the_field_left_off() {
+        let named = PendingEditor::from_draft(Draft {
+            dir: ".".into(),
+            name: "a.rs".into(),
+            spec: "half".into(),
+            ..Default::default()
+        });
+        assert_eq!(named.field, Field::Spec);
+        assert_eq!(named.to_draft().spec, "half");
+        let unnamed = PendingEditor::from_draft(Draft {
+            dir: ".".into(),
+            ..Default::default()
+        });
+        assert_eq!(unnamed.field, Field::Name);
+        assert!(unnamed.is_blank());
     }
 
     #[test]

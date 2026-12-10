@@ -26,7 +26,7 @@ use super::common::{ListState, render_key_hints};
 use super::pending_editor::{EditorOutcome, PendingEditor, PickerOutcome, ThreadPicker};
 use super::{StatusLevel, View, ViewAction};
 use crate::cli::local_tools::{SKIPPED_DIRS, ShareSettings};
-use crate::cli::pending_files::{PendingFiles, PendingItem};
+use crate::cli::pending_files::{Draft, PendingFiles, PendingItem};
 use crate::cli::thread::{Thread, ThreadStore};
 use crate::cli::tui::app::ViewId;
 use crate::cli::tui::event::{self, AppEvent};
@@ -79,6 +79,8 @@ pub struct WorkspaceView {
     editor: Option<PendingEditor>,
     picker: Option<ThreadPicker>,
     store: ThreadStore,
+    /// `X` was pressed once: a second `X` clears every planned file.
+    confirm_reset: bool,
 }
 
 impl WorkspaceView {
@@ -89,7 +91,14 @@ impl WorkspaceView {
     /// The tab over the workspace at `base`, keeping threads it makes in `store`.
     pub fn with_store(base: PathBuf, store: ThreadStore) -> Self {
         let saved = ShareSettings::load(&base);
-        let pending = PendingFiles::load(&base);
+        let mut pending = PendingFiles::load(&base);
+        // Files handed to a thread that was left without sending come back.
+        let sent = |t: &str| store.load(t).is_some_and(|th| !th.messages.is_empty());
+        if pending.release_unsent(sent)
+            && let Err(e) = pending.save(&base)
+        {
+            tracing::warn!(error = %e, "pending queue not saved");
+        }
         let first_run = saved.is_none();
         let shared: BTreeSet<String> = saved.unwrap_or_default().shared.into_iter().collect();
         let mut expanded = BTreeSet::new();
@@ -108,6 +117,7 @@ impl WorkspaceView {
             editor: None,
             picker: None,
             store,
+            confirm_reset: false,
         };
         view.rebuild();
         view
@@ -432,6 +442,14 @@ impl WorkspaceView {
     }
 
     fn open_editor(&mut self) {
+        let selected = self.selected_pending().map(|i| i.path);
+        if let Some(d) = self.pending.draft.clone()
+            && d.editing.is_some()
+            && d.editing == selected
+        {
+            self.editor = Some(PendingEditor::from_draft(d));
+            return;
+        }
         self.editor = Some(match self.selected_pending() {
             Some(item) => {
                 let dir = self.anchor(&item.path);
@@ -475,6 +493,7 @@ impl WorkspaceView {
                     item.thread = thread;
                 }
                 self.editor = None;
+                self.pending.draft = None;
                 self.expanded.insert(self.anchor(&path));
                 self.rebuild();
                 if let Some(i) = self.rows.iter().position(|r| r.pending && r.rel == path) {
@@ -489,6 +508,69 @@ impl WorkspaceView {
                 ViewAction::SetStatus(e, StatusLevel::Error)
             }
         }
+    }
+
+    /// Save what the editor holds, so neither Esc nor a restart loses it.
+    fn keep_draft(&mut self) {
+        let draft = self
+            .editor
+            .as_ref()
+            .filter(|e| !e.is_blank())
+            .map(PendingEditor::to_draft);
+        if draft != self.pending.draft {
+            self.pending.draft = draft;
+            if let Err(e) = self.pending.save(&self.base) {
+                tracing::warn!(error = %e, "draft not saved");
+            }
+        }
+    }
+
+    /// Close the editor; what was typed stays as the draft for the next `+`.
+    fn close_editor(&mut self) -> Option<ViewAction> {
+        self.keep_draft();
+        self.editor = None;
+        self.pending.draft.as_ref().map(|d| {
+            let what = if d.name.trim().is_empty() {
+                "the spec"
+            } else {
+                d.name.trim()
+            };
+            ViewAction::SetStatus(
+                format!("Draft of {what} kept — + picks it up again"),
+                StatusLevel::Info,
+            )
+        })
+    }
+
+    /// `X` twice clears every planned file and the draft.
+    fn update_reset(&mut self, event: &Event) -> Option<Option<ViewAction>> {
+        let is_reset = matches!(
+            event,
+            Event::Key(k) if k.kind == KeyEventKind::Press
+                && k.code == KeyCode::Char('X')
+                && (k.modifiers - KeyModifiers::SHIFT).is_empty()
+        );
+        let armed = std::mem::take(&mut self.confirm_reset);
+        if !is_reset {
+            return None;
+        }
+        let planned = self.pending.items.len() + usize::from(self.pending.draft.is_some());
+        if planned == 0 {
+            return Some(Some(ViewAction::SetStatus(
+                "Nothing planned to clear".into(),
+                StatusLevel::Info,
+            )));
+        }
+        if !armed {
+            self.confirm_reset = true;
+            return Some(Some(ViewAction::SetStatus(
+                format!("Press X again to clear {planned} planned item(s)"),
+                StatusLevel::Info,
+            )));
+        }
+        self.pending.clear();
+        self.rebuild();
+        Some(Some(self.save_pending("Planned files cleared".into())))
     }
 
     fn drop_pending(&mut self) -> Option<ViewAction> {
@@ -550,11 +632,11 @@ impl WorkspaceView {
     fn update_overlay(&mut self, event: &Event) -> Option<Option<ViewAction>> {
         if let Some(editor) = self.editor.as_mut() {
             return Some(match editor.update(event) {
-                EditorOutcome::Continue => None,
-                EditorOutcome::Cancel => {
-                    self.editor = None;
+                EditorOutcome::Continue => {
+                    self.keep_draft();
                     None
                 }
+                EditorOutcome::Cancel => self.close_editor(),
                 EditorOutcome::Save { name, spec } => Some(self.finish_editor(&name, &spec)),
             });
         }
@@ -580,7 +662,13 @@ impl WorkspaceView {
             return Some(self.drop_pending());
         }
         if event::is_key(event, '+') {
-            self.editor = Some(PendingEditor::new(self.target_dir()));
+            // A new file goes where the cursor is; a draft brings back only
+            // what was typed, not the directory it was started in.
+            let dir = self.target_dir();
+            self.editor = Some(match self.pending.draft.clone() {
+                Some(d) if d.editing.is_none() => PendingEditor::from_draft(Draft { dir, ..d }),
+                _ => PendingEditor::new(dir),
+            });
             return Some(None);
         }
         if on_pending && (event::is_key(event, 'e') || event::is_enter(event)) {
@@ -705,11 +793,42 @@ impl WorkspaceView {
         }
         if assigned > 0 {
             spans.push(Span::styled(
-                format!("   ({assigned} waiting in threads)"),
+                format!("   ({assigned} assigned: {})", self.threads_summary()),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        if let Some(d) = &self.pending.draft {
+            let what = if d.name.trim().is_empty() {
+                "untitled"
+            } else {
+                d.name.trim()
+            };
+            spans.push(Span::styled(
+                format!("   draft: {what} (+ resumes)"),
                 Style::default().fg(Color::DarkGray),
             ));
         }
         Line::from(spans)
+    }
+
+    /// The subjects of the threads the queued files are assigned to, unique and
+    /// comma-joined, so the header shows where the plans landed.
+    fn threads_summary(&self) -> String {
+        let mut subjects: Vec<String> = self
+            .pending
+            .items
+            .iter()
+            .filter_map(|i| i.thread.as_ref())
+            .map(|tid| {
+                self.store
+                    .load(tid)
+                    .map(|t| t.subject.clone())
+                    .unwrap_or_else(|| tid.to_string())
+            })
+            .collect();
+        subjects.sort();
+        subjects.dedup();
+        subjects.join(", ")
     }
 
     fn pending_item(&self, row: &Row, selected: bool) -> ListItem<'static> {
@@ -719,15 +838,21 @@ impl WorkspaceView {
             Some(n) if anchor != WHOLE => n.to_string(),
             _ => row.rel.clone(),
         };
-        let (name, state) = match queued {
+        let (name, thread) = match queued {
             Some(i) if i.dir => (format!("{name}/"), i.thread.as_ref()),
             Some(i) => (name, i.thread.as_ref()),
             None => (name, None),
         };
-        let state = if state.is_some() {
-            "assigned"
-        } else {
-            "pending"
+        let state = match thread {
+            Some(tid) => {
+                let subject = self
+                    .store
+                    .load(tid)
+                    .map(|t| t.subject.clone())
+                    .unwrap_or_else(|| tid.to_string());
+                format!("→ {subject}")
+            }
+            None => "pending".to_string(),
         };
         let spec = queued
             .map(|i| i.spec.lines().next().unwrap_or_default().to_string())
@@ -807,6 +932,7 @@ impl WorkspaceView {
                 ("+", "New file"),
                 ("e/d", "Edit/drop"),
                 ("t", "To thread"),
+                ("X", "Clear plan"),
                 ("a/n", "Share all/none"),
             ]
         };
@@ -842,6 +968,9 @@ impl View for WorkspaceView {
             self.typing = true;
             self.filter.get_or_insert_with(String::new);
             return None;
+        }
+        if let Some(action) = self.update_reset(event) {
+            return action;
         }
         if let Some(action) = self.update_pending(event) {
             return action;
@@ -1174,6 +1303,113 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn assigned_plans_show_their_thread_subject() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let store = ThreadStore::with_dir(th.path().to_path_buf());
+        let mut thread = Thread::new("Audit the repos");
+        thread.reply(None, "user", "audit these");
+        store.save(&thread).unwrap();
+        let mut queue = PendingFiles::default();
+        queue.add(d.path(), "results/audit.md", "the spec").unwrap();
+        queue.assign_unassigned(&thread.id);
+        queue.save(d.path()).unwrap();
+
+        let v = view_with_threads(&d, &th);
+        assert_eq!(v.threads_summary(), "Audit the repos");
+    }
+
+    #[test]
+    fn esc_keeps_the_draft_and_plus_resumes_it_even_after_a_restart() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "half.rs");
+        v.update(&key(KeyCode::Enter));
+        type_(&mut v, "half a spec");
+        let a = v.update(&key(KeyCode::Esc));
+        assert!(
+            matches!(a, Some(ViewAction::SetStatus(ref m, _)) if m.contains("half.rs")),
+            "{a:?}"
+        );
+        assert!(v.editor.is_none());
+        // A fresh view (as after a restart) resumes it on +.
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, " more");
+        v.update(&ctrl_s());
+        let saved = PendingFiles::load(d.path());
+        assert_eq!(saved.items[0].path, "src/half.rs");
+        assert_eq!(saved.items[0].spec, "half a spec more");
+        assert!(saved.draft.is_none());
+    }
+
+    #[test]
+    fn a_resumed_draft_goes_in_the_directory_selected_now() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        select(&mut v, "src");
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "moved.md");
+        v.update(&key(KeyCode::Esc));
+        select(&mut v, "docs");
+        v.update(&key(KeyCode::Char('+')));
+        assert_eq!(v.editor.as_ref().unwrap().dir, "docs");
+        v.update(&ctrl_s());
+        assert_eq!(PendingFiles::load(d.path()).items[0].path, "docs/moved.md");
+    }
+
+    #[test]
+    fn files_of_a_thread_left_unsent_come_back_to_assign() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "notes.md");
+        v.update(&ctrl_s());
+        v.update(&key(KeyCode::Char('t')));
+        v.update(&key(KeyCode::Enter)); // new thread, then Esc out of it unsent
+        let v = view_with_threads(&d, &th);
+        assert_eq!(v.pending.unassigned().count(), 1);
+        assert_eq!(PendingFiles::load(d.path()).unassigned().count(), 1);
+    }
+
+    #[test]
+    fn x_twice_clears_the_plan() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let mut v = view_with_threads(&d, &th);
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "a.md");
+        v.update(&ctrl_s());
+        v.update(&key(KeyCode::Char('+')));
+        type_(&mut v, "draft");
+        v.update(&key(KeyCode::Esc));
+        let shift_x = AppEvent::Terminal(Event::Key(KeyEvent {
+            code: KeyCode::Char('X'),
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }));
+        let a = v.update(&shift_x);
+        assert!(
+            matches!(a, Some(ViewAction::SetStatus(ref m, _)) if m.contains("2 planned")),
+            "{a:?}"
+        );
+        // Another key disarms it.
+        v.update(&key(KeyCode::Down));
+        v.update(&shift_x);
+        assert_eq!(PendingFiles::load(d.path()).items.len(), 1);
+        v.update(&shift_x);
+        let left = PendingFiles::load(d.path());
+        assert!(left.items.is_empty() && left.draft.is_none());
     }
 
     #[test]
