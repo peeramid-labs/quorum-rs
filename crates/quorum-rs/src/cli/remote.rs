@@ -103,6 +103,55 @@ pub struct AgentInfo {
     pub last_seen: Option<String>,
 }
 
+/// An agent that can take a seat under a policy, from `GET /policies/{id}/agents`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PolicyAgent {
+    pub agent_id: String,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    #[serde(default)]
+    pub is_online: bool,
+}
+
+/// An eligible agent with the model it declares, for showing under a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleAgent {
+    pub agent_id: String,
+    /// The model the agent declares: its `model_name`, else its `model:` tag.
+    pub model: String,
+    pub online: bool,
+}
+
+/// Joins `GET /policies/{id}/agents` with `GET /agents` to name each agent's model.
+pub fn eligible_agents(policy: Vec<PolicyAgent>, all: &[AgentInfo]) -> Vec<EligibleAgent> {
+    let mut out: Vec<EligibleAgent> = policy
+        .into_iter()
+        .map(|p| {
+            let declared = all
+                .iter()
+                .find(|a| a.agent_id == p.agent_id)
+                .map(|a| a.model_name.clone())
+                .filter(|m| !m.trim().is_empty());
+            let tagged = p
+                .capability_tags
+                .iter()
+                .find_map(|t| t.strip_prefix("model:").map(str::to_string));
+            EligibleAgent {
+                model: declared.or(tagged).unwrap_or_else(|| "(undeclared)".into()),
+                online: p.is_online,
+                agent_id: p.agent_id,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then(a.model.cmp(&b.model))
+            .then(a.agent_id.cmp(&b.agent_id))
+    });
+    out
+}
+
 /// Job result from `GET /deliberation/{id}/result`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct JobResult {
@@ -772,6 +821,35 @@ impl RemoteOrchestrator {
             });
         }
         Ok(())
+    }
+
+    /// Agents that can take a seat under a policy — `GET /policies/{id}/agents`.
+    pub async fn policy_agents(&self, policy_id: &str) -> Result<Vec<PolicyAgent>, RemoteError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            agents: Vec<PolicyAgent>,
+        }
+        let url = format!("{}/policies/{}/agents", self.base_url, policy_id);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RemoteError::ApiError {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        resp.json::<Resp>()
+            .await
+            .map(|r| r.agents)
+            .map_err(|e| RemoteError::ParseError(format!("policy agents: {e}")))
     }
 
     /// Get the base URL of this orchestrator.
@@ -1990,6 +2068,43 @@ mod tests {
         let client = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
         let agents = client.agents().await.unwrap();
         assert!(agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn policy_agents_are_named_by_their_declared_models() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/policies/p1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "policy_id": "p1", "total": 3,
+                "agents": [
+                    {"agent_id": "b", "capability_tags": ["model:tagged_model"], "is_online": true},
+                    {"agent_id": "a", "capability_tags": [], "is_online": true},
+                    {"agent_id": "z", "capability_tags": ["model:zz"], "is_online": false}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let client = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+        let listed = client.policy_agents("p1").await.unwrap();
+        let all = vec![AgentInfo {
+            agent_id: "a".into(),
+            model_name: "vertex/gemini@eu".into(),
+            ..Default::default()
+        }];
+        let named = eligible_agents(listed, &all);
+        let rows: Vec<_> = named
+            .iter()
+            .map(|e| (e.agent_id.as_str(), e.model.as_str(), e.online))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("b", "tagged_model", true),
+                ("a", "vertex/gemini@eu", true),
+                ("z", "zz", false)
+            ]
+        );
     }
 
     #[tokio::test]

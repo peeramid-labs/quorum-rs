@@ -335,6 +335,16 @@ impl ThreadView {
         }
     }
 
+    /// Offer `names` in the picker too, after the local ones, once each.
+    fn add_models(&mut self, names: impl Iterator<Item = String>) {
+        let mut remote: Vec<String> = names
+            .filter(|n| !n.trim().is_empty() && !self.models.contains(n))
+            .collect();
+        remote.sort();
+        remote.dedup();
+        self.models.extend(remote);
+    }
+
     /// Open the model picker, highlighting the thread's current model.
     fn open_picker(&mut self) {
         let start = self
@@ -1301,6 +1311,13 @@ impl View for ThreadView {
                 crate::cli::tui::event::SseEvent::JobComplete { .. },
             )) | AppEvent::Data(crate::cli::tui::event::DataEvent::ThreadReconciled { .. })
         );
+        if let AppEvent::Data(crate::cli::tui::event::DataEvent::PoliciesLoaded {
+            policies, ..
+        }) = app_event
+        {
+            self.add_models(policies.iter().map(|p| p.name.clone()));
+            return None;
+        }
         if reply_landed {
             let before = self.thread.messages.len();
             if let Some(fresh) = self.store.load(&self.thread.id) {
@@ -1432,9 +1449,17 @@ impl View for ThreadView {
         }
         // Ask the orchestrator which of the caller's jobs are running so ^D / stop
         // resolve this thread's live job from the server, not local state.
-        let mut actions = vec![ViewAction::Fetch(FetchRequest::RefreshThreadJobs {
-            orchestrator: self.orchestrator.clone(),
-        })];
+        let mut actions = vec![
+            ViewAction::Fetch(FetchRequest::RefreshThreadJobs {
+                orchestrator: self.orchestrator.clone(),
+            }),
+            // The orchestrator's policies join the ^P picker: a workspace whose
+            // rooms bind remote policies has no local ones to offer.
+            ViewAction::Fetch(FetchRequest::Policies {
+                orchestrator: self.orchestrator.clone(),
+                tag: None,
+            }),
+        ];
         // A pending job whose reply never landed (the TUI was closed when the
         // deliberation finished) — reconcile it against the server.
         if let Some(job_id) = self.thread.pending_job.clone()
@@ -2156,6 +2181,29 @@ mod tests {
         AppEvent::Terminal(crossterm::event::Event::Key(
             crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
         ))
+    }
+
+    #[test]
+    fn remote_policies_join_the_model_picker() {
+        use crate::cli::tui::event::{DataEvent, PolicyInfo};
+        let (_t, mut v) = view();
+        assert!(v.on_enter().iter().any(|a| matches!(
+            a,
+            ViewAction::Fetch(FetchRequest::Policies { tag: None, .. })
+        )));
+        let policy = |name: &str| -> PolicyInfo {
+            serde_json::from_value(serde_json::json!({"policy_id": "id", "name": name})).unwrap()
+        };
+        v.models = vec!["local".into()];
+        v.update(&AppEvent::Data(DataEvent::PoliciesLoaded {
+            orchestrator: "orch".into(),
+            policies: vec![
+                policy("us:frontier:0v2"),
+                policy("local"),
+                policy("a:cheap"),
+            ],
+        }));
+        assert_eq!(v.models, ["local", "a:cheap", "us:frontier:0v2"]);
     }
 
     #[test]

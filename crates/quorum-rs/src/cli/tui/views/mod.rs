@@ -83,6 +83,11 @@ pub enum FetchRequest {
         orchestrator: String,
         tag: Option<String>,
     },
+    /// The agents eligible under a policy, joined with `GET /agents` for their models.
+    PolicyAgents {
+        orchestrator: String,
+        policy_id: String,
+    },
     Agents {
         orchestrator: String,
     },

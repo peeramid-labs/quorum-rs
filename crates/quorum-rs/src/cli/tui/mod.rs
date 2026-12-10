@@ -281,7 +281,10 @@ async fn setup_and_run(
                 current_view.draw(frame, body);
             }
             // The active view's model (a thread's) wins over the app default.
-            let model = current_view.active_model().or(app.active_model.as_deref());
+            let model = current_view
+                .active_model()
+                .or(app.active_model.as_deref())
+                .map(|m| app.policy_names.get(m).map_or(m, String::as_str));
             render_footer(frame, footer_area, &app, model, app.active_effort);
             // The HITL question modal draws last, over everything.
             if ask_modal.is_active() {
@@ -334,6 +337,10 @@ async fn setup_and_run(
                 handle_action(&mut app, &mut tui_client, &data_tx, &a, config_path);
             }
             continue;
+        }
+        if let AppEvent::Data(DataEvent::PoliciesLoaded { ref policies, .. }) = app_event {
+            remember_policy_names(&mut app, policies);
+            // Falls through: the view that asked shows them.
         }
         if let AppEvent::Data(DataEvent::FilesWritten(ref report)) = app_event {
             app.status_message = Some(files_written_status(report));
@@ -522,6 +529,20 @@ async fn setup_and_run(
     }
 
     Ok(())
+}
+
+/// Learn the policies' names, and drop the "Fetching…" status their load set.
+fn remember_policy_names(app: &mut App, policies: &[event::PolicyInfo]) {
+    for p in policies {
+        app.policy_names.insert(p.policy_id.clone(), p.name.clone());
+    }
+    if app
+        .status_message
+        .as_ref()
+        .is_some_and(|(m, _)| m.starts_with("Fetching from"))
+    {
+        app.status_message = None;
+    }
 }
 
 /// The status line for what a job's write grant created.
@@ -948,6 +969,16 @@ fn handle_action(
                     });
                     (name, result)
                 }
+                FetchRequest::PolicyAgents {
+                    orchestrator,
+                    policy_id,
+                } => {
+                    let name = orchestrator.clone();
+                    let started = build_remote(app, &name).map(|remote| {
+                        tui_client.fetch_policy_agents(remote, policy_id.clone());
+                    });
+                    (name, started)
+                }
                 FetchRequest::Rooms { orchestrator } => {
                     let name = orchestrator.clone();
                     let result = build_remote(app, &name).map(|remote| {
@@ -1080,6 +1111,7 @@ fn handle_action(
                         FetchRequest::Health { .. } => "health",
                         FetchRequest::Agents { .. } => "agents",
                         FetchRequest::Policies { .. } => "policies",
+                        FetchRequest::PolicyAgents { .. } => "policy_agents",
                         FetchRequest::Rooms { .. }
                         | FetchRequest::CreateRoom { .. }
                         | FetchRequest::DeleteRoom { .. } => "rooms",
@@ -2061,6 +2093,28 @@ mod tests {
         use crossterm::event::KeyCode;
         assert_eq!(tab_switch_target(&key(KeyCode::Char('q')), 0), None);
         assert_eq!(tab_switch_target(&key(KeyCode::Enter), 0), None);
+    }
+
+    #[test]
+    fn loaded_policies_name_ids_and_clear_the_fetching_status() {
+        let mut app = App::new(
+            crate::cli::workspace::WorkspaceConfig {
+                policies: Default::default(),
+                orchestrators: Default::default(),
+                rooms: Default::default(),
+                shared: None,
+                default_room: None,
+                agents: None,
+            },
+            std::path::PathBuf::from("nsed.yaml"),
+        );
+        app.status_message = Some(("Fetching from remote...".into(), StatusLevel::Info));
+        let p: event::PolicyInfo =
+            serde_json::from_value(serde_json::json!({"policy_id": "abc", "name": "us:frontier"}))
+                .unwrap();
+        remember_policy_names(&mut app, &[p]);
+        assert_eq!(app.policy_names["abc"], "us:frontier");
+        assert!(app.status_message.is_none());
     }
 
     #[test]

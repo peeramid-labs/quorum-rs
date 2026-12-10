@@ -288,6 +288,27 @@ impl TuiClient {
         self.sse_handle = Some(handle);
     }
 
+    /// Fetch a policy's eligible agents and name their models from `GET /agents`.
+    pub fn fetch_policy_agents(&self, remote: RemoteOrchestrator, policy_id: String) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (listed, all) = tokio::join!(remote.policy_agents(&policy_id), remote.agents());
+            match listed {
+                Ok(listed) => {
+                    let agents =
+                        crate::cli::remote::eligible_agents(listed, &all.unwrap_or_default());
+                    let _ = tx.send(DataEvent::PolicyAgentsLoaded { policy_id, agents });
+                }
+                Err(e) => {
+                    let _ = tx.send(DataEvent::FetchError {
+                        context: "policy_agents".into(),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        });
+    }
+
     /// Fetch policies from a remote orchestrator.
     pub fn fetch_policies(
         &self,
@@ -644,6 +665,43 @@ mod tests {
                 .unwrap(),
             "j-plain"
         );
+    }
+
+    #[tokio::test]
+    async fn policy_agents_load_with_models_or_report_the_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/policies/p1/agents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "agents": [{"agent_id": "a", "capability_tags": ["model:m1"], "is_online": true}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/policies/missing/agents"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = TuiClient::new(tx);
+        let remote = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+
+        client.fetch_policy_agents(remote.clone(), "p1".into());
+        match rx.recv().await.unwrap() {
+            DataEvent::PolicyAgentsLoaded { policy_id, agents } => {
+                assert_eq!(policy_id, "p1");
+                assert_eq!(agents[0].model, "m1");
+            }
+            other => panic!("expected PolicyAgentsLoaded, got {other:?}"),
+        }
+        client.fetch_policy_agents(remote, "missing".into());
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DataEvent::FetchError { context, .. } if context == "policy_agents"
+        ));
     }
 
     #[test]
