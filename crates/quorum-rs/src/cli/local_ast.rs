@@ -223,14 +223,16 @@ impl LocalTools {
         Some(UserToolDefinition {
             name: AST.to_string(),
             description: format!(
-                "Search the operator's shared directories ({shared}) by syntax, not text: \
-                 an ast-grep pattern like `console.log($ARGS)` or `fn $NAME(&self) -> $RET` \
-                 matches every node of that shape regardless of formatting. Read-only, \
-                 answered directly from the checkout. `pattern` uses `$META` variables; \
-                 `lang` restricts to one of {} (omit to auto-detect per file); `path` \
-                 scopes to a subdirectory. Long answers narrow with `filter` (regex) / \
-                 `invert` / `max_lines` as a pipe would. Returns `path:line:col: source` \
-                 per match.",
+                "Search the operator's shared directories ({shared}) by code structure, not \
+                 text: an ast-grep pattern matches AST nodes, so `console.log($ARGS)` finds \
+                 every call to console.log regardless of formatting. Write the pattern as \
+                 ordinary code with wildcards: `$NAME` matches one AST node, `$$$NAME` \
+                 matches a run of nodes (`fn $NAME($$$ARGS)` matches any function), and a \
+                 name used twice matches the same node (`$A && $A()` finds `x && x()`, not \
+                 `a && b()`). Read-only, answered directly from the checkout. `lang` \
+                 restricts to one of {} (omit to auto-detect per file); `path` scopes to a \
+                 subdirectory; `filter`/`invert`/`max_lines` narrow long answers. Returns \
+                 `path:line:col: source` per match.",
                 lang_names().join(", ")
             ),
             parameters: Some(json!({
@@ -238,7 +240,7 @@ impl LocalTools {
                 "properties": {
                     "pattern": {
                         "type": "string",
-                        "description": "The ast-grep pattern to find, e.g. \"println!($ARGS)\" or \"if let Some($X) = $Y\"."
+                        "description": "The ast-grep pattern, written as code. `$NAME` matches one AST node; `$$$NAME` matches a run of nodes; the same name used twice matches the same node (e.g. `$A && $A()`). Examples: `console.log($ARGS)`, `fn $NAME(&self) -> $RET`, `if let Some($X) = $Y`."
                     },
                     "lang": {
                         "type": "string",
