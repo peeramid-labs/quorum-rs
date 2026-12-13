@@ -132,8 +132,9 @@ async fn an_upload_is_staged_and_announced_for_the_operator() {
     assert_eq!(staged["mime"], "video/mp4");
 
     let mut messages = announced
-        .fetch()
+        .batch()
         .max_messages(1)
+        .expires(std::time::Duration::from_secs(5))
         .messages()
         .await
         .expect("fetch");
