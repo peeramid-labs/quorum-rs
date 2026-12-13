@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::cli::local_tools::{self, JobTools, LocalTools};
 use crate::cli::pending_files::WriteGrant;
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
-use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id};
+use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id, room_id_with_nonce};
 use crate::cli::tui::event::DataEvent;
 use crate::cli::workspace::PolicyConfig;
 
@@ -426,6 +426,7 @@ impl TuiClient {
         task: String,
         effort: Option<f32>,
         conversation_id: Option<String>,
+        parent_job_id: Option<String>,
     ) {
         let tx = self.tx.clone();
         let tools = self.job_tools();
@@ -454,7 +455,7 @@ impl TuiClient {
                 return;
             };
             let mut req = build_request_raw_policy_id(&policy_id, &task);
-            req.room_id = room;
+            req.room_id = room_id_with_nonce(&room);
             if let Some(e) = effort {
                 req.effort = Some(e);
             }
@@ -462,6 +463,7 @@ impl TuiClient {
             if conversation_id.is_some() {
                 req.conversation_id = conversation_id;
             }
+            req.parent_job_id = parent_job_id;
             match submit_offering(&remote, req, tools, &tx).await {
                 Ok(job_id) => {
                     let _ = tx.send(DataEvent::JobSubmitted {

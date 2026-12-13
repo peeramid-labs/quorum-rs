@@ -92,7 +92,7 @@ impl PendingFiles {
 
     /// Queue a file (or, with a trailing `/`, a directory) at `raw`, relative to
     /// the workspace. Refused when the path is malformed, already exists on
-    /// disk, or is already queued.
+    /// disk (a queued file is never overwritten), or is already queued.
     pub fn add(&mut self, base: &Path, raw: &str, spec: &str) -> Result<String, String> {
         let dir = raw.trim().ends_with('/');
         let path = normalize(raw)?;
@@ -232,7 +232,6 @@ pub struct WriteReport {
 /// each agent has staged so far.
 pub struct WriteGrant {
     base: PathBuf,
-    thread: String,
     files: Vec<String>,
     dirs: Vec<String>,
     /// agent id → path → content.
@@ -249,7 +248,6 @@ impl WriteGrant {
         }
         Some(Self {
             base: base.to_path_buf(),
-            thread: thread.to_string(),
             files: files.into_iter().map(|i| i.path.clone()).collect(),
             dirs: dirs.into_iter().map(|i| i.path.clone()).collect(),
             staged: Mutex::new(HashMap::new()),
@@ -331,8 +329,8 @@ impl WriteGrant {
         .to_string()
     }
 
-    /// Create the queued directories and `winner`'s staged files, dropping
-    /// what was created from the queue.
+    /// Write the queued directories and `winner`'s staged files. A file that is
+    /// created leaves the queue; the rest stay cached for the next job.
     pub fn materialize(&self, job_id: &str, winner: Option<&str>) -> WriteReport {
         let mut report = WriteReport {
             job_id: job_id.to_string(),
@@ -351,10 +349,14 @@ impl WriteGrant {
                 Err(e) => report.skipped.push((d.clone(), e.to_string())),
             }
         }
+        let mut created: Vec<String> = Vec::new();
         for f in &self.files {
             match staged.get(f) {
                 Some(content) => match create_new(&self.base.join(f), content) {
-                    Ok(()) => report.written.push(f.clone()),
+                    Ok(()) => {
+                        report.written.push(f.clone());
+                        created.push(f.clone());
+                    }
                     Err(e) => report.skipped.push((f.clone(), e)),
                 },
                 None => report
@@ -362,17 +364,21 @@ impl WriteGrant {
                     .push((f.clone(), "the winning proposal did not write it".into())),
             }
         }
-        self.forget_thread();
+        // A created file's plan is done with; the rest stay assigned so a
+        // direct reply to the thread re-attempts them.
+        self.forget_written(&created);
         report
     }
 
-    /// The job completed: its thread's plan is done with, written or not.
-    fn forget_thread(&self) {
+    /// Drop the created files from the queue, leaving the uncreated plans
+    /// assigned to their thread.
+    fn forget_written(&self, created: &[String]) {
+        if created.is_empty() {
+            return;
+        }
         let mut queue = PendingFiles::load(&self.base);
         let before = queue.items.len();
-        queue
-            .items
-            .retain(|i| i.thread.as_deref() != Some(self.thread.as_str()));
+        queue.items.retain(|i| !created.contains(&i.path));
         if queue.items.len() != before
             && let Err(e) = queue.save(&self.base)
         {
@@ -407,7 +413,7 @@ fn create_new(path: &Path, content: &str) -> Result<(), String> {
         .create_new(true)
         .open(path)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => "it exists now; not overwritten".to_string(),
+            std::io::ErrorKind::AlreadyExists => "it exists; not overwritten".to_string(),
             _ => e.to_string(),
         })?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())
@@ -541,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn materializes_the_winners_writes_and_clears_them_from_the_queue() {
+    fn materializes_the_winners_writes_and_removes_created_files() {
         let d = tempfile::tempdir().unwrap();
         let g = grant(&d);
         g.stage(
@@ -564,11 +570,15 @@ mod tests {
             "v2"
         );
         assert!(d.path().join("docs/guide").is_dir());
-        assert!(PendingFiles::load(d.path()).items.is_empty());
+        // The created file left the queue; the directory stays assigned.
+        let items = PendingFiles::load(d.path()).items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "docs/guide");
+        assert_eq!(items[0].thread.as_deref(), Some("t1"));
     }
 
     #[test]
-    fn never_overwrites_and_reports_what_the_winner_left_out() {
+    fn never_overwrites_an_existing_file_and_keeps_its_plan() {
         let d = tempfile::tempdir().unwrap();
         let g = grant(&d);
         g.stage("w", &json!({"path": "src/new/mod.rs", "content": "new"}));
@@ -581,8 +591,10 @@ mod tests {
             std::fs::read_to_string(d.path().join("src/new/mod.rs")).unwrap(),
             "mine"
         );
-        // The job completed: the thread's plan is cleared, written or not.
-        assert!(PendingFiles::load(d.path()).items.is_empty());
+        // Not created → the plan stays cached, still assigned to its thread.
+        let items = PendingFiles::load(d.path()).items;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.thread.as_deref() == Some("t1")));
 
         let d2 = tempfile::tempdir().unwrap();
         let r2 = grant(&d2).materialize("j", Some("nobody"));

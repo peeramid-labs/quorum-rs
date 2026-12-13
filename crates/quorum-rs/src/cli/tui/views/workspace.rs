@@ -793,7 +793,7 @@ impl WorkspaceView {
         }
         if assigned > 0 {
             spans.push(Span::styled(
-                format!("   ({assigned} waiting in threads)"),
+                format!("   ({assigned} assigned: {})", self.threads_summary()),
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -811,6 +811,26 @@ impl WorkspaceView {
         Line::from(spans)
     }
 
+    /// The subjects of the threads the queued files are assigned to, unique and
+    /// comma-joined, so the header shows where the plans landed.
+    fn threads_summary(&self) -> String {
+        let mut subjects: Vec<String> = self
+            .pending
+            .items
+            .iter()
+            .filter_map(|i| i.thread.as_ref())
+            .map(|tid| {
+                self.store
+                    .load(tid)
+                    .map(|t| t.subject.clone())
+                    .unwrap_or_else(|| tid.to_string())
+            })
+            .collect();
+        subjects.sort();
+        subjects.dedup();
+        subjects.join(", ")
+    }
+
     fn pending_item(&self, row: &Row, selected: bool) -> ListItem<'static> {
         let queued = self.pending.items.iter().find(|i| i.path == row.rel);
         let anchor = self.anchor(&row.rel);
@@ -818,15 +838,21 @@ impl WorkspaceView {
             Some(n) if anchor != WHOLE => n.to_string(),
             _ => row.rel.clone(),
         };
-        let (name, state) = match queued {
+        let (name, thread) = match queued {
             Some(i) if i.dir => (format!("{name}/"), i.thread.as_ref()),
             Some(i) => (name, i.thread.as_ref()),
             None => (name, None),
         };
-        let state = if state.is_some() {
-            "assigned"
-        } else {
-            "pending"
+        let state = match thread {
+            Some(tid) => {
+                let subject = self
+                    .store
+                    .load(tid)
+                    .map(|t| t.subject.clone())
+                    .unwrap_or_else(|| tid.to_string());
+                format!("→ {subject}")
+            }
+            None => "pending".to_string(),
         };
         let spec = queued
             .map(|i| i.spec.lines().next().unwrap_or_default().to_string())
@@ -1277,6 +1303,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn assigned_plans_show_their_thread_subject() {
+        let d = tree();
+        let th = tempfile::tempdir().unwrap();
+        let store = ThreadStore::with_dir(th.path().to_path_buf());
+        let mut thread = Thread::new("Audit the repos");
+        thread.reply(None, "user", "audit these");
+        store.save(&thread).unwrap();
+        let mut queue = PendingFiles::default();
+        queue.add(d.path(), "results/audit.md", "the spec").unwrap();
+        queue.assign_unassigned(&thread.id);
+        queue.save(d.path()).unwrap();
+
+        let v = view_with_threads(&d, &th);
+        assert_eq!(v.threads_summary(), "Audit the repos");
     }
 
     #[test]

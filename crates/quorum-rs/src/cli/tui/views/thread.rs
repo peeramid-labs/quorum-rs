@@ -675,6 +675,11 @@ impl ThreadView {
         // The new turn's branch is the per-branch conversation_id (a fork under
         // a non-leaf node got a fresh branch; a leaf reply kept the parent's).
         let conversation_id = self.thread.get(&uid).map(|m| m.branch_id.clone());
+        // The job this turn replies to, so the server can link the lineage edge.
+        let parent_job_id = parent_id
+            .as_deref()
+            .and_then(|pid| self.thread.get(pid))
+            .and_then(|m| m.job_id.clone());
         self.thread.draft = None; // the draft became a turn
         let _ = self.store.save(&self.thread);
         let policy = self.thread.active_policy.clone();
@@ -695,6 +700,7 @@ impl ThreadView {
             thread_id: Some(self.thread.id.clone()),
             conversation_id,
             new_turn,
+            parent_job_id,
         })
     }
 
