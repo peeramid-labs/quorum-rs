@@ -181,7 +181,7 @@ fn policies_to_register(workspace: &WorkspaceConfig) -> Vec<(&String, &PolicyCon
     workspace
         .policies
         .iter()
-        .filter(|(_, p)| p.roles.is_some())
+        .filter(|(_, p)| p.council.roles.is_some())
         .collect()
 }
 
@@ -195,8 +195,16 @@ async fn register_workspace_policies(orch: &RemoteOrchestrator, workspace_path: 
         Ok(w) => w,
         Err(_) => return,
     };
+    let base_dir = workspace_path.parent().unwrap_or(Path::new("."));
     for (name, policy) in policies_to_register(&workspace) {
-        match orch.push_policy(name, policy).await {
+        let policy = match policy.resolve(name, base_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(policy = %name, error = %e, "failed to resolve workspace policy");
+                continue;
+            }
+        };
+        match orch.push_policy(name, &policy).await {
             Ok(r) => tracing::info!(
                 policy = %name,
                 policy_id = %r.policy_id,
@@ -1036,5 +1044,55 @@ policies:
             .map(|(n, _)| n.as_str())
             .collect();
         assert_eq!(selected, vec!["role_based"]);
+    }
+
+    /// Boot registration pushes each role policy with its context files read
+    /// in, and skips a policy whose files cannot be read.
+    #[tokio::test]
+    async fn register_workspace_policies_pushes_resolved_context() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("rules.md"), "No unsafe.").unwrap();
+        let ws = dir.path().join("quorum.yml");
+        std::fs::write(
+            &ws,
+            r#"
+policies:
+  readable:
+    roles:
+      - role: r
+        count: 2
+        capabilities: ["x"]
+        context: [{name: rules, path: rules.md}]
+  unreadable:
+    roles:
+      - role: r
+        count: 2
+        capabilities: ["x"]
+        context: [{name: gone, path: gone.md}]
+"#,
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/policies"))
+            .and(body_partial_json(serde_json::json!({
+                "name": "readable",
+                "config": {"roles": [{"context": "## rules\n\nNo unsafe."}]}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "policy_id": "p", "name": "readable", "created": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let orch = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
+        register_workspace_policies(&orch, &ws).await;
+        server.verify().await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

@@ -49,13 +49,31 @@ every time you wanted to change who can watch — exactly the coupling we avoid.
 
 ## Policy — the deliberation recipe
 
-A **policy** is a named, *content-addressable* configuration. Its identity is
-`policy_id = sha256(canonical JSON of the config)`, which has one delightful
-consequence: **identical configs are automatically the same policy**. Two teams
-that independently write the same "quick review" config end up sharing one
-`policy_id` and one dedup entry on the orchestrator. Change one field and you
-have a different policy with a different hash — there is no mutable "policy v2",
-only a new content address.
+A **policy** is a named, *content-addressable* configuration in three parts:
+
+| Part | Fields | In the `policy_id` |
+|---|---|---|
+| Council | `agents` or `roles`, `capabilities`, `mode` | yes |
+| Job defaults | `max_rounds`, `effort`, `sla`, `variables` | no |
+| Listing | `tags`, `listed` | no |
+
+Its identity is `policy_id = sha256(canonical JSON of the council)`: the
+council's fields in that order, unset fields left out. Two teams that write the
+same council share one `policy_id`. Change a seat, a capability or the mode and
+you have a different policy with a different hash. Changing the job defaults or
+the listing keeps the id.
+
+`mode` is part of the council because it decides which roles a policy needs
+(moderator mode needs a moderator role) and which path runs its jobs.
+
+`listed: true` lists the policy on `/v1/models` for unauthenticated callers and
+lets any caller run it. A room's `visibility` is a different setting: it decides
+who sees the room's jobs. Until the next release a policy file may still write
+`public: true`; it is read as `listed`.
+
+Before this split the id hashed the whole policy, job defaults and listing
+included. The orchestrator keeps each policy's earlier id as an alias, so an id
+handed out before the split still resolves to the same policy.
 
 A policy answers *who deliberates and how*:
 
@@ -70,15 +88,33 @@ A policy answers *who deliberates and how*:
   roles first, pinned agents first, remaining slots filled by highest
   capability-overlap score, each agent taking at most one slot. A role is
   feasible only if it can reach its `min` floor.
-- **How** — `max_rounds`, `min_rounds`, `effort` (the halting-sensitivity dial),
-  SLA timers, capability tags, and a `mode` (passthrough / moderator /
-  deliberation).
+- **How** — a `mode` (passthrough / moderator / deliberation), and the job
+  defaults: `max_rounds`, `effort` (the halting-sensitivity dial) and SLA timers.
 
 Policies are registered *on the orchestrator* and referenced by name/hash from
 the client. For remote orchestrators the CLI computes the hash locally and
 pushes it via an idempotent `POST /policies` before submitting the job. Because
 the policy is content-addressed, that push is a no-op if the orchestrator already
 knows the recipe.
+
+The hash covers every council field, including each role's `min` and each
+role's `context`, the text every seat in that role is told. In `quorum.yml` a
+role names its context as files:
+
+```yaml
+roles:
+  - role: security
+    count: 3
+    min: 2
+    capabilities: ["security:*"]
+    context:
+      - { name: rules, path: rules.md }
+```
+
+The CLI reads each file, relative to the config file's directory, into one
+`## <name>` section of the role's context text before it hashes or pushes the
+policy, so the CLI and the orchestrator compute the same `policy_id`. A
+policy's `variables` travel with each job request.
 
 The crucial property for this document: **a policy is stateless and reusable.**
 It carries no history, no ownership, no audience. It is a pure description of how

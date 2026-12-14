@@ -164,12 +164,13 @@ impl JobRequest {
 
     /// What the grant signs: everything that decides what runs, on what, for
     /// whom, and until when, under a domain tag so the signature means
-    /// nothing to any other protocol.
+    /// nothing to any other protocol. The policy is covered whole, rounds and
+    /// SLA included, by [`legacy_policy_id`](crate::scheduling::PolicyConfig::legacy_policy_id).
     pub fn message(&self, owner: &str, digest: &str) -> Vec<u8> {
         let covered = serde_json::json!({
             "owner": owner,
             "digest": digest,
-            "policy_id": self.policy.policy_id(),
+            "policy_id": self.policy.legacy_policy_id(),
             "query": self.query,
             "variables": self.variables,
             "expires_at": self.grant.expires_at,
@@ -623,9 +624,10 @@ mod tests {
         };
         assert!(rewritten.verify("op_ann", &digest, 1_000).is_err());
         let longer = JobRequest {
-            policy: crate::scheduling::PolicyConfig {
-                max_rounds: 9,
-                ..review_policy()
+            policy: {
+                let mut policy = review_policy();
+                policy.defaults.max_rounds = 9;
+                policy
             },
             ..job.clone()
         };
