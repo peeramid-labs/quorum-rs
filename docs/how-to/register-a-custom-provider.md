@@ -1,7 +1,7 @@
 ---
 title: Register a provider
 order: 8
-tagline: Teach quorum serve a new provider.type via a ProviderFactory — no fork required.
+tagline: Teach quorum serve a new provider.type via a ProviderFactory that lists its models and builds agents — no fork required.
 ---
 # Register a provider
 
@@ -87,6 +87,32 @@ let mut child = cli_base::spawn_child(
 )?;
 // drive child.stdin/stdout however your CLI's protocol works.
 ```
+
+### List the models your provider offers
+
+`ProviderFactory::models` returns the models the provider offers, one `ModelOffer` each: the model name sent in requests, plus the context window, prices, region and availability your provider knows (`None` for the ones it does not). Without an override it lists the entries of the provider's `models:` block with `Availability::Unknown`. A CLI that fronts several models lists them all:
+
+```rust
+use quorum_rs::providers::{Availability, ModelOffer};
+
+#[async_trait::async_trait]
+impl ProviderFactory for CodexFactory {
+    // provider_type, requires_api_key and build_agent as above
+
+    async fn models(&self, _provider: &ProviderEntry) -> anyhow::Result<Vec<ModelOffer>> {
+        Ok(["codex-mini", "codex-max"]
+            .into_iter()
+            .map(|id| ModelOffer {
+                id: id.to_string(),
+                availability: Availability::Available,
+                ..Default::default()
+            })
+            .collect())
+    }
+}
+```
+
+The `#[async_trait::async_trait]` attribute is needed only on an impl that overrides `models`.
 
 ## 3. Register it and serve
 
