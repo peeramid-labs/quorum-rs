@@ -8,7 +8,7 @@ use crate::cli::pending_files::WriteGrant;
 use crate::cli::remote::{JobResult, RemoteError, RemoteOrchestrator};
 use crate::cli::request::{DeliberationRequest, build_request_raw_policy_id, room_id_with_nonce};
 use crate::cli::tui::event::DataEvent;
-use crate::cli::workspace::PolicyConfig;
+use crate::scheduling::PolicyConfig;
 
 /// What a reconcile of a thread's pending job should do, given the server's
 /// result lookup.

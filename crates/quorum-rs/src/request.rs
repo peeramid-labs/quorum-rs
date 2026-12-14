@@ -135,12 +135,12 @@ pub fn build_request(
     policy: &PolicyConfig,
     task: &str,
 ) -> Result<DeliberationRequest, String> {
-    let (agent_names, policy_id) = if let Some(agents) = &policy.agents {
+    let (agent_names, policy_id) = if let Some(agents) = &policy.council.agents {
         if agents.len() < 2 {
             return Err("policy must specify at least two agents for deliberation".to_string());
         }
         (Some(agents.clone()), None)
-    } else if policy.roles.is_some() {
+    } else if policy.council.roles.is_some() {
         let id = policy.policy_id();
         (None, Some(id))
     } else {
@@ -155,6 +155,7 @@ pub fn build_request(
     // itself, not bolted on top. `PolicySla::job_timeout()` also maps the
     // `0` sentinel to `None` so we never forward a fake deadline.
     let timeout_seconds = policy
+        .defaults
         .sla
         .as_ref()
         .and_then(|sla| sla.job_timeout())
@@ -170,16 +171,16 @@ pub fn build_request(
         // turn of the thread resumes the same claude session.
         conversation_id: Some(room_name.to_string()),
         user_query: task.to_string(),
-        deliberation_rounds: policy.max_rounds,
+        deliberation_rounds: policy.defaults.max_rounds,
         agent_names,
         policy_id,
-        effort: Some(policy.effort),
+        effort: Some(policy.defaults.effort),
         scope: None,
         timeout_seconds,
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
         parent_job_id: None,
-        variables: policy.variables.clone().unwrap_or_default(),
+        variables: policy.defaults.variables.clone().unwrap_or_default(),
     })
 }
 
@@ -191,36 +192,36 @@ mod tests {
 
     fn static_policy() -> PolicyConfig {
         PolicyConfig {
-            variables: None,
-            agents: Some(vec!["agent-a".into(), "agent-b".into()]),
-            roles: None,
-            max_rounds: 3,
-            effort: 0.85,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                agents: Some(vec!["agent-a".into(), "agent-b".into()]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 3,
+                effort: 0.85,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
     fn roles_policy() -> PolicyConfig {
         PolicyConfig {
-            variables: None,
-            agents: None,
-            roles: Some(vec![crate::scheduling::RoleConfig {
-                role: "reviewer".into(),
-                count: 2,
-                capabilities: vec!["lang:rust".into()],
-                context: None,
-                pinned_agents: None,
-                moderator: false,
-            }]),
-            max_rounds: 3,
-            effort: 0.85,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                roles: Some(vec![crate::scheduling::RoleConfig {
+                    role: "reviewer".into(),
+                    count: 2,
+                    capabilities: vec!["lang:rust".into()],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 3,
+                effort: 0.85,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -274,7 +275,7 @@ mod tests {
     #[test]
     fn build_request_single_agent_rejected() {
         let mut policy = static_policy();
-        policy.agents = Some(vec!["only-one".into()]);
+        policy.council.agents = Some(vec!["only-one".into()]);
         let err = build_request("room", &policy, "task").unwrap_err();
         assert!(
             err.contains("at least two"),
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn build_request_effort_passthrough() {
         let mut policy = static_policy();
-        policy.effort = 0.42;
+        policy.defaults.effort = 0.42;
         let req = build_request("room", &policy, "task").unwrap();
         assert_eq!(req.effort, Some(0.42));
     }
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn build_request_sla_maps_to_timeout() {
         let mut policy = static_policy();
-        policy.sla = Some(PolicySla {
+        policy.defaults.sla = Some(PolicySla {
             job_timeout_secs: 600,
             response_sla_secs: None,
             max_tokens: None,
@@ -328,12 +329,12 @@ mod tests {
         };
 
         let mut policy_1 = static_policy();
-        policy_1.max_rounds = 1;
-        policy_1.sla = Some(sla.clone());
+        policy_1.defaults.max_rounds = 1;
+        policy_1.defaults.sla = Some(sla.clone());
 
         let mut policy_10 = static_policy();
-        policy_10.max_rounds = 10;
-        policy_10.sla = Some(sla);
+        policy_10.defaults.max_rounds = 10;
+        policy_10.defaults.sla = Some(sla);
 
         let req_1 = build_request("r1", &policy_1, "task").unwrap();
         let req_10 = build_request("r10", &policy_10, "task").unwrap();
@@ -351,7 +352,7 @@ mod tests {
         // code paths (raw API payloads) could still hit `build_request`
         // with a zero value, so the conversion must be defensive here.
         let mut policy = static_policy();
-        policy.sla = Some(PolicySla {
+        policy.defaults.sla = Some(PolicySla {
             job_timeout_secs: 0,
             response_sla_secs: None,
             max_tokens: None,
@@ -366,7 +367,7 @@ mod tests {
         // overflow on extreme values. The new implementation forwards the
         // value verbatim, so `u64::MAX` must round-trip unchanged.
         let mut policy = static_policy();
-        policy.sla = Some(PolicySla {
+        policy.defaults.sla = Some(PolicySla {
             job_timeout_secs: u64::MAX,
             response_sla_secs: None,
             max_tokens: None,
@@ -438,10 +439,8 @@ mod tests {
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("deliberation_type".to_string(), "addressed".to_string());
         vars.insert("anything_else".to_string(), "still carried".to_string());
-        let policy = PolicyConfig {
-            variables: Some(vars.clone()),
-            ..static_policy()
-        };
+        let mut policy = static_policy();
+        policy.defaults.variables = Some(vars.clone());
         let req = build_request("room", &policy, "task").expect("valid");
         assert_eq!(req.variables, vars, "carried, never interpreted");
 

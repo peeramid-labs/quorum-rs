@@ -8,8 +8,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
 
-// Re-export shared SLA type from SDK — single source of truth.
-pub use crate::scheduling::{ContextRef, PolicyConfig, PolicyMode, PolicySla, RoleConfig};
+pub use crate::scheduling::{ContextRef, JobDefaults, PolicyListing, PolicyMode, PolicySla};
+
+/// The council part of an `nsed.yaml` policy, whose roles name context files.
+pub type PolicyCouncil = crate::scheduling::PolicyCouncil<Vec<ContextRef>>;
+
+/// A policy as `nsed.yaml` writes it: each role names its context files.
+/// [`PolicyConfig::resolve`] turns it into the wire policy.
+pub type PolicyConfig = crate::scheduling::PolicyConfig<Vec<ContextRef>>;
+/// A role as `nsed.yaml` writes it, with its context given as files.
+pub type RoleConfig = crate::scheduling::RoleConfig<Vec<ContextRef>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -250,6 +258,25 @@ pub enum ConfigError {
         pinned: usize,
         count: u8,
     },
+
+    #[error("policy '{policy}', role '{role}': min ({min}) is greater than count ({count})")]
+    RoleMinAboveCount {
+        policy: String,
+        role: String,
+        min: u8,
+        count: u8,
+    },
+
+    #[error("policy '{policy}', role '{role}': cannot read context file '{path}': {source}")]
+    RoleContext {
+        policy: String,
+        role: String,
+        path: String,
+        source: std::io::Error,
+    },
+
+    #[error("policy '{policy}': {reason}")]
+    InvalidPolicy { policy: String, reason: String },
 
     #[error("policy '{policy}', role '{role}': duplicate pinned agent '{agent}'")]
     DuplicatePinnedAgent {
@@ -559,7 +586,7 @@ impl WorkspaceConfig {
     }
 
     fn validate_policy(name: &str, policy: &PolicyConfig) -> Result<(), ConfigError> {
-        match (&policy.agents, &policy.roles) {
+        match (&policy.council.agents, &policy.council.roles) {
             (Some(_), Some(_)) => {
                 return Err(ConfigError::AgentsAndRolesExclusive {
                     policy: name.to_string(),
@@ -571,12 +598,12 @@ impl WorkspaceConfig {
                 });
             }
             (Some(agents), None) => {
-                if policy.mode == PolicyMode::Moderator {
+                if policy.council.mode == PolicyMode::Moderator {
                     return Err(ConfigError::ModeratorRequiresRoles {
                         policy: name.to_string(),
                     });
                 }
-                let min_agents = match policy.mode {
+                let min_agents = match policy.council.mode {
                     PolicyMode::Deliberation => 2,
                     PolicyMode::Passthrough | PolicyMode::Moderator => 1,
                 };
@@ -585,7 +612,7 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                         count: agents.len(),
                         min: min_agents,
-                        mode: policy_mode_name(&policy.mode),
+                        mode: policy_mode_name(&policy.council.mode),
                     });
                 }
                 if agents.len() > 255 {
@@ -630,6 +657,16 @@ impl WorkspaceConfig {
                             }
                         })?;
                     }
+                    if let Some(min) = role.min
+                        && min > role.count
+                    {
+                        return Err(ConfigError::RoleMinAboveCount {
+                            policy: name.to_string(),
+                            role: role.role.clone(),
+                            min,
+                            count: role.count,
+                        });
+                    }
                     if let Some(ref pinned) = role.pinned_agents {
                         if pinned.len() > role.count as usize {
                             return Err(ConfigError::TooManyPinnedAgents {
@@ -660,13 +697,13 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                     });
                 }
-                if policy.mode == PolicyMode::Moderator && moderator_count == 0 {
+                if policy.council.mode == PolicyMode::Moderator && moderator_count == 0 {
                     return Err(ConfigError::ModeratorRoleMissing {
                         policy: name.to_string(),
                     });
                 }
 
-                let min_total: u32 = match policy.mode {
+                let min_total: u32 = match policy.council.mode {
                     PolicyMode::Deliberation => 2,
                     PolicyMode::Passthrough | PolicyMode::Moderator => 1,
                 };
@@ -675,19 +712,19 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                         count: total_count,
                         min: min_total,
-                        mode: policy_mode_name(&policy.mode),
+                        mode: policy_mode_name(&policy.council.mode),
                     });
                 }
             }
         }
 
-        if policy.max_rounds == 0 {
+        if policy.defaults.max_rounds == 0 {
             return Err(ConfigError::ZeroRounds {
                 policy: name.to_string(),
             });
         }
 
-        if let Some(caps) = &policy.capabilities {
+        if let Some(caps) = &policy.council.capabilities {
             for tag in caps {
                 validate_capability_tag(tag).map_err(|reason| {
                     ConfigError::InvalidPolicyCapability {
@@ -699,7 +736,7 @@ impl WorkspaceConfig {
             }
         }
 
-        if let Some(tags) = &policy.tags {
+        if let Some(tags) = &policy.listing.tags {
             for tag in tags {
                 validate_capability_tag(tag).map_err(|reason| ConfigError::InvalidPolicyTag {
                     policy: name.to_string(),
@@ -709,14 +746,14 @@ impl WorkspaceConfig {
             }
         }
 
-        if !(0.0..=1.0).contains(&policy.effort) {
+        if !(0.0..=1.0).contains(&policy.defaults.effort) {
             return Err(ConfigError::InvalidConvergence {
                 policy: name.to_string(),
-                value: policy.effort,
+                value: policy.defaults.effort,
             });
         }
 
-        if let Some(sla) = &policy.sla
+        if let Some(sla) = &policy.defaults.sla
             && sla.job_timeout_secs == 0
         {
             return Err(ConfigError::ZeroTimeout {
@@ -726,4 +763,83 @@ impl WorkspaceConfig {
 
         Ok(())
     }
+}
+
+impl PolicyConfig {
+    /// The wire policy: each role's context files, read relative to
+    /// `base_dir`, become its context text, one `## <name>` section per file.
+    /// The result passes [`crate::scheduling::PolicyConfig::validate`].
+    pub fn resolve(
+        &self,
+        name: &str,
+        base_dir: &Path,
+    ) -> Result<crate::scheduling::PolicyConfig, ConfigError> {
+        let Self {
+            council,
+            defaults,
+            listing,
+        } = self.clone();
+        let roles = council
+            .roles
+            .map(|roles| {
+                roles
+                    .into_iter()
+                    .map(|role| resolve_role(name, role, base_dir))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let wire = crate::scheduling::PolicyConfig {
+            council: crate::scheduling::PolicyCouncil {
+                agents: council.agents,
+                roles,
+                capabilities: council.capabilities,
+                mode: council.mode,
+            },
+            defaults,
+            listing,
+        };
+        wire.validate()
+            .map_err(|reason| ConfigError::InvalidPolicy {
+                policy: name.to_string(),
+                reason,
+            })?;
+        Ok(wire)
+    }
+}
+
+fn resolve_role(
+    policy: &str,
+    role: RoleConfig,
+    base_dir: &Path,
+) -> Result<crate::scheduling::RoleConfig, ConfigError> {
+    let RoleConfig {
+        role,
+        count,
+        min,
+        capabilities,
+        pinned_agents,
+        moderator,
+        context,
+    } = role;
+    let mut sections = Vec::new();
+    for file in context.unwrap_or_default() {
+        let text = std::fs::read_to_string(base_dir.join(&file.path)).map_err(|source| {
+            ConfigError::RoleContext {
+                policy: policy.to_string(),
+                role: role.clone(),
+                path: file.path.clone(),
+                source,
+            }
+        })?;
+        sections.push(format!("## {}\n\n{text}", file.name));
+    }
+    Ok(crate::scheduling::RoleConfig {
+        context: (!sections.is_empty()).then(|| sections.join("\n\n")),
+        role,
+        count,
+        min,
+        capabilities,
+        pinned_agents,
+        moderator,
+    })
 }

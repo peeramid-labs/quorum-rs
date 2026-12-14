@@ -8,7 +8,7 @@ use thiserror::Error;
 use serde::Serialize;
 
 use crate::cli::request::DeliberationRequest;
-use crate::cli::workspace::PolicyConfig;
+use crate::scheduling::PolicyConfig;
 
 /// Minimal projection of a remote policy entry returned by
 /// `GET /policies` — just what discovery needs (id + display name +
@@ -239,65 +239,13 @@ pub struct PushPolicyResult {
     pub created: bool,
 }
 
-/// Build the JSON body for `POST /policies`, converting CLI's `PolicyConfig`
-/// to the orchestrator's format (strips CLI-only fields like `context` on roles).
+/// Build the JSON body for `POST /policies`: the policy without its
+/// client-side `variables`, so the orchestrator's id equals
+/// [`PolicyConfig::policy_id`].
 fn build_policy_push_body(name: &str, config: &PolicyConfig) -> serde_json::Value {
-    use crate::cli::workspace::PolicyMode;
-
-    // Minimal role struct matching orchestrator's PolicyRole
-    #[derive(Serialize)]
-    struct OrchestratorRole {
-        role: String,
-        count: u8,
-        capabilities: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pinned_agents: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        moderator: bool,
-    }
-
-    let roles = config.roles.as_ref().map(|rs| {
-        rs.iter()
-            .map(|r| OrchestratorRole {
-                role: r.role.clone(),
-                count: r.count,
-                capabilities: r.capabilities.clone(),
-                pinned_agents: r.pinned_agents.clone(),
-                moderator: r.moderator,
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let mut policy = serde_json::json!({
-        "max_rounds": config.max_rounds,
-        "effort": config.effort,
-    });
-
-    if let Some(agents) = &config.agents {
-        policy["agents"] = serde_json::json!(agents);
-    }
-    if let Some(roles) = roles {
-        policy["roles"] = serde_json::to_value(roles).unwrap();
-    }
-    if let Some(sla) = &config.sla {
-        policy["sla"] = serde_json::to_value(sla).unwrap();
-    }
-    if let Some(caps) = &config.capabilities {
-        policy["capabilities"] = serde_json::json!(caps);
-    }
-    if let Some(tags) = &config.tags {
-        policy["tags"] = serde_json::json!(tags);
-    }
-    // Include mode only for non-Deliberation so existing policy hashes are preserved.
-    if config.mode != PolicyMode::Deliberation
-        && let Ok(mode_val) = serde_json::to_value(config.mode)
-    {
-        policy["mode"] = mode_val;
-    }
-
     serde_json::json!({
         "name": name,
-        "config": policy,
+        "config": config.without_variables(),
     })
 }
 
@@ -644,7 +592,6 @@ impl RemoteOrchestrator {
     ) -> Result<PushPolicyResult, RemoteError> {
         let url = format!("{}/policies", self.base_url);
 
-        // Build orchestrator-compatible body: strip CLI-only fields (context on roles).
         let body = build_policy_push_body(name, config);
 
         let resp = self
@@ -2366,17 +2313,21 @@ mod tests {
 
     // ── push_policy tests ────────────────────────────────────────────
 
-    fn sample_cli_policy() -> crate::cli::workspace::PolicyConfig {
-        crate::cli::workspace::PolicyConfig {
-            variables: None,
-            agents: Some(vec!["alice".into(), "bob".into()]),
-            roles: None,
-            max_rounds: 2,
-            effort: 0.7,
-            sla: None,
-            capabilities: None,
-            tags: Some(vec!["test".into()]),
-            mode: Default::default(),
+    fn sample_cli_policy() -> PolicyConfig {
+        PolicyConfig {
+            council: crate::scheduling::PolicyCouncil {
+                agents: Some(vec!["alice".into(), "bob".into()]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 2,
+                effort: 0.7,
+                ..Default::default()
+            },
+            listing: crate::scheduling::PolicyListing {
+                tags: Some(vec!["test".into()]),
+                ..Default::default()
+            },
         }
     }
 
@@ -2528,36 +2479,24 @@ mod tests {
     }
 
     #[test]
-    fn build_policy_push_body_strips_context() {
-        use crate::cli::workspace::RoleConfig;
-        let policy = crate::cli::workspace::PolicyConfig {
-            variables: None,
-            agents: None,
-            roles: Some(vec![RoleConfig {
-                role: "reviewer".into(),
-                count: 2,
-                capabilities: vec!["lang:rust".into()],
-                context: Some(vec![crate::cli::workspace::ContextRef {
-                    name: "docs".into(),
-                    path: "docs/".into(),
-                }]),
-                pinned_agents: None,
-                moderator: false,
-            }]),
-            max_rounds: 3,
-            effort: 0.85,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
-        };
+    fn the_pushed_policy_is_the_wire_policy_without_variables() {
+        let policy: PolicyConfig = serde_json::from_value(serde_json::json!({
+            "roles": [{"role": "reviewer", "count": 3, "min": 2,
+                       "capabilities": ["lang:rust"], "context": "## rules\n\nNo unsafe."}],
+            "max_rounds": 3,
+            "public": true,
+            "variables": {"repo": "quorum-rs"}
+        }))
+        .unwrap();
 
         let body = build_policy_push_body("test", &policy);
         let config = &body["config"];
-        let role = &config["roles"][0];
-        // context should NOT be present
-        assert!(role.get("context").is_none(), "context should be stripped");
-        assert_eq!(role["role"], "reviewer");
-        assert_eq!(role["count"], 2);
+        assert_eq!(body["name"], "test");
+        assert_eq!(config["roles"][0]["min"], 2);
+        assert_eq!(config["roles"][0]["context"], "## rules\n\nNo unsafe.");
+        assert_eq!(config["listed"], true);
+        assert!(config.get("variables").is_none());
+        let registered: PolicyConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(registered.policy_id(), policy.policy_id());
     }
 }

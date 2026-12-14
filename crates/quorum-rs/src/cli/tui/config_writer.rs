@@ -101,15 +101,16 @@ mod tests {
                 m.insert(
                     "review".into(),
                     crate::cli::workspace::PolicyConfig {
-                        variables: None,
-                        agents: Some(vec!["Agent1".into(), "Agent2".into()]),
-                        roles: None,
-                        max_rounds: 2,
-                        effort: 0.85,
-                        sla: None,
-                        capabilities: None,
-                        tags: None,
-                        mode: Default::default(),
+                        council: crate::scheduling::PolicyCouncil {
+                            agents: Some(vec!["Agent1".into(), "Agent2".into()]),
+                            ..Default::default()
+                        },
+                        defaults: crate::scheduling::JobDefaults {
+                            max_rounds: 2,
+                            effort: 0.85,
+                            ..Default::default()
+                        },
+                        ..Default::default()
                     },
                 );
                 m
