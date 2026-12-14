@@ -711,8 +711,9 @@ mod tests {
         consumer: &jetstream::consumer::Consumer<jetstream::consumer::pull::Config>,
     ) -> Result<Staged> {
         let mut messages = consumer
-            .fetch()
+            .batch()
             .max_messages(1)
+            .expires(Duration::from_secs(5))
             .messages()
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
