@@ -227,10 +227,12 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         self.requires_api_key
     }
 
-    /// The provider's `/models` catalog, each entry with the price its
-    /// `models:` block states. A configured model the catalog omits is
-    /// [`Availability::Unavailable`]. With no endpoint or an unreachable
-    /// catalog, the configured models are listed as
+    /// The provider's `/models` catalog with the price and retirement date
+    /// it states. A price the catalog does not state comes from the
+    /// `models:` block; a configured price that differs from the catalog's
+    /// is kept in the offer's `configured_*` fields. A configured model the
+    /// catalog omits is [`Availability::Unavailable`]. With no endpoint or
+    /// an unreachable catalog, the configured models are listed as
     /// [`Availability::Unknown`].
     async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
         let configured = configured_models(provider);
@@ -252,10 +254,13 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         };
         let mut offers: BTreeMap<String, ModelOffer> = catalog
             .into_iter()
-            .map(|(id, context_window)| {
+            .map(|(id, entry)| {
                 let offer = ModelOffer {
                     id: id.clone(),
-                    context_window,
+                    context_window: entry.context_length,
+                    input_price_per_mtok: entry.input_price_per_mtok,
+                    output_price_per_mtok: entry.output_price_per_mtok,
+                    retires_on: entry.retires_on,
                     availability: Availability::Available,
                     ..Default::default()
                 };
@@ -265,8 +270,14 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         for known in configured {
             match offers.get_mut(&known.id) {
                 Some(offer) => {
-                    offer.input_price_per_mtok = known.input_price_per_mtok;
-                    offer.output_price_per_mtok = known.output_price_per_mtok;
+                    offer.configured_input_price_per_mtok =
+                        differing(offer.input_price_per_mtok, known.input_price_per_mtok);
+                    offer.configured_output_price_per_mtok =
+                        differing(offer.output_price_per_mtok, known.output_price_per_mtok);
+                    offer.input_price_per_mtok =
+                        offer.input_price_per_mtok.or(known.input_price_per_mtok);
+                    offer.output_price_per_mtok =
+                        offer.output_price_per_mtok.or(known.output_price_per_mtok);
                     offer.context_window = offer.context_window.or(known.context_window);
                 }
                 None => {
@@ -349,6 +360,12 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         agent.validate_tool_names()?;
         Ok(Some(Arc::new(agent)))
     }
+}
+
+/// The configured price when the catalog states a different one; `None`
+/// when either is unknown or the two agree.
+fn differing(catalog: Option<f64>, configured: Option<f64>) -> Option<f64> {
+    configured.filter(|c| catalog.is_some_and(|k| k != *c))
 }
 
 #[cfg(test)]
@@ -566,6 +583,64 @@ models:
                 .iter()
                 .all(|o| o.availability == Availability::Unknown)
         );
+    }
+
+    /// The catalog's price is the live fact and wins; a configured price
+    /// that differs stays visible beside it, and one that agrees is not
+    /// repeated. A catalog model the config does not name carries the
+    /// catalog's price and retirement date.
+    #[tokio::test]
+    async fn a_catalog_price_wins_and_a_differing_configured_price_stays_visible() {
+        // USD per million tokens; the fixture states them per token.
+        const BIG_IN: f64 = 1.5;
+        const BIG_OUT: f64 = 6.0;
+        const SMALL_IN: f64 = 0.25;
+        const SMALL_OUT: f64 = 1.0;
+        let server = catalog(
+            r#"{"data":[
+                {"id":"vendor/big","pricing":{"prompt":"0.0000015","completion":"0.000006"}},
+                {"id":"vendor/small","pricing":{"prompt":"0.00000025","completion":"0.000001"},
+                 "expiration_date":"2027-01-31"}
+            ]}"#,
+        )
+        .await;
+        let provider = http_provider(&format!("{}/v1", server.uri()));
+        let configured = &provider.models["big"];
+        let offers = OpenAiCompatibleFactory::new("openai", true)
+            .models(&provider)
+            .await
+            .unwrap();
+        assert_eq!(
+            offers,
+            vec![
+                ModelOffer {
+                    id: "vendor/big".into(),
+                    context_window: configured.context_window.map(i64::from),
+                    input_price_per_mtok: Some(BIG_IN),
+                    output_price_per_mtok: Some(BIG_OUT),
+                    // The input side differs from the config, the output side agrees.
+                    configured_input_price_per_mtok: configured.input_price_per_mtok,
+                    configured_output_price_per_mtok: None,
+                    availability: Availability::Available,
+                    ..Default::default()
+                },
+                ModelOffer {
+                    id: "vendor/gone".into(),
+                    availability: Availability::Unavailable,
+                    ..Default::default()
+                },
+                ModelOffer {
+                    id: "vendor/small".into(),
+                    input_price_per_mtok: Some(SMALL_IN),
+                    output_price_per_mtok: Some(SMALL_OUT),
+                    retires_on: chrono::NaiveDate::from_ymd_opt(2027, 1, 31),
+                    availability: Availability::Available,
+                    ..Default::default()
+                },
+            ]
+        );
+        assert_ne!(configured.input_price_per_mtok, Some(BIG_IN));
+        assert_eq!(configured.output_price_per_mtok, Some(BIG_OUT));
     }
 
     #[test]
