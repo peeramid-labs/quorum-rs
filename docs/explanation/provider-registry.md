@@ -86,9 +86,11 @@ A CLI tool such as opencode fronts many models, the same as an HTTP gateway such
 | `type` | What `models()` lists |
 |---|---|
 | `exec`, `mcp`, `claude` | the entries of the provider's `models:` block, `Unknown` |
-| `openai`, `ollama`, `simulated` | the provider's `/models` catalog (`Available`, context window from the catalog), with prices from matching `models:` entries; a configured model missing from the catalog is `Unavailable`. With no endpoint or an unreachable catalog, the `models:` entries, `Unknown` |
+| `openai`, `ollama`, `simulated` | the provider's `/models` catalog (`Available`, with the context window, prices and retirement date the catalog states), with prices from matching `models:` entries where the catalog states none; a configured model missing from the catalog is `Unavailable`. With no endpoint or an unreachable catalog, the `models:` entries, `Unknown` |
 
-The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. No built-in knows a region yet.
+The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. It reads prices and retirement dates in the shapes OpenRouter, Requesty and the OpenAI API publish; a catalog in another shape lists ids and context windows only. No built-in knows a region yet.
+
+The catalog's price is the provider's current rate, and a configured price is typed by hand and goes stale as rates move, so the catalog's price is the offer's price. A configured price that differs is kept beside it in `configured_input_price_per_mtok` and `configured_output_price_per_mtok`, so a stale or deliberately raised figure stays visible to whoever compares them.
 
 ## Shared subprocess plumbing
 

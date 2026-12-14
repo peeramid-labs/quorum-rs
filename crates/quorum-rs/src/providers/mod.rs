@@ -53,18 +53,38 @@ use crate::agents::config::AgentConfig;
 use crate::config::ProviderEntry;
 
 /// One model a provider offers, with the facts the provider integration
-/// knows about it. A fact the integration does not know is `None`.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// knows about it. A fact the integration does not know is `None` and is
+/// left out of the JSON form.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ModelOffer {
     /// The model name sent to the provider in requests.
     pub id: String,
     /// Context window in tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<i64>,
-    /// USD charged per million prompt tokens.
+    /// USD charged per million prompt tokens: the provider catalog's price
+    /// when it states one, otherwise the configured price.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_price_per_mtok: Option<f64>,
-    /// USD charged per million completion tokens.
+    /// USD charged per million completion tokens: the provider catalog's
+    /// price when it states one, otherwise the configured price.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_price_per_mtok: Option<f64>,
+    /// The configured USD per million prompt tokens, set only when it
+    /// differs from the catalog's price in `input_price_per_mtok`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_input_price_per_mtok: Option<f64>,
+    /// The configured USD per million completion tokens, set only when it
+    /// differs from the catalog's price in `output_price_per_mtok`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_output_price_per_mtok: Option<f64>,
+    /// The date from which the provider's catalog says the model may be
+    /// removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retires_on: Option<chrono::NaiveDate>,
     /// Region the provider serves the model from.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     /// Whether the provider serves the model now.
     pub availability: Availability,
@@ -355,6 +375,50 @@ models:
                     .all(|o| o.availability == Availability::Unknown && o.region.is_none())
             );
         }
+    }
+
+    /// An offer goes on the wire as JSON: unknown facts are left out, and
+    /// an entry with only an id reads back with every fact unknown.
+    #[test]
+    fn a_model_offer_round_trips_through_json() {
+        let offer = ModelOffer {
+            id: "vendor/big".into(),
+            context_window: Some(131_072),
+            input_price_per_mtok: Some(1.5),
+            output_price_per_mtok: Some(6.0),
+            configured_input_price_per_mtok: Some(2.0),
+            retires_on: chrono::NaiveDate::from_ymd_opt(2027, 1, 31),
+            availability: Availability::Available,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&offer).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": "vendor/big",
+                "context_window": 131072,
+                "input_price_per_mtok": 1.5,
+                "output_price_per_mtok": 6.0,
+                "configured_input_price_per_mtok": 2.0,
+                "retires_on": "2027-01-31",
+                "availability": "available",
+            })
+        );
+        assert_eq!(serde_json::from_value::<ModelOffer>(json).unwrap(), offer);
+
+        let bare: ModelOffer = serde_json::from_str(r#"{"id":"m"}"#).unwrap();
+        assert_eq!(
+            bare,
+            ModelOffer {
+                id: "m".into(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(bare.availability, Availability::Unknown);
+        assert_eq!(
+            serde_json::to_value(Availability::Unavailable).unwrap(),
+            "unavailable"
+        );
     }
 
     #[tokio::test]
