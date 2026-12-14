@@ -1,5 +1,9 @@
 //! Provider registry + factory pattern.
 //!
+//! A [`ProviderFactory`] is the integration for one provider type: it
+//! lists the models the provider offers ([`ProviderFactory::models`]) and
+//! builds an agent for one of them ([`ProviderFactory::build_agent`]).
+//!
 //! Adding a new agent provider used to mean editing the
 //! `match provider.provider_type { … }` dispatch in
 //! [`crate::serve::build_worker`], plus scattered `matches!()` checks
@@ -48,15 +52,35 @@ use crate::agents::NsedAgent;
 use crate::agents::config::AgentConfig;
 use crate::config::ProviderEntry;
 
-/// Constructs an [`NsedAgent`] from resolved fleet config for one
-/// `provider_type`. Register implementations in a [`ProviderRegistry`].
+/// One model a provider offers, with the facts the provider integration
+/// knows about it. A fact the integration does not know is `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelOffer {
+    /// The model name sent to the provider in requests.
+    pub id: String,
+    /// Context window in tokens.
+    pub context_window: Option<i64>,
+    /// USD charged per million prompt tokens.
+    pub input_price_per_mtok: Option<f64>,
+    /// USD charged per million completion tokens.
+    pub output_price_per_mtok: Option<f64>,
+    /// Region the provider serves the model from.
+    pub region: Option<String>,
+    /// Whether the provider serves the model now.
+    pub availability: Availability,
+}
+
+/// A provider integration for one `provider_type`: it lists the models
+/// the provider offers and builds an [`NsedAgent`] for one of them.
+/// Register implementations in a [`ProviderRegistry`].
 ///
-/// Returning `Ok(None)` means "skip this agent cleanly" — e.g. the
-/// `provider_type` is `exec` but the agent has no `exec:` config
-/// section. The fleet keeps booting its other agents. Return `Err`
-/// only for failures that are worth surfacing as the worker-build
-/// error (they don't currently abort the whole fleet either; the
-/// caller logs and continues).
+/// Returning `Ok(None)` from [`ProviderFactory::build_agent`] means "skip
+/// this agent cleanly" — e.g. the `provider_type` is `exec` but the agent
+/// has no `exec:` config section. The fleet keeps booting its other
+/// agents. Return `Err` only for failures that are worth surfacing as the
+/// worker-build error (they don't currently abort the whole fleet either;
+/// the caller logs and continues).
+#[async_trait::async_trait]
 pub trait ProviderFactory: Send + Sync {
     /// The `provider.type` string this factory handles (e.g. `"exec"`,
     /// `"codex"`). The registry keys factories by this value.
@@ -70,6 +94,13 @@ pub trait ProviderFactory: Send + Sync {
         false
     }
 
+    /// The models `provider` offers, sorted by id. Defaults to the
+    /// entries of the provider's `models:` block, each with
+    /// [`Availability::Unknown`].
+    async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
+        Ok(configured_models(provider))
+    }
+
     /// Build the agent from its resolved [`AgentConfig`] and the
     /// [`ProviderEntry`] it points at.
     fn build_agent(
@@ -77,6 +108,29 @@ pub trait ProviderFactory: Send + Sync {
         agent_config: &AgentConfig,
         provider: &ProviderEntry,
     ) -> Result<Option<Arc<dyn NsedAgent>>>;
+}
+
+/// The entries of `provider`'s `models:` block, sorted by id. The id is
+/// the entry's `model_name`, or its key when that is unset, as the agent
+/// loader resolves it.
+fn configured_models(provider: &ProviderEntry) -> Vec<ModelOffer> {
+    let mut offers: Vec<ModelOffer> = provider
+        .models
+        .iter()
+        .map(|(key, def)| ModelOffer {
+            id: def
+                .model_name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| key.clone()),
+            context_window: def.context_window.map(i64::from),
+            input_price_per_mtok: def.input_price_per_mtok,
+            output_price_per_mtok: def.output_price_per_mtok,
+            ..Default::default()
+        })
+        .collect();
+    offers.sort_by(|a, b| a.id.cmp(&b.id));
+    offers
 }
 
 /// Maps `provider_type` → [`ProviderFactory`]. Built-ins are
@@ -247,6 +301,137 @@ agents:
             .build_agent("not-a-real-provider", &cfg, &provider)
             .expect("unknown type must not error");
         assert!(result.is_none(), "unknown provider_type must skip (None)");
+    }
+
+    fn provider(yaml: &str) -> ProviderEntry {
+        serde_yaml::from_str(yaml).expect("provider yaml must parse")
+    }
+
+    /// A subprocess provider has no catalog to ask, so it lists the models
+    /// its `models:` block names, with no availability verdict.
+    #[tokio::test]
+    async fn subprocess_providers_list_the_models_their_config_names() {
+        let registry = ProviderRegistry::with_builtins();
+        let entry = provider(
+            r#"
+type: claude
+models:
+  fast:
+    model_name: claude-haiku
+    context_window: 200000
+    input_price_per_mtok: 1.0
+    output_price_per_mtok: 5.0
+  deep: {}
+"#,
+        );
+        for provider_type in ["exec", "mcp", "claude"] {
+            let offers = registry
+                .get(provider_type)
+                .unwrap()
+                .models(&entry)
+                .await
+                .unwrap();
+            assert_eq!(
+                offers,
+                vec![
+                    ModelOffer {
+                        id: "claude-haiku".into(),
+                        context_window: Some(200_000),
+                        input_price_per_mtok: Some(1.0),
+                        output_price_per_mtok: Some(5.0),
+                        ..Default::default()
+                    },
+                    // No `model_name`: the key is the name sent, as the loader does.
+                    ModelOffer {
+                        id: "deep".into(),
+                        ..Default::default()
+                    },
+                ],
+                "{provider_type}"
+            );
+            assert!(
+                offers
+                    .iter()
+                    .all(|o| o.availability == Availability::Unknown && o.region.is_none())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_models_block_lists_none() {
+        let registry = ProviderRegistry::with_builtins();
+        let offers = registry
+            .get("exec")
+            .unwrap()
+            .models(&provider("type: exec"))
+            .await
+            .unwrap();
+        assert!(offers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_registered_integration_lists_several_models_and_builds() {
+        struct Gateway;
+        #[async_trait::async_trait]
+        impl ProviderFactory for Gateway {
+            fn provider_type(&self) -> &str {
+                "gateway_cli"
+            }
+            async fn models(&self, _provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
+                Ok(["lite", "auto", "ultimate"]
+                    .into_iter()
+                    .map(|id| ModelOffer {
+                        id: id.into(),
+                        availability: Availability::Available,
+                        ..Default::default()
+                    })
+                    .collect())
+            }
+            fn build_agent(
+                &self,
+                agent_config: &AgentConfig,
+                _provider: &ProviderEntry,
+            ) -> Result<Option<Arc<dyn NsedAgent>>> {
+                let exec: crate::agents::config::ExecProviderConfig = serde_yaml::from_str(
+                    &format!("command: [gateway, {}]", agent_config.model_name),
+                )?;
+                Ok(Some(Arc::new(crate::agents::exec_agent::ExecAgent::new(
+                    agent_config.name.clone(),
+                    exec,
+                ))))
+            }
+        }
+
+        let mut registry = ProviderRegistry::with_builtins();
+        registry.register(Arc::new(Gateway));
+        let (cfg, entry) = resolve(
+            r#"
+providers:
+  gw:
+    type: gateway_cli
+    api_key: "sk-real-key"
+agents:
+  - name: gw-agent
+    provider_id: gw
+    model_name: ultimate
+"#,
+            "gw-agent",
+        );
+        let ids: Vec<String> = registry
+            .get("gateway_cli")
+            .unwrap()
+            .models(&entry)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(ids, ["lite", "auto", "ultimate"]);
+        let agent = registry
+            .build_agent("gateway_cli", &cfg, &entry)
+            .unwrap()
+            .expect("a listed model builds");
+        assert_eq!(agent.name(), "gw-agent");
     }
 
     #[test]

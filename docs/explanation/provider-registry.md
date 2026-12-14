@@ -1,7 +1,7 @@
 ---
 title: Provider registry
 order: 5
-tagline: Why providers are a registry of factories a third-party crate can extend without forking.
+tagline: Why providers are a registry of integrations that list their models and build agents, extendable without forking.
 ---
 
 # Provider registry
@@ -36,12 +36,14 @@ flowchart TD
     F --> G["NatsNsedWorker::from_dyn_agent"]
 ```
 
-The trait is small:
+The trait is small. A factory is the integration for one provider type, with two jobs: list the models the provider offers, and build an agent for one of them.
 
 ```rust
+#[async_trait::async_trait]
 pub trait ProviderFactory: Send + Sync {
     fn provider_type(&self) -> &str;
     fn requires_api_key(&self) -> bool { false }   // remote deployments only
+    async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>>;  // default: the `models:` block
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
@@ -76,6 +78,17 @@ An unknown `provider_type` (typo, or a factory nobody registered) is itself an `
 | `simulated` | `OpenAiCompatibleFactory` | same | no |
 
 The three OpenAI-wire-compatible types share one factory implementation, registered three times with the per-type `requires_api_key` flag. Only `openai` gets the `https://api.openai.com/v1` base-URL default; the others must set `base_url` explicitly (a guard so a typoed `type:` can't leak an API key to api.openai.com).
+
+## Listing models
+
+A CLI tool such as opencode fronts many models, the same as an HTTP gateway such as OpenRouter, so listing belongs to the same integration that builds the agent. `models()` returns one `ModelOffer` per model: the name sent in requests, and the context window, prices, region and `Availability` the integration knows. A fact it does not know stays `None`.
+
+| `type` | What `models()` lists |
+|---|---|
+| `exec`, `mcp`, `claude` | the entries of the provider's `models:` block, `Unknown` |
+| `openai`, `ollama`, `simulated` | the provider's `/models` catalog (`Available`, context window from the catalog), with prices from matching `models:` entries; a configured model missing from the catalog is `Unavailable`. With no endpoint or an unreachable catalog, the `models:` entries, `Unknown` |
+
+The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. No built-in knows a region yet.
 
 ## Shared subprocess plumbing
 

@@ -4,13 +4,13 @@
 //! [`crate::serve::build_worker`] dispatch verbatim, including its
 //! "missing config section → skip cleanly (`Ok(None)`)" behaviour.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::Result;
 use tracing::{info, warn};
 
-use super::ProviderFactory;
+use super::{Availability, ModelAvailability, ModelOffer, ProviderFactory, configured_models};
 use crate::agents::config::{AgentConfig, ClaudeProviderConfig};
 use crate::agents::exec_agent::ExecAgent;
 use crate::agents::mcp_agent::{ClaudeAgent, McpAgent};
@@ -217,6 +217,7 @@ impl OpenAiCompatibleFactory {
     }
 }
 
+#[async_trait::async_trait]
 impl ProviderFactory for OpenAiCompatibleFactory {
     fn provider_type(&self) -> &str {
         &self.provider_type
@@ -224,6 +225,62 @@ impl ProviderFactory for OpenAiCompatibleFactory {
 
     fn requires_api_key(&self) -> bool {
         self.requires_api_key
+    }
+
+    /// The provider's `/models` catalog, each entry with the price its
+    /// `models:` block states. A configured model the catalog omits is
+    /// [`Availability::Unavailable`]. With no endpoint or an unreachable
+    /// catalog, the configured models are listed as
+    /// [`Availability::Unknown`].
+    async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
+        let configured = configured_models(provider);
+        let Some(base_url) = resolve_openai_base_url(self.provider_type(), &provider.base_url)
+        else {
+            return Ok(configured);
+        };
+        let probe = ModelAvailability::new(
+            format!("{}/models", base_url.trim_end_matches('/')),
+            String::new(),
+            Some(provider.api_key.clone()),
+        );
+        if let Err(e) = probe.refresh().await {
+            warn!(provider_type = %self.provider_type(), error = %e, "model catalog unreachable — listing configured models");
+            return Ok(configured);
+        }
+        let Some(catalog) = probe.catalog() else {
+            return Ok(configured);
+        };
+        let mut offers: BTreeMap<String, ModelOffer> = catalog
+            .into_iter()
+            .map(|(id, context_window)| {
+                let offer = ModelOffer {
+                    id: id.clone(),
+                    context_window,
+                    availability: Availability::Available,
+                    ..Default::default()
+                };
+                (id, offer)
+            })
+            .collect();
+        for known in configured {
+            match offers.get_mut(&known.id) {
+                Some(offer) => {
+                    offer.input_price_per_mtok = known.input_price_per_mtok;
+                    offer.output_price_per_mtok = known.output_price_per_mtok;
+                    offer.context_window = offer.context_window.or(known.context_window);
+                }
+                None => {
+                    offers.insert(
+                        known.id.clone(),
+                        ModelOffer {
+                            availability: Availability::Unavailable,
+                            ..known
+                        },
+                    );
+                }
+            }
+        }
+        Ok(offers.into_values().collect())
     }
 
     fn build_agent(
@@ -394,6 +451,122 @@ mod tests {
     }
 
     use super::*;
+    use crate::providers::{Availability, ModelOffer};
+
+    async fn catalog(body: &str) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/models"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body.to_string()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn http_provider(base_url: &str) -> ProviderEntry {
+        serde_yaml::from_str(&format!(
+            r#"
+type: openai
+base_url: "{base_url}"
+api_key: "sk-test"
+models:
+  big:
+    model_name: vendor/big
+    context_window: 8000
+    input_price_per_mtok: 2.0
+    output_price_per_mtok: 6.0
+  gone:
+    model_name: vendor/gone
+"#
+        ))
+        .expect("provider yaml must parse")
+    }
+
+    /// The catalog says what the provider serves and its context; the
+    /// configured entry adds the price it knows. A configured model the
+    /// catalog omits is unavailable.
+    #[tokio::test]
+    async fn an_http_provider_lists_its_catalog_with_configured_prices() {
+        let server = catalog(
+            r#"{"data":[{"id":"vendor/big","context_length":131072},{"id":"vendor/small"}]}"#,
+        )
+        .await;
+        let provider = http_provider(&format!("{}/v1/", server.uri()));
+        let offers = OpenAiCompatibleFactory::new("openai", true)
+            .models(&provider)
+            .await
+            .unwrap();
+        assert_eq!(
+            offers,
+            vec![
+                ModelOffer {
+                    id: "vendor/big".into(),
+                    context_window: Some(131_072),
+                    input_price_per_mtok: Some(2.0),
+                    output_price_per_mtok: Some(6.0),
+                    availability: Availability::Available,
+                    ..Default::default()
+                },
+                ModelOffer {
+                    id: "vendor/gone".into(),
+                    availability: Availability::Unavailable,
+                    ..Default::default()
+                },
+                ModelOffer {
+                    id: "vendor/small".into(),
+                    availability: Availability::Available,
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_without_context_keeps_the_configured_window() {
+        let server = catalog(r#"{"data":[{"id":"vendor/big"}]}"#).await;
+        let provider = http_provider(&format!("{}/v1", server.uri()));
+        let offers = OpenAiCompatibleFactory::new("openai", true)
+            .models(&provider)
+            .await
+            .unwrap();
+        assert_eq!(offers[0].id, "vendor/big");
+        assert_eq!(offers[0].context_window, Some(8000));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_catalog_lists_the_configured_models_as_unknown() {
+        // Port 1 refuses at once: no wall-clock cost, no network egress.
+        let provider = http_provider("http://127.0.0.1:1/v1");
+        let offers = OpenAiCompatibleFactory::new("openai", true)
+            .models(&provider)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["vendor/big", "vendor/gone"]);
+        assert!(
+            offers
+                .iter()
+                .all(|o| o.availability == Availability::Unknown)
+        );
+    }
+
+    /// No `base_url` on a non-openai type means no endpoint to ask, the same
+    /// rule that skips building it.
+    #[tokio::test]
+    async fn a_non_openai_type_without_base_url_lists_its_config_only() {
+        let mut provider = http_provider("");
+        provider.provider_type = "ollama".into();
+        let offers = OpenAiCompatibleFactory::new("ollama", false)
+            .models(&provider)
+            .await
+            .unwrap();
+        assert_eq!(offers.len(), 2);
+        assert!(
+            offers
+                .iter()
+                .all(|o| o.availability == Availability::Unknown)
+        );
+    }
 
     #[test]
     fn model_field_conflict_flags_only_a_silent_override() {
