@@ -90,7 +90,7 @@ let mut child = cli_base::spawn_child(
 
 ### List the models your provider offers
 
-`ProviderFactory::models` returns the models the provider offers, one `ModelOffer` each: the model name sent in requests, plus the context window, prices, region and availability your provider knows (`None` for the ones it does not). Without an override it lists the entries of the provider's `models:` block with `Availability::Unknown`. A CLI that fronts several models lists them all:
+`ProviderFactory::models` returns the models the provider offers, one `ModelOffer` each: the model name sent in requests, plus the context window, prices, retirement date, region and availability your provider knows (`None` for the ones it does not). Without an override it lists the entries of the provider's `models:` block with `Availability::Unknown`. A CLI that fronts several models lists them all:
 
 ```rust
 use quorum_rs::providers::{Availability, ModelOffer};
