@@ -44,6 +44,8 @@ pub trait ProviderFactory: Send + Sync {
     fn provider_type(&self) -> &str;
     fn requires_api_key(&self) -> bool { false }   // remote deployments only
     async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>>;  // default: the `models:` block
+    fn direct_model(&self, agent_config: &AgentConfig, provider: &ProviderEntry)
+        -> Option<Box<dyn AiModel>>;  // default: None; the model `quorum smoke` calls
     fn build_agent(
         &self,
         agent_config: &AgentConfig,

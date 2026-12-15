@@ -114,6 +114,24 @@ impl ProviderFactory for CodexFactory {
 
 The `#[async_trait::async_trait]` attribute is needed only on an impl that overrides `models`.
 
+### Give `quorum smoke` a model to call
+
+`quorum smoke` runs a chat and a tool-calling check against the model itself before it runs the agent. It gets that model from `ProviderFactory::direct_model`. The default returns `None`, and smoke skips those two checks, which fits a subprocess provider. An HTTP provider returns its `AiModel`:
+
+```rust
+fn direct_model(
+    &self,
+    _agent_config: &AgentConfig,
+    provider: &ProviderEntry,
+) -> Option<Box<dyn AiModel>> {
+    Some(Box::new(OpenAICompatibleModel::new(
+        provider.base_url.clone(),
+        provider.api_key.clone(),
+        provider.engine.clone(),
+    )))
+}
+```
+
 ## 3. Register it and serve
 
 ```rust
