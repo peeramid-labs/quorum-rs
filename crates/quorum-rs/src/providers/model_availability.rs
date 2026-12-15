@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 /// Availability verdict for a `(provider_id, model_name)` pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Availability {
     /// The model is present in the last successfully fetched catalog.
     Available,
@@ -30,6 +30,7 @@ pub enum Availability {
     /// No verdict: the agent is on a provider this probe doesn't cover, the
     /// catalog was never fetched, or the last fetch failed. Callers MUST treat
     /// this as "keep serving" (fail-open).
+    #[default]
     Unknown,
 }
 
@@ -137,6 +138,19 @@ impl ModelAvailability {
         }
         let guard = self.ids.read().ok()?;
         guard.as_ref()?.get(model_name).copied().flatten()
+    }
+
+    /// Every model id in the last successful catalog with the context length
+    /// it states, sorted by id. `None` before a successful fetch.
+    pub(crate) fn catalog(&self) -> Option<Vec<(String, Option<i64>)>> {
+        let guard = self.ids.read().ok()?;
+        let mut entries: Vec<(String, Option<i64>)> = guard
+            .as_ref()?
+            .iter()
+            .map(|(id, context)| (id.clone(), *context))
+            .collect();
+        entries.sort();
+        Some(entries)
     }
 
     /// Push an agent's `context_window` to what the catalog states for its
