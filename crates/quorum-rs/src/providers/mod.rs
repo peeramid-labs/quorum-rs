@@ -51,6 +51,7 @@ use tracing::warn;
 use crate::agents::NsedAgent;
 use crate::agents::config::AgentConfig;
 use crate::config::ProviderEntry;
+use crate::llms::AiModel;
 
 /// One model a provider offers, with the facts the provider integration
 /// knows about it. A fact the integration does not know is `None` and is
@@ -119,6 +120,17 @@ pub trait ProviderFactory: Send + Sync {
     /// [`Availability::Unknown`].
     async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
         Ok(configured_models(provider))
+    }
+
+    /// The model `quorum smoke` calls directly for `provider`, without the
+    /// agent around it. Defaults to `None`: the provider has no model to
+    /// call directly, as for subprocess agents.
+    fn direct_model(
+        &self,
+        _agent_config: &AgentConfig,
+        _provider: &ProviderEntry,
+    ) -> Option<Box<dyn AiModel>> {
+        None
     }
 
     /// Build the agent from its resolved [`AgentConfig`] and the

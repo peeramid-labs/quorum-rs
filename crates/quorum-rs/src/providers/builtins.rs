@@ -16,7 +16,8 @@ use crate::agents::exec_agent::ExecAgent;
 use crate::agents::mcp_agent::{ClaudeAgent, McpAgent};
 use crate::agents::{NsedAgent, ProposerEvaluatorAgent};
 use crate::config::ProviderEntry;
-use crate::llms::OpenAICompatibleModel;
+use crate::llms::simulated::SimulatedModel;
+use crate::llms::{AiModel, OpenAICompatibleModel};
 use crate::prompts::defaults::DefaultPromptSet;
 use crate::serve::instantiate_builtin_tools;
 
@@ -225,6 +226,28 @@ impl ProviderFactory for OpenAiCompatibleFactory {
 
     fn requires_api_key(&self) -> bool {
         self.requires_api_key
+    }
+
+    /// The in-process [`SimulatedModel`] for `simulated`, which needs no
+    /// endpoint. For every other type, an OpenAI-compatible model on the
+    /// resolved base URL, or `None` when there is none.
+    fn direct_model(
+        &self,
+        agent_config: &AgentConfig,
+        provider: &ProviderEntry,
+    ) -> Option<Box<dyn AiModel>> {
+        if self.provider_type == "simulated" {
+            return Some(Box::new(SimulatedModel::new(
+                agent_config.model_name.clone(),
+                provider.latency_ms,
+            )));
+        }
+        let base_url = resolve_openai_base_url(self.provider_type(), &provider.base_url)?;
+        Some(Box::new(OpenAICompatibleModel::new(
+            base_url,
+            provider.api_key.clone(),
+            provider.engine.clone(),
+        )))
     }
 
     /// The provider's `/models` catalog with the price and retirement date
@@ -893,6 +916,47 @@ agents:
             .unwrap()
             .expect("openai with empty base_url must default and build");
         assert_eq!(agent.name(), "gpt");
+    }
+
+    #[tokio::test]
+    async fn direct_model_simulated_is_in_process_and_others_need_a_base_url() {
+        let agent = AgentConfig {
+            model_name: "m".to_string(),
+            ..Default::default()
+        };
+        let provider = ProviderEntry::default();
+        let simulated = OpenAiCompatibleFactory::new("simulated", false)
+            .direct_model(&agent, &provider)
+            .expect("simulated needs no endpoint");
+        let request = crate::llms::RequestConfig {
+            messages: vec![
+                async_openai::types::ChatCompletionRequestUserMessage {
+                    content: "hi".into(),
+                    ..Default::default()
+                }
+                .into(),
+            ],
+            tools: None,
+            tool_choice: None,
+            presence_penalty: None,
+            service_tier: None,
+        };
+        simulated
+            .chat_completion(&agent, request)
+            .await
+            .expect("the simulated model answers in process");
+        assert!(
+            OpenAiCompatibleFactory::new("openai", true)
+                .direct_model(&agent, &provider)
+                .is_some(),
+            "openai defaults its base URL"
+        );
+        assert!(
+            OpenAiCompatibleFactory::new("ollama", false)
+                .direct_model(&agent, &provider)
+                .is_none(),
+            "ollama without a base URL has no endpoint to call"
+        );
     }
 
     #[test]
