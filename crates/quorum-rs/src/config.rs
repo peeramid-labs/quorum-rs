@@ -585,12 +585,12 @@ pub fn load_agent_from_config_with_registry(
         || provider_entry.base_url.starts_with("http://127.0.0.1");
     // A registered provider whose factory reports `requires_api_key() ==
     // false` is local (covers third-party custom providers, e.g. a local
-    // `codex` CLI). The `matches!` keeps the few types that have no factory
-    // (`vllm` / `local` / `stub`) exempt too.
+    // `codex` CLI). The `matches!` keeps the types that have no factory
+    // (`vllm` / `local`) exempt too.
     let is_local_provider = registry.is_local(provider_entry.provider_type.as_str())
         || matches!(
             provider_entry.provider_type.as_str(),
-            "ollama" | "vllm" | "local" | "simulated" | "stub" | "exec" | "mcp" | "claude"
+            "ollama" | "vllm" | "local" | "simulated" | "exec" | "mcp" | "claude"
         )
         || is_local_provider_id(&agent.provider_id);
     if !is_local_url && !is_local_provider && is_placeholder_key(&provider_entry.api_key) {
@@ -1206,6 +1206,57 @@ agents:
             concurrency: None,
             qps: None,
         }
+    }
+
+    fn keyless_fleet(provider_type: &str) -> AgentFleetConfig {
+        serde_yaml::from_str(&format!(
+            r#"
+providers:
+  people:
+    type: {provider_type}
+    base_url: "http://stub"
+agents:
+  - name: reviewer
+    provider_id: people
+    model_name: human
+"#
+        ))
+        .unwrap()
+    }
+
+    /// The registry decides that `stub` needs no API key: a registry
+    /// without the stub factory rejects the same keyless config.
+    #[test]
+    #[serial]
+    fn stub_needs_no_api_key_because_the_registry_says_so() {
+        let fleet = keyless_fleet("stub");
+        let (_, provider) = load_agent_from_config(&fleet, "reviewer").unwrap();
+        assert_eq!(provider.provider_type, "stub");
+
+        let mut only_stub = crate::providers::ProviderRegistry::empty();
+        only_stub.register(std::sync::Arc::new(crate::providers::builtins::StubFactory));
+        load_agent_from_config_with_registry(&fleet, "reviewer", &only_stub).unwrap();
+
+        let err = load_agent_from_config_with_registry(
+            &fleet,
+            "reviewer",
+            &crate::providers::ProviderRegistry::empty(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "No API key for provider 'people'. Set APP_PROVIDERS__PEOPLE__API_KEY env var."
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn an_unknown_provider_type_without_a_key_fails_as_before() {
+        let err = load_agent_from_config(&keyless_fleet("not-a-provider"), "reviewer").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "No API key for provider 'people'. Set APP_PROVIDERS__PEOPLE__API_KEY env var."
+        );
     }
 
     #[test]
