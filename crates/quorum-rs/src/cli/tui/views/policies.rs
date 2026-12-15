@@ -405,15 +405,15 @@ impl PoliciesView {
             .iter()
             .take(visible.max(1))
             .map(|(name, cfg)| {
-                let kind = if cfg.roles.is_some() {
+                let kind = if cfg.council.roles.is_some() {
                     "role-based"
                 } else {
                     "static"
                 };
                 Row::new(vec![
                     Cell::from(truncate(name, 25)),
-                    Cell::from(cfg.max_rounds.to_string()),
-                    Cell::from(format!("{:.2}", cfg.effort)),
+                    Cell::from(cfg.defaults.max_rounds.to_string()),
+                    Cell::from(format!("{:.2}", cfg.defaults.effort)),
                     Cell::from(kind),
                 ])
                 .style(Style::default().fg(Color::DarkGray))
@@ -822,15 +822,16 @@ mod tests {
 
     fn local_policy() -> PolicyConfig {
         PolicyConfig {
-            variables: None,
-            agents: Some(vec!["a".into(), "b".into()]),
-            roles: None,
-            max_rounds: 3,
-            effort: 0.7,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                agents: Some(vec!["a".into(), "b".into()]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 3,
+                effort: 0.7,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 

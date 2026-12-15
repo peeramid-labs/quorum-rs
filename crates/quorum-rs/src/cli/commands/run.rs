@@ -4,8 +4,9 @@ use std::process::ExitCode;
 use crate::cli::remote::{DiscoveredPolicy, JobOutcome, RemoteOrchestrator};
 use crate::cli::request::{DeliberationRequest, build_request, build_request_raw_policy_id};
 use crate::cli::thread::{Message, Thread, ThreadStore};
-use crate::cli::workspace::{OrchestratorConfig, OrchestratorMode, PolicyConfig, WorkspaceConfig};
+use crate::cli::workspace::{OrchestratorConfig, OrchestratorMode, WorkspaceConfig};
 use crate::config::resolve_env_token;
+use crate::scheduling::PolicyConfig;
 
 /// Resolved run context: the request, orchestrator info, and optionally the
 /// role-based policy that needs to be pushed to the remote before submission.
@@ -16,7 +17,7 @@ struct ResolvedRun<'a> {
     orch: &'a OrchestratorConfig,
     /// `(policy_name, policy_config)` — present when policy is role-based
     /// and must be registered on the remote orchestrator before submitting.
-    role_policy: Option<(String, &'a PolicyConfig)>,
+    role_policy: Option<(String, PolicyConfig)>,
 }
 
 /// How `run` ties this invocation to a stored thread.
@@ -64,6 +65,7 @@ pub async fn run(
         return ExitCode::FAILURE;
     }
 
+    let base_dir = config_path.parent().unwrap_or(Path::new("."));
     let config = match WorkspaceConfig::load_or_remote_default(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -101,7 +103,7 @@ pub async fn run(
 
     // Resolve policy + orchestrator depending on flags
     let resolved = if let Some(policy_ref) = effective_policy.as_deref() {
-        match resolve_adhoc_run(&config, policy_ref, submit_task, room_flag) {
+        match resolve_adhoc_run(&config, base_dir, policy_ref, submit_task, room_flag) {
             Ok(result) => result,
             // Not a local policy name or hex id — try resolving it as a
             // remote policy label via the orchestrator's /policies catalog.
@@ -123,7 +125,7 @@ pub async fn run(
             }
         }
     } else {
-        match resolve_room_run(&config, room_flag, submit_task) {
+        match resolve_room_run(&config, base_dir, room_flag, submit_task) {
             Ok(result) => result,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -160,7 +162,7 @@ pub async fn run(
     // Auto-push role-based policies to the remote orchestrator before submission.
     // Without this, the orchestrator returns 404 because it doesn't know the policy hash.
     if let Some((policy_name, policy_config)) = resolved.role_policy {
-        match client.push_policy(&policy_name, policy_config).await {
+        match client.push_policy(&policy_name, &policy_config).await {
             Ok(result) => {
                 if result.created {
                     eprintln!(
@@ -354,6 +356,7 @@ fn is_hex_hash(s: &str) -> bool {
 /// Resolve ad-hoc `--policy` run: lookup policy by name or use raw hash.
 fn resolve_adhoc_run<'a>(
     config: &'a WorkspaceConfig,
+    base_dir: &Path,
     policy_ref: &str,
     task: &str,
     room_flag: Option<&str>,
@@ -361,12 +364,15 @@ fn resolve_adhoc_run<'a>(
     let (orch_name, orch) = resolve_orchestrator(config, room_flag)?;
 
     if let Some(policy) = config.policies.get(policy_ref) {
-        let req = build_request("adhoc", policy, task)?;
-        let role_policy = if policy.roles.is_some() {
-            Some((policy_ref.to_string(), policy))
-        } else {
-            None
-        };
+        let policy = policy
+            .resolve(policy_ref, base_dir)
+            .map_err(|e| e.to_string())?;
+        let req = build_request("adhoc", &policy, task)?;
+        let role_policy = policy
+            .council
+            .roles
+            .is_some()
+            .then(|| (policy_ref.to_string(), policy));
         Ok(ResolvedRun {
             req,
             orch_name,
@@ -443,6 +449,7 @@ async fn resolve_remote_policy<'a>(
 /// Resolve room-based run: standard room → policy → orchestrator flow.
 fn resolve_room_run<'a>(
     config: &'a WorkspaceConfig,
+    base_dir: &Path,
     room_flag: Option<&str>,
     task: &str,
 ) -> Result<ResolvedRun<'a>, String> {
@@ -462,12 +469,15 @@ fn resolve_room_run<'a>(
         .get(&orch_name)
         .ok_or_else(|| format!("orchestrator '{}' not found", orch_name))?;
 
-    let req = build_request(room_name, policy, task)?;
-    let role_policy = if policy.roles.is_some() {
-        Some((policy_name.clone(), policy))
-    } else {
-        None
-    };
+    let policy = policy
+        .resolve(policy_name, base_dir)
+        .map_err(|e| e.to_string())?;
+    let req = build_request(room_name, &policy, task)?;
+    let role_policy = policy
+        .council
+        .roles
+        .is_some()
+        .then(|| (policy_name.clone(), policy));
     Ok(ResolvedRun {
         req,
         orch_name,
@@ -578,7 +588,8 @@ fn resolve_orch_field(
 mod tests {
     use super::*;
     use crate::cli::workspace::{
-        OrchestratorConfig, OrchestratorMode, PolicyConfig, RoleConfig, RoomConfig, WorkspaceConfig,
+        ContextRef, OrchestratorConfig, OrchestratorMode, PolicyConfig, RoleConfig, RoomConfig,
+        WorkspaceConfig,
     };
 
     #[test]
@@ -751,46 +762,44 @@ mod tests {
 
     fn static_policy() -> PolicyConfig {
         PolicyConfig {
-            variables: None,
-            agents: Some(vec!["agent-a".into(), "agent-b".into()]),
-            roles: None,
-            max_rounds: 3,
-            effort: 0.85,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                agents: Some(vec!["agent-a".into(), "agent-b".into()]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 3,
+                effort: 0.85,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
     fn role_policy() -> PolicyConfig {
         PolicyConfig {
-            variables: None,
-            agents: None,
-            roles: Some(vec![
-                RoleConfig {
-                    role: "analyst".into(),
-                    count: 1,
-                    capabilities: vec!["*".into()],
-                    context: None,
-                    pinned_agents: None,
-                    moderator: false,
-                },
-                RoleConfig {
-                    role: "reviewer".into(),
-                    count: 1,
-                    capabilities: vec!["*".into()],
-                    context: None,
-                    pinned_agents: None,
-                    moderator: false,
-                },
-            ]),
-            max_rounds: 3,
-            effort: 0.85,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                roles: Some(vec![
+                    RoleConfig {
+                        role: "analyst".into(),
+                        count: 1,
+                        capabilities: vec!["*".into()],
+                        ..Default::default()
+                    },
+                    RoleConfig {
+                        role: "reviewer".into(),
+                        count: 1,
+                        capabilities: vec!["*".into()],
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 3,
+                effort: 0.85,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -828,7 +837,7 @@ mod tests {
         policies.insert("default".into(), static_policy());
         let config = config_with(policies, "default");
 
-        let resolved = resolve_room_run(&config, None, "hello").unwrap();
+        let resolved = resolve_room_run(&config, Path::new("."), None, "hello").unwrap();
         assert!(
             resolved.role_policy.is_none(),
             "static policy should not need push"
@@ -843,7 +852,7 @@ mod tests {
         policies.insert("default".into(), role_policy());
         let config = config_with(policies, "default");
 
-        let resolved = resolve_room_run(&config, None, "hello").unwrap();
+        let resolved = resolve_room_run(&config, Path::new("."), None, "hello").unwrap();
         assert!(
             resolved.role_policy.is_some(),
             "role-based policy should be set for push"
@@ -854,6 +863,46 @@ mod tests {
         assert!(resolved.req.agent_names.is_none());
     }
 
+    fn role_policy_with_context_file() -> PolicyConfig {
+        let mut policy = role_policy();
+        // slop:allow rust_non_test_unwrap: this helper is inside the #[cfg(test)] module
+        policy.council.roles.as_mut().unwrap()[0].context = Some(vec![ContextRef {
+            name: "rules".into(),
+            path: "rules.md".into(),
+        }]);
+        policy
+    }
+
+    #[test]
+    fn room_run_pushes_and_addresses_the_resolved_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rules.md"), "No unsafe.").unwrap();
+        let mut policies = HashMap::new();
+        policies.insert("default".into(), role_policy_with_context_file());
+        let config = config_with(policies, "default");
+
+        let resolved = resolve_room_run(&config, dir.path(), None, "hello").unwrap();
+        let (_, pushed) = resolved.role_policy.unwrap();
+        assert_eq!(
+            pushed.council.roles.as_ref().unwrap()[0].context.as_deref(),
+            Some("## rules\n\nNo unsafe.")
+        );
+        assert_eq!(resolved.req.policy_id, Some(pushed.policy_id()));
+    }
+
+    #[test]
+    fn runs_fail_when_a_role_context_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policies = HashMap::new();
+        policies.insert("default".into(), role_policy_with_context_file());
+        let config = config_with(policies, "default");
+
+        let err = resolve_room_run(&config, dir.path(), None, "hello").unwrap_err();
+        assert!(err.contains("rules.md"), "{err}");
+        let err = resolve_adhoc_run(&config, dir.path(), "default", "task", None).unwrap_err();
+        assert!(err.contains("rules.md"), "{err}");
+    }
+
     // ── resolve_adhoc_run ──
 
     #[test]
@@ -862,7 +911,8 @@ mod tests {
         policies.insert("my-static".into(), static_policy());
         let config = config_with(policies, "my-static");
 
-        let resolved = resolve_adhoc_run(&config, "my-static", "task", None).unwrap();
+        let resolved =
+            resolve_adhoc_run(&config, Path::new("."), "my-static", "task", None).unwrap();
         assert!(resolved.role_policy.is_none());
         assert!(resolved.req.agent_names.is_some());
     }
@@ -873,7 +923,8 @@ mod tests {
         policies.insert("my-roles".into(), role_policy());
         let config = config_with(policies, "my-roles");
 
-        let resolved = resolve_adhoc_run(&config, "my-roles", "task", None).unwrap();
+        let resolved =
+            resolve_adhoc_run(&config, Path::new("."), "my-roles", "task", None).unwrap();
         assert!(resolved.role_policy.is_some());
         let (name, _) = resolved.role_policy.unwrap();
         assert_eq!(name, "my-roles");
@@ -884,7 +935,7 @@ mod tests {
         let config = config_with(HashMap::new(), "none");
         let hash = "a".repeat(64);
 
-        let resolved = resolve_adhoc_run(&config, &hash, "task", None).unwrap();
+        let resolved = resolve_adhoc_run(&config, Path::new("."), &hash, "task", None).unwrap();
         assert!(
             resolved.role_policy.is_none(),
             "raw hash should not trigger push"
@@ -895,7 +946,8 @@ mod tests {
     #[test]
     fn adhoc_run_unknown_policy_errors() {
         let config = config_with(HashMap::new(), "none");
-        let err = resolve_adhoc_run(&config, "nonexistent", "task", None).unwrap_err();
+        let err =
+            resolve_adhoc_run(&config, Path::new("."), "nonexistent", "task", None).unwrap_err();
         assert!(err.contains("unknown policy"));
     }
 

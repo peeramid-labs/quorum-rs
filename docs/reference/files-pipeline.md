@@ -51,7 +51,9 @@ stored, under the uploader's identity and budget:
 
 The grant is the uploader's nkey user key signature (lowercase hex, as
 orchestrator challenges are signed) over `noolog-files-job-v1\n` and the JSON
-of `owner`, `digest`, `policy_id`, `query`, `variables`, `expires_at`. It is a
+of `owner`, `digest`, `policy_id`, `query`, `variables`, `expires_at`, where
+`policy_id` is the hash of the whole policy (`PolicyConfig::legacy_policy_id`),
+so a grant also fixes the job's rounds and SLA. It is a
 signature, not a bearer token, because staged messages are readable by every
 producer: a stolen grant only runs the job it names, before it expires.
 

@@ -888,14 +888,22 @@ fn launch_thread_job(
     );
     app.status_message = Some((format!("Submitting to {orchestrator}…"), StatusLevel::Info));
 
-    let local = app.config.policies.get(&label).cloned();
+    let base_dir = app.config_path.parent().unwrap_or(Path::new("."));
+    let local = app
+        .config
+        .policies
+        .get(&label)
+        .map(|p| p.resolve(&label, base_dir));
     match local {
-        Some(mut pc) => {
-            if let Some(custom) = effort_override {
-                pc.effort = custom.clamp(0.0, 1.0);
-            }
-            match build_request(&room_id, &pc, task) {
-                Ok(mut req) => {
+        Some(resolved) => {
+            let built = resolved.map_err(|e| e.to_string()).and_then(|mut pc| {
+                if let Some(custom) = effort_override {
+                    pc.defaults.effort = custom.clamp(0.0, 1.0);
+                }
+                build_request(&room_id, &pc, task).map(|req| (pc, req))
+            });
+            match built {
+                Ok((pc, mut req)) => {
                     // The room id is per-thread, but the session key is the
                     // per-branch conversation_id so forks don't share a session.
                     if let Some(cid) = conversation_id {
@@ -907,7 +915,7 @@ fn launch_thread_job(
                     if let Some(pid) = parent_job_id {
                         req.parent_job_id = Some(pid.to_string());
                     }
-                    if pc.roles.is_some() {
+                    if pc.council.roles.is_some() {
                         tui_client.push_policy_and_submit(
                             remote,
                             label,
@@ -1228,8 +1236,15 @@ fn handle_action(
                 }
             };
             let policy_name = &room_config.policy;
+            let base_dir = app.config_path.parent().unwrap_or(Path::new("."));
             let mut policy_config = match app.config.policies.get(policy_name) {
-                Some(p) => p.clone(),
+                Some(p) => match p.resolve(policy_name, base_dir) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        app.status_message = Some((e.to_string(), StatusLevel::Error));
+                        return;
+                    }
+                },
                 None => {
                     app.status_message = Some((
                         format!("Policy '{policy_name}' not found in config"),
@@ -1245,7 +1260,7 @@ fn handle_action(
             // band (`[0.0, 1.0]`) — the request validation rejects
             // anything else.
             if let Some(custom) = effort_override {
-                policy_config.effort = custom.clamp(0.0, 1.0);
+                policy_config.defaults.effort = custom.clamp(0.0, 1.0);
             }
 
             // Build the deliberation request
@@ -1274,7 +1289,7 @@ fn handle_action(
             ));
 
             // Role-based policies need push_policy before submit
-            if policy_config.roles.is_some() {
+            if policy_config.council.roles.is_some() {
                 tui_client.push_policy_and_submit(
                     remote,
                     policy_name.clone(),
@@ -1351,15 +1366,16 @@ mod tests {
         policies.insert(
             "review".into(),
             PolicyConfig {
-                variables: None,
-                agents: Some(vec!["agent-a".into(), "agent-b".into()]),
-                roles: None,
-                max_rounds: 3,
-                effort: 0.85,
-                sla: None,
-                capabilities: None,
-                tags: None,
-                mode: Default::default(),
+                council: crate::scheduling::PolicyCouncil {
+                    agents: Some(vec!["agent-a".into(), "agent-b".into()]),
+                    ..Default::default()
+                },
+                defaults: crate::scheduling::JobDefaults {
+                    max_rounds: 3,
+                    effort: 0.85,
+                    ..Default::default()
+                },
+                ..Default::default()
             },
         );
         let mut rooms = HashMap::new();
@@ -1901,6 +1917,53 @@ mod tests {
             map.contains_key("job-1"),
             "non-terminal must not touch the map"
         );
+    }
+
+    #[test]
+    fn launches_report_an_unreadable_role_context_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app_with_room();
+        let config_path = dir.path().join("nsed.yaml");
+        app.config_path = config_path.clone();
+        let policy = app.config.policies.get_mut("review").unwrap();
+        policy.council.agents = None;
+        policy.council.roles = Some(vec![crate::cli::workspace::RoleConfig {
+            role: "reviewer".into(),
+            count: 2,
+            capabilities: vec!["*".into()],
+            context: Some(vec![crate::cli::workspace::ContextRef {
+                name: "rules".into(),
+                path: "missing-rules.md".into(),
+            }]),
+            ..Default::default()
+        }]);
+
+        for (room, thread_id) in [(Some("test-room"), None), (None, Some("thread-1"))] {
+            let (data_tx, _) = mpsc::unbounded_channel();
+            let (client_tx, _) = mpsc::unbounded_channel();
+            let mut client = TuiClient::new(client_tx);
+            handle_action(
+                &mut app,
+                &mut client,
+                &data_tx,
+                &ViewAction::LaunchJob {
+                    orchestrator: "prod".into(),
+                    task: "review".into(),
+                    room: room.map(String::from),
+                    policy: None,
+                    effort_override: None,
+                    thread_id: thread_id.map(String::from),
+                    conversation_id: None,
+                    new_turn: None,
+                    parent_job_id: None,
+                },
+                &config_path,
+            );
+            let (msg, level) = app.status_message.take().unwrap();
+            assert_eq!(level, StatusLevel::Error);
+            assert!(msg.contains("missing-rules.md"), "{msg}");
+            assert_eq!(app.pending_thread_launch, None);
+        }
     }
 
     #[test]

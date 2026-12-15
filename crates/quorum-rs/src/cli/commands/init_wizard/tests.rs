@@ -45,15 +45,16 @@ fn remote_orch(address: &str, token: &str) -> OrchestratorConfig {
 
 fn static_policy(agents: &[&str]) -> PolicyConfig {
     PolicyConfig {
-        variables: None,
-        agents: Some(agents.iter().map(|s| s.to_string()).collect()),
-        roles: None,
-        max_rounds: 2,
-        effort: 0.85,
-        sla: None,
-        capabilities: None,
-        tags: None,
-        mode: Default::default(),
+        council: crate::scheduling::PolicyCouncil {
+            agents: Some(agents.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        },
+        defaults: crate::scheduling::JobDefaults {
+            max_rounds: 2,
+            effort: 0.85,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -166,7 +167,7 @@ fn build_config_validates_ok() {
 #[test]
 fn build_config_with_sla() {
     let mut policy = static_policy(&["a", "b"]);
-    policy.sla = Some(PolicySla {
+    policy.defaults.sla = Some(PolicySla {
         job_timeout_secs: 600,
         response_sla_secs: None,
         max_tokens: None,
@@ -181,14 +182,14 @@ fn build_config_with_sla() {
     );
 
     let p = config.policies.get("review").unwrap();
-    assert!(p.sla.is_some());
-    assert_eq!(p.sla.as_ref().unwrap().job_timeout_secs, 600);
+    assert!(p.defaults.sla.is_some());
+    assert_eq!(p.defaults.sla.as_ref().unwrap().job_timeout_secs, 600);
 }
 
 #[test]
 fn build_config_with_full_sla() {
     let mut policy = static_policy(&["a", "b"]);
-    policy.sla = Some(PolicySla {
+    policy.defaults.sla = Some(PolicySla {
         job_timeout_secs: 600,
         response_sla_secs: Some(120),
         max_tokens: Some(4096),
@@ -202,7 +203,14 @@ fn build_config_with_full_sla() {
         "main",
     );
 
-    let sla = config.policies.get("review").unwrap().sla.as_ref().unwrap();
+    let sla = config
+        .policies
+        .get("review")
+        .unwrap()
+        .defaults
+        .sla
+        .as_ref()
+        .unwrap();
     assert_eq!(sla.job_timeout_secs, 600);
     assert_eq!(sla.response_sla_secs, Some(120));
     assert_eq!(sla.max_tokens, Some(4096));
@@ -503,15 +511,16 @@ fn build_config_embedded_orchestrator() {
         },
         "dev-policy",
         PolicyConfig {
-            variables: None,
-            agents: Some(vec!["a".into(), "b".into()]),
-            roles: None,
-            max_rounds: 1,
-            effort: 0.7,
-            sla: None,
-            capabilities: None,
-            tags: None,
-            mode: Default::default(),
+            council: crate::scheduling::PolicyCouncil {
+                agents: Some(vec!["a".into(), "b".into()]),
+                ..Default::default()
+            },
+            defaults: crate::scheduling::JobDefaults {
+                max_rounds: 1,
+                effort: 0.7,
+                ..Default::default()
+            },
+            ..Default::default()
         },
         "dev",
     );
@@ -565,8 +574,8 @@ fn render_default_orchestrator_config_custom_ports() {
 #[test]
 fn build_config_with_capabilities_and_tags() {
     let mut policy = static_policy(&["a", "b"]);
-    policy.capabilities = Some(vec!["lang:rust".into(), "security:*".into()]);
-    policy.tags = Some(vec!["domain:security".into(), "public".into()]);
+    policy.council.capabilities = Some(vec!["lang:rust".into(), "security:*".into()]);
+    policy.listing.tags = Some(vec!["domain:security".into(), "public".into()]);
 
     let config = simple_config(
         "remote",
@@ -578,18 +587,21 @@ fn build_config_with_capabilities_and_tags() {
 
     let p = config.policies.get("review").unwrap();
     assert_eq!(
-        p.capabilities.as_ref().unwrap(),
+        p.council.capabilities.as_ref().unwrap(),
         &["lang:rust", "security:*"]
     );
-    assert_eq!(p.tags.as_ref().unwrap(), &["domain:security", "public"]);
+    assert_eq!(
+        p.listing.tags.as_ref().unwrap(),
+        &["domain:security", "public"]
+    );
     assert!(config.validate().is_ok());
 }
 
 #[test]
 fn render_yaml_includes_capabilities_and_tags() {
     let mut policy = static_policy(&["a", "b"]);
-    policy.capabilities = Some(vec!["lang:rust".into()]);
-    policy.tags = Some(vec!["public".into()]);
+    policy.council.capabilities = Some(vec!["lang:rust".into()]);
+    policy.listing.tags = Some(vec!["public".into()]);
 
     let config = simple_config(
         "remote",
@@ -609,32 +621,29 @@ fn render_yaml_includes_capabilities_and_tags() {
 #[test]
 fn build_config_role_based_policy() {
     let policy = PolicyConfig {
-        variables: None,
-        agents: None,
-        roles: Some(vec![
-            RoleConfig {
-                role: "analyst".into(),
-                count: 1,
-                capabilities: vec!["reasoning".into()],
-                context: None,
-                pinned_agents: None,
-                moderator: false,
-            },
-            RoleConfig {
-                role: "reviewer".into(),
-                count: 1,
-                capabilities: vec!["*".into()],
-                context: None,
-                pinned_agents: None,
-                moderator: false,
-            },
-        ]),
-        max_rounds: 3,
-        effort: 0.85,
-        sla: None,
-        capabilities: None,
-        tags: None,
-        mode: Default::default(),
+        council: crate::scheduling::PolicyCouncil {
+            roles: Some(vec![
+                RoleConfig {
+                    role: "analyst".into(),
+                    count: 1,
+                    capabilities: vec!["reasoning".into()],
+                    ..Default::default()
+                },
+                RoleConfig {
+                    role: "reviewer".into(),
+                    count: 1,
+                    capabilities: vec!["*".into()],
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+        defaults: crate::scheduling::JobDefaults {
+            max_rounds: 3,
+            effort: 0.85,
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
     let config = simple_config(
@@ -650,29 +659,28 @@ fn build_config_role_based_policy() {
         "role-based config should pass validation"
     );
     let p = config.policies.get("review").unwrap();
-    assert!(p.agents.is_none());
-    assert_eq!(p.roles.as_ref().unwrap().len(), 2);
+    assert!(p.council.agents.is_none());
+    assert_eq!(p.council.roles.as_ref().unwrap().len(), 2);
 }
 
 #[test]
 fn build_config_role_based_validates_min_agents() {
     let policy = PolicyConfig {
-        variables: None,
-        agents: None,
-        roles: Some(vec![RoleConfig {
-            role: "solo".into(),
-            count: 1,
-            capabilities: vec!["*".into()],
-            context: None,
-            pinned_agents: None,
-            moderator: false,
-        }]),
-        max_rounds: 3,
-        effort: 0.85,
-        sla: None,
-        capabilities: None,
-        tags: None,
-        mode: Default::default(),
+        council: crate::scheduling::PolicyCouncil {
+            roles: Some(vec![RoleConfig {
+                role: "solo".into(),
+                count: 1,
+                capabilities: vec!["*".into()],
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        defaults: crate::scheduling::JobDefaults {
+            max_rounds: 3,
+            effort: 0.85,
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
     let config = simple_config(
@@ -692,44 +700,43 @@ fn build_config_role_based_validates_min_agents() {
 #[test]
 fn build_config_role_with_context() {
     let policy = PolicyConfig {
-        variables: None,
-        agents: None,
-        roles: Some(vec![
-            RoleConfig {
-                role: "analyst".into(),
-                count: 1,
-                capabilities: vec!["reasoning".into()],
-                context: Some(vec![ContextRef {
-                    name: "spec".into(),
-                    path: "docs/spec.md".into(),
-                }]),
-                pinned_agents: None,
-                moderator: false,
-            },
-            RoleConfig {
-                role: "coder".into(),
-                count: 1,
-                capabilities: vec!["lang:rust".into()],
-                context: Some(vec![
-                    ContextRef {
-                        name: "src".into(),
-                        path: "src/main.rs".into(),
-                    },
-                    ContextRef {
-                        name: "tests".into(),
-                        path: "tests/".into(),
-                    },
-                ]),
-                pinned_agents: None,
-                moderator: false,
-            },
-        ]),
-        max_rounds: 2,
-        effort: 0.8,
-        sla: None,
-        capabilities: None,
-        tags: None,
-        mode: Default::default(),
+        council: crate::scheduling::PolicyCouncil {
+            roles: Some(vec![
+                RoleConfig {
+                    role: "analyst".into(),
+                    count: 1,
+                    capabilities: vec!["reasoning".into()],
+                    context: Some(vec![ContextRef {
+                        name: "spec".into(),
+                        path: "docs/spec.md".into(),
+                    }]),
+                    ..Default::default()
+                },
+                RoleConfig {
+                    role: "coder".into(),
+                    count: 1,
+                    capabilities: vec!["lang:rust".into()],
+                    context: Some(vec![
+                        ContextRef {
+                            name: "src".into(),
+                            path: "src/main.rs".into(),
+                        },
+                        ContextRef {
+                            name: "tests".into(),
+                            path: "tests/".into(),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+        defaults: crate::scheduling::JobDefaults {
+            max_rounds: 2,
+            effort: 0.8,
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
     let config = simple_config(
@@ -748,6 +755,7 @@ fn build_config_role_with_context() {
         .policies
         .get("review")
         .unwrap()
+        .council
         .roles
         .as_ref()
         .unwrap();

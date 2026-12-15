@@ -624,7 +624,7 @@ pub async fn run(output_path: &Path) -> ExitCode {
             };
 
             if let Some(policy) = policies.get_mut(policy_name) {
-                policy.agents = Some(agents);
+                policy.council.agents = Some(agents);
             }
         }
     }
@@ -1365,15 +1365,21 @@ fn wizard_policy() -> Result<Option<(PolicyConfig, bool)>, String> {
         // Placeholder — agents assigned in step 4.
         Ok(Some((
             PolicyConfig {
-                variables: None,
-                agents: Some(vec!["__placeholder__".into(), "__placeholder__".into()]),
-                roles: None,
-                max_rounds: rounds,
-                effort,
-                sla,
-                capabilities,
-                tags,
-                mode: Default::default(),
+                council: crate::scheduling::PolicyCouncil {
+                    agents: Some(vec!["__placeholder__".into(), "__placeholder__".into()]),
+                    capabilities,
+                    ..Default::default()
+                },
+                defaults: crate::scheduling::JobDefaults {
+                    max_rounds: rounds,
+                    effort,
+                    sla,
+                    ..Default::default()
+                },
+                listing: crate::scheduling::PolicyListing {
+                    tags,
+                    ..Default::default()
+                },
             },
             true,
         )))
@@ -1389,15 +1395,21 @@ fn wizard_policy() -> Result<Option<(PolicyConfig, bool)>, String> {
 
         Ok(Some((
             PolicyConfig {
-                variables: None,
-                agents: None,
-                roles: Some(roles),
-                max_rounds: rounds,
-                effort,
-                sla,
-                capabilities,
-                tags,
-                mode: Default::default(),
+                council: crate::scheduling::PolicyCouncil {
+                    roles: Some(roles),
+                    capabilities,
+                    ..Default::default()
+                },
+                defaults: crate::scheduling::JobDefaults {
+                    max_rounds: rounds,
+                    effort,
+                    sla,
+                    ..Default::default()
+                },
+                listing: crate::scheduling::PolicyListing {
+                    tags,
+                    ..Default::default()
+                },
             },
             false,
         )))
@@ -1917,8 +1929,7 @@ fn wizard_roles() -> Result<Option<Vec<RoleConfig>>, String> {
             count,
             capabilities,
             context,
-            pinned_agents: None,
-            moderator: false,
+            ..Default::default()
         });
     }
 
