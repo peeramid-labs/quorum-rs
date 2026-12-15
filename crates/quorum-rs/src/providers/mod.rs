@@ -27,7 +27,7 @@
 //! ```
 //!
 //! The built-in factories (`exec`, `mcp`, `claude`, `openai`,
-//! `ollama`, `simulated`) preserve the exact behaviour of the old
+//! `ollama`, `simulated`, `stub`) preserve the exact behaviour of the old
 //! hard-coded dispatch, including the "skip this agent cleanly
 //! (`Ok(None)`)" semantics when a config section is missing.
 
@@ -182,7 +182,7 @@ impl ProviderRegistry {
     }
 
     /// A registry preloaded with every built-in provider: `exec`,
-    /// `mcp`, `claude`, `openai`, `ollama`, `simulated`.
+    /// `mcp`, `claude`, `openai`, `ollama`, `simulated`, `stub`.
     pub fn with_builtins() -> Self {
         let mut registry = Self::empty();
         registry.register(Arc::new(builtins::ExecFactory));
@@ -201,6 +201,7 @@ impl ProviderRegistry {
             "simulated",
             false,
         )));
+        registry.register(Arc::new(builtins::StubFactory));
         registry
     }
 
@@ -287,15 +288,54 @@ mod tests {
         let registry = ProviderRegistry::with_builtins();
         assert_eq!(
             registry.provider_types(),
-            vec!["claude", "exec", "mcp", "ollama", "openai", "simulated"]
+            vec![
+                "claude",
+                "exec",
+                "mcp",
+                "ollama",
+                "openai",
+                "simulated",
+                "stub"
+            ]
         );
+    }
+
+    /// A `stub` agent has no model: it needs no API key, lists no models
+    /// even when its config names some, and `serve` skips building it.
+    #[tokio::test]
+    async fn stub_is_a_registered_provider_with_no_model() {
+        let registry = ProviderRegistry::with_builtins();
+        let stub = registry.get("stub").expect("stub is registered");
+        assert!(!stub.requires_api_key());
+        assert!(registry.is_local("stub"));
+        let entry = provider("type: stub\nmodels:\n  human: {}\n");
+        assert!(stub.models(&entry).await.unwrap().is_empty());
+
+        let (cfg, entry) = resolve(
+            r#"
+providers:
+  people:
+    type: stub
+    base_url: "http://stub"
+agents:
+  - name: reviewer
+    provider_id: people
+    model_name: human
+"#,
+            "reviewer",
+        );
+        assert!(stub.direct_model(&cfg, &entry).is_none());
+        let built = registry
+            .build_agent("stub", &cfg, &entry)
+            .expect("stub must not error");
+        assert!(built.is_none(), "serve skips a stub agent");
     }
 
     #[test]
     fn is_local_matches_old_dispatch_exemptions() {
         let registry = ProviderRegistry::with_builtins();
         // Local providers (no API key) — exempt from key validation.
-        for local in ["exec", "mcp", "claude", "ollama", "simulated"] {
+        for local in ["exec", "mcp", "claude", "ollama", "simulated", "stub"] {
             assert!(registry.is_local(local), "{local} must be local");
         }
         // Remote — needs a key.
@@ -308,7 +348,7 @@ mod tests {
     fn requires_api_key_only_for_openai() {
         let registry = ProviderRegistry::with_builtins();
         assert!(registry.get("openai").unwrap().requires_api_key());
-        for local in ["exec", "mcp", "claude", "ollama", "simulated"] {
+        for local in ["exec", "mcp", "claude", "ollama", "simulated", "stub"] {
             assert!(!registry.get(local).unwrap().requires_api_key());
         }
     }

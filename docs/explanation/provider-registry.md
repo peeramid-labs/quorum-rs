@@ -64,7 +64,7 @@ An unknown `provider_type` (typo, or a factory nobody registered) is itself an `
 
 ### `requires_api_key` ⇒ `is_local`
 
-`ProviderRegistry::is_local(type)` is `registered && !requires_api_key()`. This is the single source of truth for the placeholder-API-key exemption that used to be a hand-maintained `matches!("exec" | "mcp" | "claude" | …)`. A subprocess provider (`exec`, `mcp`, `claude`), local Ollama, and the simulator are local; `openai` is not.
+`ProviderRegistry::is_local(type)` is `registered && !requires_api_key()`. This is the single source of truth for the placeholder-API-key exemption that used to be a hand-maintained `matches!("exec" | "mcp" | "claude" | …)`. A subprocess provider (`exec`, `mcp`, `claude`), local Ollama, the simulator and `stub` are local; `openai` is not. The types `vllm` and `local` have no factory yet and stay exempt by name in `config.rs`.
 
 ## Built-in factories
 
@@ -78,6 +78,9 @@ An unknown `provider_type` (typo, or a factory nobody registered) is itself an `
 | `openai` | `OpenAiCompatibleFactory` | `ProposerEvaluatorAgent` + `OpenAICompatibleModel` | **yes** |
 | `ollama` | `OpenAiCompatibleFactory` | same | no |
 | `simulated` | `OpenAiCompatibleFactory` | same | no |
+| `stub` | `StubFactory` | none: `serve` skips the agent | no |
+
+A `stub` agent runs with no model: a human-in-the-loop hook middleware answers for it. `StubFactory` builds no agent and logs that it skips one.
 
 The three OpenAI-wire-compatible types share one factory implementation, registered three times with the per-type `requires_api_key` flag. Only `openai` gets the `https://api.openai.com/v1` base-URL default; the others must set `base_url` explicitly (a guard so a typoed `type:` can't leak an API key to api.openai.com).
 
@@ -88,6 +91,7 @@ A CLI tool such as opencode fronts many models, the same as an HTTP gateway such
 | `type` | What `models()` lists |
 |---|---|
 | `exec`, `mcp`, `claude` | the entries of the provider's `models:` block, `Unknown` |
+| `stub` | nothing, whatever the `models:` block names |
 | `openai`, `ollama`, `simulated` | the provider's `/models` catalog (`Available`, with the context window, prices and retirement date the catalog states), with prices from matching `models:` entries where the catalog states none; a configured model missing from the catalog is `Unavailable`. With no endpoint or an unreachable catalog, the `models:` entries, `Unknown` |
 
 The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. It reads prices and retirement dates in the shapes OpenRouter, Requesty and the OpenAI API publish; a catalog in another shape lists ids and context windows only. No built-in knows a region yet.
