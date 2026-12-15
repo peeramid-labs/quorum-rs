@@ -67,6 +67,34 @@ impl ProviderFactory for ExecFactory {
     }
 }
 
+/// `stub` — an agent with no model, answered by a human-in-the-loop hook
+/// middleware. It needs no API key, lists no models and builds no agent,
+/// so `serve` skips it.
+pub struct StubFactory; // slop:allow naming_slop: named after the `stub` provider type
+
+#[async_trait::async_trait]
+impl ProviderFactory for StubFactory {
+    fn provider_type(&self) -> &str {
+        "stub"
+    }
+
+    async fn models(&self, _provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
+        Ok(Vec::new())
+    }
+
+    fn build_agent(
+        &self,
+        agent_config: &AgentConfig,
+        _provider: &ProviderEntry,
+    ) -> Result<Option<Arc<dyn NsedAgent>>> {
+        info!(
+            agent = %agent_config.name,
+            "provider_type=stub has no model to run — skipping"
+        );
+        Ok(None)
+    }
+}
+
 /// `mcp` — external subprocess speaking Model Context Protocol.
 pub struct McpFactory;
 
