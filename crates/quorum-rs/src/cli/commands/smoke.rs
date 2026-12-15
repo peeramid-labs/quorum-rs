@@ -30,10 +30,9 @@ use crate::agents::config::AgentConfig;
 use crate::agents::{AgentContext, CandidateProposal, DeliberationPhase, NsedAgent, Proposal};
 use crate::config::{ProviderEntry, load_agent_from_config_with_registry};
 use crate::llms::error::LlmError;
-use crate::llms::openai_compatible::OpenAICompatibleModel;
-use crate::llms::simulated::SimulatedModel;
 use crate::llms::{AiModel, RequestConfig};
-use crate::providers::ProviderRegistry;
+use crate::providers::builtins::OpenAiCompatibleFactory;
+use crate::providers::{ProviderFactory, ProviderRegistry};
 
 /// Samples per direct stage (chat, tool-calling).
 const SMOKE_SAMPLES: u32 = 10;
@@ -332,24 +331,16 @@ fn tool_request() -> RequestConfig {
 /// Build a directly-callable model for the agent's provider, or `None` for
 /// subprocess providers (`exec`/`claude`/`mcp`) and misconfigured openai-types
 /// with no base_url. Mirrors `providers::builtins` base-url resolution.
-fn build_model(agent: &AgentConfig, provider: &ProviderEntry) -> Option<Box<dyn AiModel>> {
-    match provider.provider_type.as_str() {
-        "simulated" => Some(Box::new(SimulatedModel::new(
-            agent.model_name.clone(),
-            provider.latency_ms,
-        ))),
-        "exec" | "claude" | "mcp" => None,
-        _ => {
-            let base_url = crate::providers::builtins::resolve_openai_base_url(
-                &provider.provider_type,
-                &provider.base_url,
-            )?;
-            Some(Box::new(OpenAICompatibleModel::new(
-                base_url,
-                provider.api_key.clone(),
-                provider.engine.clone(),
-            )))
-        }
+fn build_model(
+    registry: &ProviderRegistry,
+    agent: &AgentConfig,
+    provider: &ProviderEntry,
+) -> Option<Box<dyn AiModel>> {
+    match registry.get(&provider.provider_type) {
+        Some(factory) => factory.direct_model(agent, provider),
+        // An unregistered type with a base URL is called as an OpenAI-compatible endpoint.
+        None => OpenAiCompatibleFactory::new(provider.provider_type.clone(), true)
+            .direct_model(agent, provider),
     }
 }
 
@@ -691,7 +682,7 @@ pub async fn run(
     let mut all_ok = true;
 
     // ── Stages 1-2: direct model calls (built from the agent's provider) ──
-    match build_model(&agent_config, &provider) {
+    match build_model(&registry, &agent_config, &provider) {
         Some(model) => {
             let chat = run_direct_stage(
                 &*model,
@@ -963,12 +954,26 @@ mod tests {
         };
         for t in ["exec", "claude", "mcp"] {
             assert!(
-                build_model(&agent, &provider(t)).is_none(),
+                build_model(&ProviderRegistry::with_builtins(), &agent, &provider(t)).is_none(),
                 "{t} must have no direct model"
             );
         }
-        assert!(build_model(&agent, &provider("openai")).is_some());
-        assert!(build_model(&agent, &provider("simulated")).is_some());
+        assert!(
+            build_model(
+                &ProviderRegistry::with_builtins(),
+                &agent,
+                &provider("openai")
+            )
+            .is_some()
+        );
+        assert!(
+            build_model(
+                &ProviderRegistry::with_builtins(),
+                &agent,
+                &provider("simulated")
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -978,7 +983,73 @@ mod tests {
             ..Default::default()
         };
         // Non-openai type with no base_url → no model (won't leak the key to OpenAI).
-        assert!(build_model(&agent, &provider("groq")).is_none());
+        assert!(
+            build_model(
+                &ProviderRegistry::with_builtins(),
+                &agent,
+                &provider("groq")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn build_model_unregistered_type_with_base_url_is_openai_compatible() {
+        let agent = AgentConfig {
+            model_name: "m".to_string(),
+            ..Default::default()
+        };
+        let mut vllm = provider("vllm");
+        vllm.base_url = "http://gpu-box:8000/v1".to_string();
+        assert!(build_model(&ProviderRegistry::with_builtins(), &agent, &vllm).is_some());
+    }
+
+    #[test]
+    fn build_model_asks_a_registered_integration() {
+        struct Subprocess;
+        #[async_trait::async_trait]
+        impl ProviderFactory for Subprocess {
+            fn provider_type(&self) -> &str {
+                "vllm"
+            }
+            fn build_agent(
+                &self,
+                _agent_config: &AgentConfig,
+                _provider: &ProviderEntry,
+            ) -> anyhow::Result<Option<std::sync::Arc<dyn NsedAgent>>> {
+                Ok(None)
+            }
+        }
+        let agent = AgentConfig {
+            model_name: "m".to_string(),
+            ..Default::default()
+        };
+        let mut vllm = provider("vllm");
+        vllm.base_url = "http://gpu-box:8000/v1".to_string();
+        let mut registry = ProviderRegistry::with_builtins();
+        registry.register(std::sync::Arc::new(Subprocess));
+        assert!(
+            build_model(&registry, &agent, &vllm).is_none(),
+            "the registered integration has no direct model, so smoke builds none"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_model_simulated_runs_in_process_without_base_url() {
+        let agent = AgentConfig {
+            model_name: "sim-model".to_string(),
+            ..Default::default()
+        };
+        let model = build_model(
+            &ProviderRegistry::with_builtins(),
+            &agent,
+            &provider("simulated"),
+        )
+        .expect("simulated has a model");
+        model
+            .chat_completion(&agent, chat_request())
+            .await
+            .expect("the simulated model answers with no endpoint");
     }
 
     #[test]
@@ -1006,6 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn nsed_stage_runs_against_simulated_agent() {
         use crate::agents::ProposerEvaluatorAgent;
+        use crate::llms::simulated::SimulatedModel;
         use crate::prompts::defaults::DefaultPromptSet;
 
         let agent_config = AgentConfig {
