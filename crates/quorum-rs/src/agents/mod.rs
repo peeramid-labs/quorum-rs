@@ -1298,6 +1298,10 @@ pub struct AgentHeartbeat {
     /// Signing schemes this agent supports (placeholder for #115).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_schemes: Vec<String>,
+    /// `Some(true)` when the agent's provider is the simulated one, which
+    /// answers by script without calling a model. Absent on older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated: Option<bool>,
 }
 
 /// Ping message published by the orchestrator so agents can verify it is alive.
@@ -1478,6 +1482,22 @@ mod tests {
         assert!(bare.get("agent_pubkey").is_none());
         let back: AgentHeartbeat = serde_json::from_value(bare).unwrap();
         assert!(back.agent_pubkey.is_none());
+    }
+
+    #[test]
+    fn a_simulated_agent_says_so_and_an_older_heartbeat_reads_as_unknown() {
+        let json = serde_json::to_string(&AgentHeartbeat {
+            simulated: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let back: AgentHeartbeat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.simulated, Some(true));
+
+        let bare = serde_json::to_value(AgentHeartbeat::default()).unwrap();
+        assert!(bare.get("simulated").is_none());
+        let back: AgentHeartbeat = serde_json::from_value(bare).unwrap();
+        assert_eq!(back.simulated, None);
     }
 
     #[test]
@@ -3151,6 +3171,7 @@ mod tests {
             signing_schemes: vec!["eip712".to_string()],
             model_down: true,
             health: compute_agent_health(true, false),
+            simulated: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         let deserialized: AgentHeartbeat = serde_json::from_str(&json).unwrap();
