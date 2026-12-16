@@ -11,7 +11,8 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use super::{Availability, ModelAvailability, ModelOffer, ProviderFactory, configured_models};
-use crate::agents::config::{AgentConfig, ClaudeProviderConfig};
+use crate::agents::codex_agent::{CodexAgent, CodexInstall, MIN_CODEX_VERSION, probe};
+use crate::agents::config::{AgentConfig, ClaudeProviderConfig, CodexProviderConfig};
 use crate::agents::exec_agent::ExecAgent;
 use crate::agents::mcp_agent::{ClaudeAgent, McpAgent};
 use crate::agents::{NsedAgent, ProposerEvaluatorAgent};
@@ -141,7 +142,7 @@ fn model_field_conflict<'a>(
 /// `claude` — Claude Code CLI subprocess.
 ///
 /// Config resolution — also the reference for the generic
-/// `provider_config` channel a third-party `codex` factory uses:
+/// `provider_config` channel a third-party factory uses:
 ///
 /// 1. the typed `claude:` section, if present (wins);
 /// 2. else [`AgentConfig::provider_config`] deserialized into
@@ -187,6 +188,58 @@ impl ProviderFactory for ClaudeFactory {
         Ok(Some(Arc::new(ClaudeAgent::new(
             agent_config.clone(),
             claude_cfg,
+            Arc::new(DefaultPromptSet::new()),
+        ))))
+    }
+}
+
+/// `codex` — Codex CLI subprocess (`codex exec`) with the deliberation tools
+/// over MCP. Its options come from the agent's `provider_config`, read as
+/// [`CodexProviderConfig`]; an empty map works. Building the agent checks
+/// once that the program exists, is at least [`MIN_CODEX_VERSION`] and has
+/// a sign-in.
+pub struct CodexFactory; // slop:allow naming_slop: named after the `codex` provider type
+
+impl ProviderFactory for CodexFactory {
+    fn provider_type(&self) -> &str {
+        "codex"
+    }
+
+    fn build_agent(
+        &self,
+        agent_config: &AgentConfig,
+        _provider: &ProviderEntry,
+    ) -> Result<Option<Arc<dyn NsedAgent>>> {
+        let name = &agent_config.name;
+        let codex_cfg: CodexProviderConfig = agent_config.provider_config_as().map_err(|e| {
+            anyhow::anyhow!("codex agent '{name}': failed to parse `provider_config`: {e}")
+        })?;
+        let binary = CodexAgent::binary(&codex_cfg);
+        match probe(&binary, &codex_cfg.env) {
+            CodexInstall::Missing => anyhow::bail!(
+                "codex agent '{name}': the Codex CLI was not found at `{}`. Install it with \
+                 `npm install -g @openai/codex`, or set `provider_config.binary`",
+                binary.display()
+            ),
+            CodexInstall::TooOld { version } => anyhow::bail!(
+                "codex agent '{name}': Codex CLI {version} is older than {MIN_CODEX_VERSION}, \
+                 the lowest supported version. Update it with `npm install -g @openai/codex`"
+            ),
+            CodexInstall::Ready { version, signed_in } => {
+                if !signed_in {
+                    warn!(
+                        agent = %name,
+                        %version,
+                        "Codex is not signed in on this machine: run `codex login` (ChatGPT plan) \
+                         or `codex login --with-api-key` (API key) before sending it work"
+                    );
+                }
+                info!(agent = %name, %version, signed_in, "Codex CLI ready");
+            }
+        }
+        Ok(Some(Arc::new(CodexAgent::new(
+            agent_config.clone(),
+            codex_cfg,
             Arc::new(DefaultPromptSet::new()),
         ))))
     }
@@ -839,7 +892,7 @@ agents:
 
     /// The built-in `claude` provider sources its typed config from the
     /// generic `provider_config` map (no `claude:` section) — the same
-    /// pattern a third-party `codex` factory uses.
+    /// pattern the `codex` factory uses.
     #[test]
     fn claude_builds_from_provider_config() {
         let (cfg, provider) = resolve(
@@ -916,6 +969,89 @@ agents:
             "claude-agent",
         );
         let err = ClaudeFactory.build_agent(&cfg, &provider).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to parse `provider_config`"),
+            "got: {err}"
+        );
+    }
+
+    /// A `codex` stand-in that answers `--version` with `version`.
+    fn fake_codex(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("codex");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\n[ \"$1\" = --version ] && echo \"codex-cli {version}\"\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn codex_agent_yaml(provider_config: &str) -> String {
+        format!(
+            r#"
+providers:
+  codex_cli:
+    type: codex
+agents:
+  - name: codex-agent
+    provider_id: codex_cli
+    model_name: custom
+    provider_config:
+{provider_config}
+"#
+        )
+    }
+
+    #[test]
+    fn codex_builds_from_provider_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_codex(dir.path(), MIN_CODEX_VERSION);
+        let (cfg, provider) = resolve(
+            &codex_agent_yaml(&format!("      binary: \"{}\"", bin.display())),
+            "codex-agent",
+        );
+        let agent = CodexFactory
+            .build_agent(&cfg, &provider)
+            .unwrap()
+            .expect("codex must build when the program is there");
+        assert_eq!(agent.name(), "codex-agent");
+    }
+
+    #[test]
+    fn codex_without_the_program_says_how_to_install_it() {
+        let (cfg, provider) = resolve(
+            &codex_agent_yaml("      binary: \"/nonexistent/codex\""),
+            "codex-agent",
+        );
+        let err = CodexFactory.build_agent(&cfg, &provider).unwrap_err();
+        assert!(
+            err.to_string().contains("npm install -g @openai/codex"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn codex_below_the_lowest_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_codex(dir.path(), "0.1.0");
+        let (cfg, provider) = resolve(
+            &codex_agent_yaml(&format!("      binary: \"{}\"", bin.display())),
+            "codex-agent",
+        );
+        let err = CodexFactory.build_agent(&cfg, &provider).unwrap_err();
+        assert!(err.to_string().contains(MIN_CODEX_VERSION), "got: {err}");
+    }
+
+    #[test]
+    fn codex_bad_provider_config_errors() {
+        let (cfg, provider) = resolve(
+            &codex_agent_yaml("      timeout_secs: \"not-a-number\""),
+            "codex-agent",
+        );
+        let err = CodexFactory.build_agent(&cfg, &provider).unwrap_err();
         assert!(
             err.to_string()
                 .contains("failed to parse `provider_config`"),

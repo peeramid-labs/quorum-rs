@@ -1,7 +1,6 @@
 //! End-to-end for the **third-party custom-provider path**.
 //!
-//! This is the reference a `codex` (or any external CLI-agent) provider
-//! crate follows — it exercises the exact loop such a crate uses, with no
+//! This is the reference an external CLI-agent provider crate follows — it exercises the exact loop such a crate uses, with no
 //! SDK changes:
 //!
 //! 1. read bespoke config from the generic `provider_config` map via

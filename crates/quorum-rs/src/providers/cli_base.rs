@@ -71,6 +71,74 @@ pub fn spawn_child(
         .with_context(|| format!("{kind} agent '{agent_name}': failed to spawn {command:?}"))
 }
 
+/// Make the command's process the leader of a new process group, so
+/// [`ProcessGroup`] can end it together with every process it starts.
+pub(crate) fn own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// The process group of a child started with [`own_process_group`].
+/// Dropping it sends `SIGKILL` to the whole group, so a timeout, a cancelled
+/// job or a finished phase leaves none of the child's processes running.
+#[derive(Debug)]
+pub(crate) struct ProcessGroup {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroup {
+    /// The group led by `child`; empty when the child has already exited.
+    pub(crate) fn of(child: &Child) -> Self {
+        Self {
+            pgid: child.id().and_then(|id| i32::try_from(id).ok()),
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: killpg only sends a signal; ESRCH (group gone) is ignored.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Mask credentials in text a CLI printed before it is logged or returned:
+/// API keys, bearer tokens, JWTs, `*_token` / `api_key` / `password` values
+/// and the user-info part of URLs.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    use std::sync::LazyLock;
+    static PATTERNS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+", "Bearer [redacted]"),
+            (
+                r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+",
+                "[redacted]",
+            ),
+            (r"\b(sk|rk|pk)-[A-Za-z0-9_\-]{8,}", "[redacted]"),
+            (
+                r#"(?i)("?(?:access_token|refresh_token|id_token|api_key|apikey|password|secret)"?\s*[:=]\s*"?)[^\s",}]+"#,
+                "${1}[redacted]",
+            ),
+            (r"(://)[^/\s:@]+:[^/\s@]+@", "${1}[redacted]@"),
+        ]
+        .into_iter()
+        .filter_map(|(re, rep)| Some((regex::Regex::new(re).ok()?, rep)))
+        .collect()
+    });
+    let mut out = text.to_string();
+    for (re, rep) in PATTERNS.iter() {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +205,80 @@ mod tests {
         let status = child.wait().await.unwrap();
         assert!(status.success());
         assert_eq!(out, "base-extra");
+    }
+
+    /// The pids a `sh` script printed, one per line, parsed.
+    fn read_pids(text: &str) -> Vec<i32> {
+        text.lines().filter_map(|l| l.trim().parse().ok()).collect()
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn ending_the_group_ends_the_grandchildren() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo $!; echo $$; wait"])
+            .stdout(std::process::Stdio::piped());
+        own_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn");
+        let group = ProcessGroup::of(&child);
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let mut buf = vec![0u8; 64];
+        let mut text = String::new();
+        while read_pids(&text).len() < 2 {
+            let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf)
+                .await
+                .unwrap();
+            assert!(n > 0, "script ended before printing its pids");
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        let pids = read_pids(&text);
+        assert!(pids.iter().all(|p| alive(*p)));
+
+        drop(group);
+        let _ = child.wait().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|p| alive(*p)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            pids.iter().all(|p| !alive(*p)),
+            "a process of the group outlived it: {pids:?}"
+        );
+    }
+
+    #[test]
+    fn redaction_masks_keys_tokens_and_url_credentials() {
+        // Assembled from parts: commits refuse a credential-shaped literal.
+        let sample_key = ["sk", "proj", "AbCdEf0123456789xyz"].join("-");
+        let text = "401 Unauthorized: Incorrect API key provided: {key}, \
+            Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl \
+            {\"access_token\":\"at-secret-value\",\"refresh_token\": \"rt-secret\"} \
+            url: https://{}@api.example.test/v1 api_key=plainsecret";
+        let text = text
+            .replace("{}", &["user", "pa55"].join(":"))
+            .replace("{key}", &sample_key);
+        let out = redact_secrets(&text);
+        for secret in [
+            sample_key.as_str(),
+            "eyJhbGciOiJSUzI1NiJ9",
+            "at-secret-value",
+            "rt-secret",
+            "pa55",
+            "plainsecret",
+        ] {
+            assert!(!out.contains(secret), "{secret} survived: {out}");
+        }
+        assert!(out.contains("401 Unauthorized: Incorrect API key provided"));
+        assert!(out.contains("api.example.test/v1"));
+    }
+
+    #[test]
+    fn redaction_keeps_plain_text() {
+        let text = "The model `nope` does not exist or you do not have access to it.";
+        assert_eq!(redact_secrets(text), text);
     }
 }

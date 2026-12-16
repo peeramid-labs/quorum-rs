@@ -246,6 +246,22 @@ Requires `claude` on `$PATH`. The agent invokes the CLI directly
 — no API key in `quorum.yml` because Claude CLI handles its own
 auth.
 
+### Codex CLI as the agent runtime
+
+```yaml
+providers:
+  codex_cli:
+    type: codex
+
+agents:
+  - name: cortex-codex
+    provider_id: codex_cli
+    model_name: custom
+```
+
+Requires `codex` on `$PATH`, signed in with `codex login`. See
+[Run an agent on Codex](run-an-agent-on-codex.md).
+
 ### Python / TypeScript / any-language agent via the exec protocol
 
 ```yaml
@@ -341,7 +357,7 @@ The self-check runs only when the orchestrator is a reachable remote
 |---|---|
 | `no agents to run — fleet config has 0 agents` | `quorum.yml` parsed but no `agents:` section, or `--agent` filter matched nothing. Check `quorum serve --agent ALL --config quorum.yml`. |
 | `no agents successfully started` | Every fleet entry hit a build error. `RUST_LOG=info quorum serve` shows per-agent failures. |
-| `unknown provider_type — skipping` | A `type:` value the dispatcher doesn't know about — likely a typo. Supported types: `openai`, `ollama`, `simulated`, `exec`, `mcp`, `claude`, `stub`. |
+| `unknown provider_type — skipping` | A `type:` value the dispatcher doesn't know about — likely a typo. Supported types: `openai`, `ollama`, `simulated`, `exec`, `mcp`, `claude`, `codex`, `stub`. |
 | `Agent '<name>' failed ... NATS connection error` | NATS creds bad / orchestrator NATS URL wrong. Verify with `nats sub '>' --server <nats-url> --creds ~/.nsed/agent.creds` (needs `nats-cli`). |
 | Worker logs hang / never reconnect after SIGKILL | Use SIGTERM (`Ctrl-C`), not SIGKILL — the cancellation handler only fires on SIGTERM/SIGINT. |
 

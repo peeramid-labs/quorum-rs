@@ -1148,7 +1148,7 @@ impl ClaudeAgent {
     /// was still active and surfaced as task failure → orch's
     /// fabricator fired → run contaminated with empties (issue #402,
     /// 2026-05-09 incident).
-    const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+    pub(super) const MAX_RATE_LIMIT_RETRIES: u32 = 8;
 
     /// Create a new ClaudeAgent with the given prompt set.
     ///
@@ -1282,16 +1282,10 @@ impl ClaudeAgent {
 
             // MCP tool usage — static: names both submit tools; the user message
             // states the current phase's tool.
-            let tool_instructions = "<tool_instructions>\n\
-                 You have access to NSED deliberation tools via MCP.\n\
-                 - Call `nsed_get_context` to retrieve the full deliberation context.\n\
-                 - Submit your result with the tool for the CURRENT phase (named at the top of \
-                 the user message): `nsed_propose` when Proposing, `nsed_evaluate` when Evaluating. \
-                 This is the ONLY way to deliver your output. Do NOT just print text.\n\
-                 - Your response is NOT captured from stdout — only the tool call result counts.\n\
-                 </tool_instructions>"
-                .to_string();
-            command.extend(["--append-system-prompt".into(), tool_instructions]);
+            command.extend([
+                "--append-system-prompt".into(),
+                NSED_TOOL_INSTRUCTIONS.to_string(),
+            ]);
 
             if let Some(ref persona) = self.agent_config.persona {
                 command.extend(["--append-system-prompt".into(), persona.clone()]);
@@ -1358,64 +1352,8 @@ impl ClaudeAgent {
                 .working_dir_override
                 .as_ref()
                 .or(self.claude_config.working_dir.as_ref());
-            let expanded_files: Vec<std::path::PathBuf> = self
-                .claude_config
-                .context_files
-                .iter()
-                .flat_map(|p| {
-                    // Prefer the original path if it resolves on disk — file
-                    // names can legitimately contain ", ". Only fall back to
-                    // splitting on "," / ", " when the original path does not
-                    // exist (including when resolved against working_dir).
-                    let exists_as_is = if p.is_absolute() {
-                        p.exists()
-                    } else if let Some(wd) = effective_wd {
-                        wd.join(p).exists() || p.exists()
-                    } else {
-                        p.exists()
-                    };
-                    if exists_as_is {
-                        vec![p.clone()]
-                    } else {
-                        let s = p.to_string_lossy();
-                        if s.contains(',') {
-                            s.split(',')
-                                .map(|part| std::path::PathBuf::from(part.trim()))
-                                .filter(|pb| !pb.as_os_str().is_empty())
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec![p.clone()]
-                        }
-                    }
-                })
-                .collect();
-
-            for file_path in &expanded_files {
-                let resolved = if file_path.is_absolute() {
-                    file_path.clone()
-                } else if let Some(wd) = effective_wd {
-                    wd.join(file_path)
-                } else {
-                    file_path.clone()
-                };
-                match std::fs::read_to_string(&resolved) {
-                    Ok(contents) => {
-                        let fname = resolved
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| resolved.display().to_string());
-                        let block =
-                            format!("<context_file name=\"{fname}\">\n{contents}\n</context_file>");
-                        command.extend(["--append-system-prompt".into(), block]);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %resolved.display(),
-                            error = %e,
-                            "Failed to read context file, skipping"
-                        );
-                    }
-                }
+            for block in context_file_blocks(&self.claude_config.context_files, effective_wd) {
+                command.extend(["--append-system-prompt".into(), block]);
             }
         }
 
@@ -1503,49 +1441,7 @@ impl ClaudeAgent {
         ctx: &AgentContext,
         phase: ActivePhase,
     ) -> Result<(u16, CancellationToken, oneshot::Receiver<McpResult>)> {
-        let (result_tx, result_rx) = oneshot::channel();
-        let shared = Arc::new(SharedMcpState {
-            context: ctx.clone(),
-            phase,
-            store: ctx.store.clone(),
-            result_tx: Arc::new(Mutex::new(Some(result_tx))),
-            cite_retries: Arc::new(AtomicU32::new(0)),
-        });
-
-        let ct = CancellationToken::new();
-        let config = StreamableHttpServerConfig::default()
-            .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
-            .with_cancellation_token(ct.child_token());
-
-        let service: StreamableHttpService<NsedMcpServer, LocalSessionManager> =
-            StreamableHttpService::new(
-                {
-                    let shared = Arc::clone(&shared);
-                    move || Ok(NsedMcpServer::from_shared(&shared))
-                },
-                Default::default(),
-                config,
-            );
-
-        let router = axum::Router::new().nest_service("/mcp", service);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("binding MCP HTTP server")?;
-        let port = listener
-            .local_addr()
-            .context("getting bound address")?
-            .port();
-
-        tokio::spawn({
-            let ct = ct.clone();
-            async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-                    .await;
-            }
-        });
-
-        Ok((port, ct, result_rx))
+        start_http_mcp_server(ctx, phase).await
     }
 
     /// Compute the deterministic claude-CLI session UUID for the
@@ -1768,7 +1664,7 @@ impl ClaudeAgent {
     /// Deliberately takes NO phase budget — an external reset wait is not the agent's
     /// work time, so it is never shortened to fit the phase SLA (the regression that
     /// made rate-limited jobs give up + complete early instead of waiting for reset).
-    fn rate_limit_sleep(hint: Duration, attempt: u32) -> Duration {
+    pub(super) fn rate_limit_sleep(hint: Duration, attempt: u32) -> Duration {
         if hint.is_zero() {
             Self::rate_limit_backoff(attempt)
         } else {
@@ -2680,6 +2576,247 @@ impl ClaudeAgent {
     }
 }
 
+/// Start the in-process HTTP MCP server with the deliberation tools on a
+/// random loopback port.
+///
+/// Returns the bound port, a cancellation token for shutdown, and a
+/// receiver for the terminal tool result.
+pub(super) async fn start_http_mcp_server(
+    ctx: &AgentContext,
+    phase: ActivePhase,
+) -> Result<(u16, CancellationToken, oneshot::Receiver<McpResult>)> {
+    let (result_tx, result_rx) = oneshot::channel();
+    let shared = Arc::new(SharedMcpState {
+        context: ctx.clone(),
+        phase,
+        store: ctx.store.clone(),
+        result_tx: Arc::new(Mutex::new(Some(result_tx))),
+        cite_retries: Arc::new(AtomicU32::new(0)),
+    });
+
+    let ct = CancellationToken::new();
+    let config = StreamableHttpServerConfig::default()
+        .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
+        .with_cancellation_token(ct.child_token());
+
+    let service: StreamableHttpService<NsedMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            {
+                let shared = Arc::clone(&shared);
+                move || Ok(NsedMcpServer::from_shared(&shared))
+            },
+            Default::default(),
+            config,
+        );
+
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding MCP HTTP server")?;
+    let port = listener
+        .local_addr()
+        .context("getting bound address")?
+        .port();
+
+    tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+
+    Ok((port, ct, result_rx))
+}
+
+pub(super) fn proposer_prompts(
+    prompt_set: &dyn crate::prompts::PromptSet,
+    context: &AgentContext,
+) -> (String, String) {
+    // Delta prompt for resumed sessions (omits task + general instructions).
+    // On a resumed thread turn the prior turns already live in the session, so
+    // the round-1 fallback carries only `new_turn` — not the whole flattened
+    // history. Fresh sessions use the full prompt below.
+    let delta_task = context.delta_task();
+    let prompt = prompt_set.get_proposer_delta_prompt(
+        delta_task,
+        context.previous_round_matrix.clone(),
+        context.previous_own_proposal.as_ref(),
+        context.previous_own_score,
+        context.previous_critiques.clone(),
+        &context.user_injections,
+        context.structured_feedback.as_ref(),
+    );
+
+    // Full prompt for session fallback (includes everything)
+    let full_prompt = prompt_set.get_proposer_prompt(
+        &context.task_description,
+        context.previous_round_matrix.clone(),
+        context.previous_own_proposal.as_ref(),
+        context.previous_own_score,
+        context.previous_critiques.clone(),
+        &context.user_injections,
+        context.structured_feedback.as_ref(),
+    );
+
+    // Dynamic per-turn state lives in the user message (the system prompt is
+    // static for cache reuse) — prepend it to both the delta and full prompts.
+    let turn = format!(
+        "{}{}",
+        crate::prompts::clock_block(context.issued_at.as_deref()),
+        prompt_set.get_turn_header(
+            context.round_number as usize,
+            context.total_rounds as usize,
+            context.phase,
+        )
+    );
+    let prompt = format!("{turn}{prompt}");
+    let full_prompt = format!("{turn}{full_prompt}");
+    (prompt, full_prompt)
+}
+
+pub(super) fn evaluator_prompts(
+    prompt_set: &dyn crate::prompts::PromptSet,
+    context: &AgentContext,
+) -> (String, String) {
+    // Delta prompt for resumed sessions — carries only `new_turn` on the
+    // round-1 fallback (the flattened history is already in the session).
+    let delta_task = context.delta_task();
+    let prompt = prompt_set.get_evaluator_delta_prompt(
+        delta_task,
+        &context.candidates,
+        context.previous_own_proposal.as_ref(),
+        context.round_number as usize,
+        &context.user_injections,
+    );
+
+    // Full prompt for session fallback
+    let full_prompt = prompt_set.get_batch_evaluator_prompt(
+        &context.task_description,
+        &context.candidates,
+        context.previous_own_proposal.as_ref(),
+        context.round_number as usize,
+        &context.user_injections,
+    );
+
+    // Per-turn state → user message (static system prompt for cache reuse).
+    let turn = format!(
+        "{}{}",
+        crate::prompts::clock_block(context.issued_at.as_deref()),
+        prompt_set.get_turn_header(
+            context.round_number as usize,
+            context.total_rounds as usize,
+            context.phase,
+        )
+    );
+    let prompt = format!("{turn}{prompt}");
+    let full_prompt = format!("{turn}{full_prompt}");
+    (prompt, full_prompt)
+}
+
+/// Convert the evaluations a CLI agent submitted into SDK evaluations with
+/// their claim citations grounded against the candidates.
+pub(super) fn evaluations_from_mcp(
+    context: &AgentContext,
+    evals: Vec<McpEvaluationResult>,
+) -> Vec<(String, Evaluation)> {
+    let mut out: Vec<(String, Evaluation)> = evals
+        .into_iter()
+        .map(|e| (e.target_id.clone(), mcp_eval_to_evaluation(e)))
+        .collect();
+    // Second grounding pass, Repair. The tool handler already ran
+    // the strict pass, and re-grounding an already-resolved cite is
+    // a no-op — it resolves to itself. This exists for the salvage
+    // path: evaluations recovered from the session transcript never
+    // reached the handler, so without this they would arrive with
+    // no anchors at all. Repair, not Reject, because a salvaged
+    // evaluation has no turn left in which to re-quote.
+    super::cite::ground_all(
+        &context.candidates,
+        context.round_number,
+        &mut out,
+        super::cite::GroundingPolicy::Repair,
+    );
+    out
+}
+
+pub(super) const NSED_TOOL_INSTRUCTIONS: &str = "<tool_instructions>\n\
+     You have access to NSED deliberation tools via MCP.\n\
+     - Call `nsed_get_context` to retrieve the full deliberation context.\n\
+     - Submit your result with the tool for the CURRENT phase (named at the top of \
+     the user message): `nsed_propose` when Proposing, `nsed_evaluate` when Evaluating. \
+     This is the ONLY way to deliver your output. Do NOT just print text.\n\
+     - Your response is NOT captured from stdout — only the tool call result counts.\n\
+     </tool_instructions>";
+
+/// Read each context file and wrap it as a `<context_file>` block. Relative
+/// paths resolve against `effective_wd` (the agent's working directory);
+/// unreadable files are logged and skipped.
+pub(super) fn context_file_blocks(
+    context_files: &[std::path::PathBuf],
+    effective_wd: Option<&std::path::PathBuf>,
+) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let expanded_files: Vec<std::path::PathBuf> = context_files
+        .iter()
+        .flat_map(|p| {
+            // Prefer the original path if it resolves on disk — file
+            // names can legitimately contain ", ". Only fall back to
+            // splitting on "," / ", " when the original path does not
+            // exist (including when resolved against working_dir).
+            let exists_as_is = if p.is_absolute() {
+                p.exists()
+            } else if let Some(wd) = effective_wd {
+                wd.join(p).exists() || p.exists()
+            } else {
+                p.exists()
+            };
+            if exists_as_is {
+                vec![p.clone()]
+            } else {
+                let s = p.to_string_lossy();
+                if s.contains(',') {
+                    s.split(',')
+                        .map(|part| std::path::PathBuf::from(part.trim()))
+                        .filter(|pb| !pb.as_os_str().is_empty())
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![p.clone()]
+                }
+            }
+        })
+        .collect();
+
+    for file_path in &expanded_files {
+        let resolved = if file_path.is_absolute() {
+            file_path.clone()
+        } else if let Some(wd) = effective_wd {
+            wd.join(file_path)
+        } else {
+            file_path.clone()
+        };
+        match std::fs::read_to_string(&resolved) {
+            Ok(contents) => {
+                let fname = resolved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| resolved.display().to_string());
+                let block = format!("<context_file name=\"{fname}\">\n{contents}\n</context_file>");
+                blocks.push(block);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %resolved.display(),
+                    error = %e,
+                    "Failed to read context file, skipping"
+                );
+            }
+        }
+    }
+    blocks
+}
+
 /// Permissive string extraction: present + string-typed → owned
 /// `String`; everything else → empty. Shared by the recovered-input
 /// helpers below (CR PR #349 nitpick — extracted from
@@ -2831,7 +2968,7 @@ fn validate_proposal_against_schema(
 /// prose/XML blob or a wrong-typed `ops` is surfaced as `Malformed` so the
 /// retry feedback tells the model exactly what to fix, rather than entering
 /// deliberation as an unparseable proposal (0 ops applied).
-fn extract_propose_args(
+pub(super) fn extract_propose_args(
     raw: serde_json::Value,
     forced_schema: Option<&serde_json::Value>,
 ) -> super::claude_recovery::RecoveryOutcome<super::mcp_tools::McpResult> {
@@ -2873,7 +3010,7 @@ fn extract_propose_args(
 /// Optional fields default permissively. Missing-required → drop
 /// the entry; if every entry is dropped, surface Malformed so the
 /// retry feedback explains why.
-fn extract_evaluate_args(
+pub(super) fn extract_evaluate_args(
     raw: serde_json::Value,
 ) -> super::claude_recovery::RecoveryOutcome<super::mcp_tools::McpResult> {
     use super::claude_recovery::RecoveryOutcome;
@@ -2993,46 +3130,7 @@ fn extract_evaluate_args(
 #[async_trait]
 impl NsedAgent for ClaudeAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
-        // Delta prompt for resumed sessions (omits task + general instructions).
-        // On a resumed thread turn the prior turns already live in the session, so
-        // the round-1 fallback carries only `new_turn` — not the whole flattened
-        // history. Fresh sessions use the full prompt below.
-        let delta_task = context.delta_task();
-        let prompt = self.prompt_set.get_proposer_delta_prompt(
-            delta_task,
-            context.previous_round_matrix.clone(),
-            context.previous_own_proposal.as_ref(),
-            context.previous_own_score,
-            context.previous_critiques.clone(),
-            &context.user_injections,
-            context.structured_feedback.as_ref(),
-        );
-
-        // Full prompt for session fallback (includes everything)
-        let full_prompt = self.prompt_set.get_proposer_prompt(
-            &context.task_description,
-            context.previous_round_matrix.clone(),
-            context.previous_own_proposal.as_ref(),
-            context.previous_own_score,
-            context.previous_critiques.clone(),
-            &context.user_injections,
-            context.structured_feedback.as_ref(),
-        );
-
-        // Dynamic per-turn state lives in the user message (the system prompt is
-        // static for cache reuse) — prepend it to both the delta and full prompts.
-        let turn = format!(
-            "{}{}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
-        let prompt = format!("{turn}{prompt}");
-        let full_prompt = format!("{turn}{full_prompt}");
-
+        let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase_with_rate_limit_retry("propose", &prompt, &full_prompt, context)
             .await?;
@@ -3053,62 +3151,13 @@ impl NsedAgent for ClaudeAgent {
     }
 
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
-        // Delta prompt for resumed sessions — carries only `new_turn` on the
-        // round-1 fallback (the flattened history is already in the session).
-        let delta_task = context.delta_task();
-        let prompt = self.prompt_set.get_evaluator_delta_prompt(
-            delta_task,
-            &context.candidates,
-            context.previous_own_proposal.as_ref(),
-            context.round_number as usize,
-            &context.user_injections,
-        );
-
-        // Full prompt for session fallback
-        let full_prompt = self.prompt_set.get_batch_evaluator_prompt(
-            &context.task_description,
-            &context.candidates,
-            context.previous_own_proposal.as_ref(),
-            context.round_number as usize,
-            &context.user_injections,
-        );
-
-        // Per-turn state → user message (static system prompt for cache reuse).
-        let turn = format!(
-            "{}{}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
-        let prompt = format!("{turn}{prompt}");
-        let full_prompt = format!("{turn}{full_prompt}");
-
+        let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase_with_rate_limit_retry("evaluate", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
             super::mcp_tools::McpResult::Evaluations(evals) => {
-                let mut out: Vec<(String, Evaluation)> = evals
-                    .into_iter()
-                    .map(|e| (e.target_id.clone(), mcp_eval_to_evaluation(e)))
-                    .collect();
-                // Second grounding pass, Repair. The tool handler already ran
-                // the strict pass, and re-grounding an already-resolved cite is
-                // a no-op — it resolves to itself. This exists for the salvage
-                // path: evaluations recovered from the session transcript never
-                // reached the handler, so without this they would arrive with
-                // no anchors at all. Repair, not Reject, because a salvaged
-                // evaluation has no turn left in which to re-quote.
-                super::cite::ground_all(
-                    &context.candidates,
-                    context.round_number,
-                    &mut out,
-                    super::cite::GroundingPolicy::Repair,
-                );
-                Ok(out)
+                Ok(evaluations_from_mcp(context, evals))
             }
             _ => bail!(
                 "claude agent '{}': expected Evaluations result but got Proposal",

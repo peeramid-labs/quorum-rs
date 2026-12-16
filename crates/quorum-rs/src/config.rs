@@ -1625,6 +1625,23 @@ agents:
     }
 
     #[test]
+    fn test_codex_provider_skips_api_key_check() {
+        let yaml = r#"
+providers:
+  codex_cli:
+    type: codex
+agents:
+  - name: CODEX_AGENT
+    provider_id: codex_cli
+    model_name: custom
+"#;
+        let config: AgentFleetConfig = serde_yaml::from_str(yaml).unwrap();
+        let (agent, provider) = load_agent_from_config(&config, "CODEX_AGENT").unwrap();
+        assert_eq!(provider.provider_type, "codex");
+        assert_eq!(agent.model_name, "custom");
+    }
+
+    #[test]
     fn test_load_agent_rejects_mismatched_provider_section() {
         use crate::agents::config::ExecProviderConfig;
         let config = AgentFleetConfig {
