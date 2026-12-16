@@ -100,7 +100,6 @@ They differ where the two programs differ:
 | Recovering a lost submit | scans Claude's session transcript | reads the `mcp_tool_call` event of the run |
 | Plan limit wait | 45 minutes, or the stated `retry-after` | until the reset time Codex prints, else 45 minutes |
 | Program check | none | at start: present, at least 0.178.0, signed in (warning only) |
-| Timeout or cancel | ends the CLI process | ends the CLI's whole process group |
 | Telemetry | `claude_subprocess_*` events | none of its own |
 | Budget cap | `max_budget_usd` | none in Codex |
 | Dashboard chat | `ChatCapable` | not offered |
@@ -123,7 +122,7 @@ The catalog's price is the provider's current rate, and a configured price is ty
 
 `exec` and `mcp` both spawn an external process with piped stdio and a budget-derived timeout, then diverge completely — `exec` is one-shot stdin→stdout; `mcp` writes a line envelope and then runs a live MCP session over the same pipes. Only that spawn-and-timeout prologue is genuinely shared, so it lives in one place (`providers::cli_base`): `effective_timeout` (explicit `timeout_secs`, else phase budget, else 300s) and `spawn_child` (pipes + `kill_on_drop`, `working_dir`, `env`, then `extra_env` layered last for session-identity vars). The protocol halves stay in their own agents — the base is the overlap and nothing more, not a `use_mcp`-flag mega-struct that fuses two unrelated protocols.
 
-`cli_base` is **public** — a third-party CLI-agent provider reuses `spawn_child`/`effective_timeout` instead of reimplementing the spawn dance. Inside the crate it also holds the process group the `codex` provider starts Codex in, so a timeout or a cancelled job ends Codex together with every command it started, and the redaction applied to Codex's error output.
+`cli_base` is **public** — a third-party CLI-agent provider reuses `spawn_child`/`effective_timeout` instead of reimplementing the spawn dance. Inside the crate it also holds the process group the `claude` and `codex` providers start their CLI in, so a finished phase, a timeout or a cancelled job ends the CLI together with every command it started, and the redaction applied to Codex's error output.
 
 ## Config without a core struct: `provider_config`
 

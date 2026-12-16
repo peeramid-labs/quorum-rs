@@ -369,7 +369,8 @@ claude:
 **Security defaults:**
 
 - **Read-only by default**: `writable: false` auto-injects `--disallowed-tools Write,Edit,NotebookEdit`. Set `writable: true` to allow file modifications.
-- **Sandbox isolation**: When no `add_dirs` are configured, NSED injects `--add-dir /tmp/nsed_claude_sandbox` (an empty directory) to prevent Claude from accessing the working directory. Without this, Claude's `bypassPermissions` mode grants full CWD access.
+- **Scratch directory**: When no `add_dirs` are configured, quorum passes an empty temporary directory with `--add-dir`. It adds one empty directory to the file tools' scope; the working directory and Bash keep their full reach under `bypassPermissions`.
+- **Process group**: Claude runs in a process group of its own, which quorum ends as a whole when the phase finishes, times out or is cancelled, so no command Claude started keeps running.
 - **`disallowed_tools`**: Merges with the read-only defaults. Specify additional tools to block (e.g., `["Bash"]`).
 
 ### Sub-Agents (`agents`)
