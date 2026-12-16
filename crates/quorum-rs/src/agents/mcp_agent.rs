@@ -1137,6 +1137,7 @@ pub struct ClaudeAgent {
     agent_config: crate::agents::AgentConfig,
     claude_config: crate::agents::config::ClaudeProviderConfig,
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
+    run_usage: super::session_store::RunUsage,
 }
 
 impl ClaudeAgent {
@@ -1164,6 +1165,9 @@ impl ClaudeAgent {
             prompt_set,
             agent_config,
             claude_config,
+            run_usage: super::session_store::RunUsage::new(
+                super::session_store::SessionStore::new(),
+            ),
         }
     }
 
@@ -1794,6 +1798,24 @@ impl ClaudeAgent {
         round_number > 0 && restart_fresh
     }
 
+    /// Add the usage a finished claude run reported on stdout to its phase.
+    async fn record_usage(&self, session_uuid: &str, stdout: &str) {
+        if let Some(totals) = claude_usage_totals(stdout) {
+            let agent = format!("usage:claude:{}", self.name);
+            self.run_usage
+                .record(session_uuid, session_uuid, &agent, totals)
+                .await;
+        }
+    }
+
+    /// What the claude runs of the phase for `ctx` used.
+    fn take_usage(&self, ctx: &AgentContext) -> Option<super::TokenUsage> {
+        self.run_usage.take(&Self::claude_session_uuid_for(
+            &self.name,
+            ctx.claude_session_key(),
+        ))
+    }
+
     /// Effective cwd for the claude phase subprocess: a per-task override declared
     /// by a `before_prompt` middleware (the `agent_working_dir` key) wins over the
     /// agent's static `working_dir`, falling back to the process cwd. Used for the
@@ -1999,10 +2021,12 @@ impl ClaudeAgent {
         let process_result = tokio::time::timeout(timeout, async {
             let (stdout_res, stderr_res) = tokio::try_join!(stdout_handle, stderr_handle)
                 .context("join error reading claude output")?;
-            let _stdout_str = stdout_res.context("reading stdout")?;
+            let stdout_str = stdout_res.context("reading stdout")?;
             let stderr_str = stderr_res.context("reading stderr")?;
             let status = child.wait().await.context("waiting for claude process")?;
-            Ok::<(String, std::process::ExitStatus), anyhow::Error>((stderr_str, status))
+            Ok::<(String, String, std::process::ExitStatus), anyhow::Error>((
+                stdout_str, stderr_str, status,
+            ))
         })
         .await;
 
@@ -2016,6 +2040,9 @@ impl ClaudeAgent {
         // genuinely-completed call gets misclassified as Timeout
         // and triggers a wasted retry (CR PR #349 outside-diff
         // finding 1280-1348).
+        if let (Ok(Ok((stdout, _, _))), Some(uuid)) = (&process_result, claude_session_uuid) {
+            self.record_usage(uuid, stdout).await;
+        }
         if let Ok(result) = result_rx.try_recv() {
             // Cancel the MCP server up front; on the happy path
             // this matches the cancel that would happen at the
@@ -2031,7 +2058,7 @@ impl ClaudeAgent {
         // upstream can't classify failures correctly when the
         // stderr position is zeroed out (CR PR #349 finding).
         let captured_stderr: String = match process_result {
-            Ok(Ok((stderr_str, status))) => {
+            Ok(Ok((_, stderr_str, status))) => {
                 if !stderr_str.is_empty() {
                     for line in stderr_str.lines() {
                         tracing::warn!(agent = %agent_name, "[claude stderr] {line}");
@@ -2716,6 +2743,18 @@ pub(super) fn evaluator_prompts(
     (prompt, full_prompt)
 }
 
+/// Give every evaluation of one batch the batch's usage, as the evaluator
+/// agents do: one run scored them all.
+pub(super) fn with_batch_usage(
+    mut evals: Vec<(String, Evaluation)>,
+    usage: Option<super::TokenUsage>,
+) -> Vec<(String, Evaluation)> {
+    for (_, eval) in &mut evals {
+        eval.token_usage = usage.clone();
+    }
+    evals
+}
+
 /// Convert the evaluations a CLI agent submitted into SDK evaluations with
 /// their claim citations grounded against the candidates.
 pub(super) fn evaluations_from_mcp(
@@ -2750,6 +2789,53 @@ pub(super) const NSED_TOOL_INSTRUCTIONS: &str = "<tool_instructions>\n\
      This is the ONLY way to deliver your output. Do NOT just print text.\n\
      - Your response is NOT captured from stdout — only the tool call result counts.\n\
      </tool_instructions>";
+
+/// The running session totals in the result `claude --print --output-format
+/// json` prints: tokens by kind summed over `modelUsage` (subagents included),
+/// else from `usage`, and `total_cost_usd`.
+fn claude_usage_totals(stdout: &str) -> Option<super::session_store::UsageTotals> {
+    let result_message = std::iter::once(stdout.trim())
+        .chain(stdout.lines().rev())
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))?;
+    let count = |v: &serde_json::Value, key: &str| v.get(key).and_then(|n| n.as_u64()).unwrap_or(0);
+    let mut totals = super::session_store::UsageTotals {
+        cost_usd: result_message
+            .get("total_cost_usd")
+            .and_then(|c| c.as_f64()),
+        ..Default::default()
+    };
+    let by_model = result_message.get("modelUsage").and_then(|m| m.as_object());
+    let per_model: Vec<(u64, u64, u64, u64)> = match by_model {
+        Some(models) if !models.is_empty() => models
+            .values()
+            .map(|m| {
+                (
+                    count(m, "inputTokens"),
+                    count(m, "outputTokens"),
+                    count(m, "cacheReadInputTokens"),
+                    count(m, "cacheCreationInputTokens"),
+                )
+            })
+            .collect(),
+        _ => {
+            let usage = result_message.get("usage")?;
+            vec![(
+                count(usage, "input_tokens"),
+                count(usage, "output_tokens"),
+                count(usage, "cache_read_input_tokens"),
+                count(usage, "cache_creation_input_tokens"),
+            )]
+        }
+    };
+    for (input, output, read, write) in per_model {
+        totals.input_tokens += input + read + write;
+        totals.output_tokens += output;
+        totals.cached_tokens += read;
+        totals.cache_write_tokens += write;
+    }
+    Some(totals)
+}
 
 /// Read each context file and wrap it as a `<context_file>` block. Relative
 /// paths resolve against `effective_wd` (the agent's working directory);
@@ -3142,6 +3228,7 @@ impl NsedAgent for ClaudeAgent {
             } => Ok(Proposal {
                 thought_process,
                 content,
+                token_usage_stats: self.take_usage(context),
                 ..Default::default()
             }),
             _ => bail!(
@@ -3157,9 +3244,10 @@ impl NsedAgent for ClaudeAgent {
             .run_phase_with_rate_limit_retry("evaluate", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
-            super::mcp_tools::McpResult::Evaluations(evals) => {
-                Ok(evaluations_from_mcp(context, evals))
-            }
+            super::mcp_tools::McpResult::Evaluations(evals) => Ok(with_batch_usage(
+                evaluations_from_mcp(context, evals),
+                self.take_usage(context),
+            )),
             _ => bail!(
                 "claude agent '{}': expected Evaluations result but got Proposal",
                 self.name
@@ -6377,20 +6465,96 @@ mod tests {
         agent.chat(messages).await
     }
 
+    /// The result line of `claude --print --output-format json`, with the
+    /// session's running totals.
+    fn claude_result(input: u64, output: u64, cache_read: u64, cost: f64) -> String {
+        serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "result": "", "session_id": "s", "total_cost_usd": cost,
+            "usage": {"input_tokens": 3, "output_tokens": 2,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-main": {"inputTokens": input, "outputTokens": output,
+                    "cacheReadInputTokens": cache_read, "cacheCreationInputTokens": 5,
+                    "costUSD": cost},
+                "claude-sub": {"inputTokens": 1, "outputTokens": 1,
+                    "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                    "costUSD": 0.0}
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn claude_usage_totals_sum_every_model() {
+        let totals = claude_usage_totals(&claude_result(10, 4, 100, 0.25)).unwrap();
+        assert_eq!(totals.input_tokens, 10 + 100 + 5 + 1);
+        assert_eq!(totals.output_tokens, 5);
+        assert_eq!(totals.cached_tokens, 100);
+        assert_eq!(totals.cache_write_tokens, 5);
+        assert_eq!(totals.cost_usd, Some(0.25));
+
+        let only_usage = r#"{"type":"result","total_cost_usd":0.1,"usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}}"#;
+        let totals = claude_usage_totals(&format!("noise\n{only_usage}\n")).unwrap();
+        assert_eq!((totals.input_tokens, totals.output_tokens), (10, 3));
+        assert_eq!(claude_usage_totals("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn a_claude_phase_reports_what_its_run_added_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = ClaudeAgent::new(
+            minimal_agent_config("usage-agent"),
+            crate::agents::config::ClaudeProviderConfig::default(),
+            stub_prompt_set(),
+        );
+        agent.run_usage = super::super::session_store::RunUsage::new(
+            super::super::session_store::SessionStore::with_path(dir.path().join("s.json")),
+        );
+        let ctx = minimal_context();
+        let uuid = ClaudeAgent::claude_session_uuid_for("usage-agent", ctx.claude_session_key());
+
+        agent
+            .record_usage(&uuid, &claude_result(10, 4, 100, 0.25))
+            .await;
+        let first = agent.take_usage(&ctx).expect("first run");
+        assert_eq!(first.input_tokens, 116);
+        assert_eq!(first.own_account_cost_usd, Some(0.25));
+        assert_eq!(
+            first.reported_cost_usd, None,
+            "the value is no provider charge"
+        );
+
+        agent
+            .record_usage(&uuid, &claude_result(30, 9, 150, 0.40))
+            .await;
+        let second = agent.take_usage(&ctx).expect("second run");
+        assert_eq!(second.input_tokens, 70);
+        assert_eq!(second.output_tokens, 5);
+        assert_eq!(second.cached_tokens, Some(50));
+        assert!((second.own_account_cost_usd.unwrap() - 0.15).abs() < 1e-9);
+        assert!(agent.take_usage(&ctx).is_none(), "taken once");
+    }
+
     #[tokio::test]
     async fn a_claude_timeout_ends_every_process_claude_started() {
+        // Long enough for the fake to start its child on a loaded machine.
+        let limit = 5;
         let (mut agent, dir) = make_chat_test_agent(
             "#!/bin/sh\ncat > /dev/null\nsleep 60 &\necho $! > \"$GRANDCHILD_PID\"\nwait\n",
         );
         let pid_file = dir.path().join("grandchild.pid");
-        agent.claude_config.timeout_secs = Some(1);
+        agent.claude_config.timeout_secs = Some(limit);
         agent
             .claude_config
             .env
             .insert("GRANDCHILD_PID".into(), pid_file.display().to_string());
 
         let err = agent.propose(&minimal_context()).await.unwrap_err();
-        assert!(format!("{err:#}").contains("timed out after 1s"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains(&format!("timed out after {limit}s")),
+            "{err:#}"
+        );
 
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .unwrap()

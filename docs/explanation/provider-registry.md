@@ -101,6 +101,7 @@ They differ where the two programs differ:
 | Plan limit wait | 45 minutes, or the stated `retry-after` | until the reset time Codex prints, else 45 minutes |
 | Program check | none | at start: present, at least 0.178.0, signed in (warning only) |
 | Telemetry | `claude_subprocess_*` events | none of its own |
+| Usage reported | tokens and `total_cost_usd` from the JSON result | tokens from `turn.completed` |
 | Budget cap | `max_budget_usd` | none in Codex |
 | Dashboard chat | `ChatCapable` | not offered |
 
