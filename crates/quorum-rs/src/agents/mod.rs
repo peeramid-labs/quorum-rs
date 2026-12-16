@@ -471,6 +471,12 @@ pub struct TokenUsage {
     /// Prompt tokens the provider wrote into its cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u32>,
+    /// What a CLI agent (Claude Code) valued this work at, in USD at API list
+    /// prices, for work paid from the agent owner's own account: the plan or
+    /// key signed in to the CLI. It is a figure for the owner's reports and
+    /// planning; the owner's provider bills that account directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_account_cost_usd: Option<f64>,
 }
 
 // =============================================================================
@@ -2880,6 +2886,23 @@ mod tests {
         let default_tu = TokenUsage::default();
         assert_eq!(default_tu.input_tokens, 0);
         assert_eq!(default_tu.output_tokens, 0);
+    }
+
+    #[test]
+    fn own_account_cost_is_optional_on_the_wire() {
+        let old: TokenUsage =
+            serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2}"#).unwrap();
+        assert_eq!(old.own_account_cost_usd, None);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("own_account_cost_usd"), "{json}");
+
+        let new = TokenUsage {
+            own_account_cost_usd: Some(0.4),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&new).unwrap();
+        assert_eq!(json["own_account_cost_usd"], 0.4);
+        assert!(json.get("reported_cost_usd").is_none());
     }
 
     // =========================================================================

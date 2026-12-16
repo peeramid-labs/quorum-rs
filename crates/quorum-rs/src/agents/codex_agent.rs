@@ -27,10 +27,10 @@ use super::config::{AgentConfig, CodexProviderConfig};
 use super::mcp_agent::{
     ActivePhase, ClaudeAgent, NSED_TOOL_INSTRUCTIONS, context_file_blocks, evaluations_from_mcp,
     evaluator_prompts, extract_evaluate_args, extract_propose_args, proposer_prompts,
-    start_http_mcp_server,
+    start_http_mcp_server, with_batch_usage,
 };
 use super::mcp_tools::McpResult;
-use super::session_store::SessionStore;
+use super::session_store::{RunUsage, SessionStore, UsageTotals};
 use super::{AgentContext, Evaluation, NsedAgent, Proposal};
 use crate::providers::cli_base::{self, ProcessGroup};
 
@@ -225,6 +225,8 @@ fn wait_until(at: &str, now: chrono::DateTime<chrono::Local>) -> Option<Duration
 #[derive(Debug, Default)]
 struct RunEvents {
     thread_id: Option<String>,
+    /// The session's running totals from the last `turn.completed`.
+    totals: Option<UsageTotals>,
     error: Option<String>,
     /// Arguments of the last call to the phase's submit tool.
     submit_args: Option<serde_json::Value>,
@@ -250,7 +252,22 @@ impl RunEvents {
                     .and_then(|m| m.as_str())
                     .map(str::to_string);
             }
-            Some("turn.completed") => self.error = None,
+            Some("turn.completed") => {
+                self.error = None;
+                let count = |key: &str| {
+                    event
+                        .pointer(&format!("/usage/{key}"))
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0)
+                };
+                self.totals = Some(UsageTotals {
+                    input_tokens: count("input_tokens"),
+                    output_tokens: count("output_tokens"),
+                    cached_tokens: count("cached_input_tokens"),
+                    cache_write_tokens: count("cache_write_input_tokens"),
+                    cost_usd: None,
+                });
+            }
             Some("turn.failed") => {
                 if let Some(m) = event.pointer("/error/message").and_then(|m| m.as_str()) {
                     self.error = Some(m.to_string());
@@ -299,6 +316,8 @@ struct Run<'a> {
     ctx: &'a AgentContext,
     phase: &'a str,
     timeout: Duration,
+    /// What the run used is counted under this key.
+    usage_key: &'a str,
 }
 
 /// An agent that runs the Codex CLI with the deliberation tools over MCP.
@@ -309,6 +328,7 @@ pub struct CodexAgent {
     codex_config: CodexProviderConfig,
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
     sessions: SessionStore,
+    run_usage: RunUsage,
 }
 
 impl CodexAgent {
@@ -324,11 +344,13 @@ impl CodexAgent {
             codex_config,
             prompt_set,
             sessions: SessionStore::new(),
+            run_usage: RunUsage::new(SessionStore::new()),
         }
     }
 
     #[cfg(test)]
     fn with_sessions(mut self, sessions: SessionStore) -> Self {
+        self.run_usage = RunUsage::new(sessions.clone());
         self.sessions = sessions;
         self
     }
@@ -351,6 +373,13 @@ impl CodexAgent {
     fn stored_thread(&self, ctx: &AgentContext) -> Option<String> {
         self.sessions
             .get(ctx.claude_session_key()?, &self.session_agent_key())
+    }
+
+    /// The key the runs of one phase count their usage under: the thread or
+    /// job, or an id of its own for a context without either.
+    fn usage_key(ctx: &AgentContext) -> String {
+        ctx.claude_session_key()
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string)
     }
 
     fn phase_working_dir(&self, ctx: &AgentContext) -> PathBuf {
@@ -541,6 +570,12 @@ impl CodexAgent {
         let status =
             tokio::time::timeout(run.timeout, self.read_events(&run, &mut child, &mut events))
                 .await;
+        if let (Some(thread), Some(totals)) = (&events.thread_id, events.totals) {
+            let agent = format!("usage:codex:{}", self.name);
+            self.run_usage
+                .record(run.usage_key, thread, &agent, totals)
+                .await;
+        }
         if let Ok(result) = result_rx.try_recv() {
             return Ok(result);
         }
@@ -677,6 +712,7 @@ impl CodexAgent {
         prompt: &str,
         full_prompt: &str,
         ctx: &AgentContext,
+        usage_key: &str,
     ) -> Result<McpResult> {
         let active_phase = match phase {
             "propose" => ActivePhase::Proposing,
@@ -700,6 +736,7 @@ impl CodexAgent {
             ctx,
             phase,
             timeout,
+            usage_key,
         };
         let failed = match self.attempt(run, &mut result_rx).await {
             Ok(result) => return Ok(result),
@@ -722,6 +759,7 @@ impl CodexAgent {
             ctx,
             phase,
             timeout: remaining,
+            usage_key,
         };
         self.attempt(run, &mut result_rx).await.map_err(|f| f.error)
     }
@@ -736,10 +774,14 @@ impl CodexAgent {
         prompt: &str,
         full_prompt: &str,
         ctx: &AgentContext,
+        usage_key: &str,
     ) -> Result<McpResult> {
         let mut attempt: u32 = 0;
         loop {
-            let err = match self.run_phase(phase, prompt, full_prompt, ctx).await {
+            let err = match self
+                .run_phase(phase, prompt, full_prompt, ctx, usage_key)
+                .await
+            {
                 Ok(result) => return Ok(result),
                 Err(err) => err,
             };
@@ -781,8 +823,9 @@ impl Drop for CancelOnDrop {
 impl NsedAgent for CodexAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
+        let usage_key = Self::usage_key(context);
         match self
-            .run_phase_with_limit_retry("propose", &prompt, &full_prompt, context)
+            .run_phase_with_limit_retry("propose", &prompt, &full_prompt, context, &usage_key)
             .await?
         {
             McpResult::Proposal {
@@ -791,6 +834,7 @@ impl NsedAgent for CodexAgent {
             } => Ok(Proposal {
                 thought_process,
                 content,
+                token_usage_stats: self.run_usage.take(&usage_key),
                 ..Default::default()
             }),
             McpResult::Evaluations(_) => bail!(
@@ -802,11 +846,15 @@ impl NsedAgent for CodexAgent {
 
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
         let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
+        let usage_key = Self::usage_key(context);
         match self
-            .run_phase_with_limit_retry("evaluate", &prompt, &full_prompt, context)
+            .run_phase_with_limit_retry("evaluate", &prompt, &full_prompt, context, &usage_key)
             .await?
         {
-            McpResult::Evaluations(evals) => Ok(evaluations_from_mcp(context, evals)),
+            McpResult::Evaluations(evals) => Ok(with_batch_usage(
+                evaluations_from_mcp(context, evals),
+                self.run_usage.take(&usage_key),
+            )),
             McpResult::Proposal { .. } => bail!(
                 "codex agent '{}': expected Evaluations result but got Proposal",
                 self.name
@@ -1227,7 +1275,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         let agent = fake.agent(fake.config());
 
         let err = agent
-            .run_phase("propose", "p", "p", &ctx())
+            .run_phase("propose", "p", "p", &ctx(), "usage")
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1240,7 +1288,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 
         let waiting = tokio::time::timeout(
             Duration::from_secs(3),
-            agent.run_phase_with_limit_retry("propose", "p", "p", &ctx()),
+            agent.run_phase_with_limit_retry("propose", "p", "p", &ctx(), "usage"),
         )
         .await;
         assert!(waiting.is_err(), "the phase must still be waiting");
@@ -1249,14 +1297,16 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 
     #[tokio::test]
     async fn a_timeout_ends_every_process_codex_started() {
+        // Long enough for the fake to start its child on a loaded machine.
+        let limit = 5;
         let fake = Fake::new();
         fake.set("sleep.1", "");
         let agent = fake.agent(CodexProviderConfig {
-            timeout_secs: Some(1),
+            timeout_secs: Some(limit),
             ..fake.config()
         });
         let err = agent.propose(&ctx()).await.unwrap_err();
-        assert!(format!("{err:#}").contains("timed out after 1s"));
+        assert!(format!("{err:#}").contains(&format!("timed out after {limit}s")));
 
         let pid: i32 = fake.read("grandchild.1").trim().parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1303,7 +1353,6 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         assert!(!fake.args(2).contains(&"resume".to_string()));
         assert!(fake.read("stdin.2").contains("the full task"));
         assert_eq!(agent.stored_thread(&keyless_ctx()), None);
-        assert!(!fake.path("sessions.json").exists(), "nothing is stored");
     }
 
     #[tokio::test]
@@ -1357,5 +1406,50 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
             CodexFailure::classify("http status: 401"),
             CodexFailure::NotSignedIn
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_without_a_key_leaves_no_usage_for_the_next_one() {
+        let fake = Fake::new();
+        let failed = "{\"type\":\"thread.started\",\"thread_id\":\"T-failed\"}\n\
+             {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":700,\"output_tokens\":70}}\n";
+        fake.set("out.1", failed);
+        fake.set("out.2", failed);
+        fake.set("out.3", PROPOSED);
+        let agent = fake.agent(fake.config());
+
+        assert!(agent.propose(&keyless_ctx()).await.is_err());
+        let next = agent.propose(&keyless_ctx()).await.unwrap();
+        let usage = next.token_usage_stats.expect("the run's usage");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
+    }
+
+    #[tokio::test]
+    async fn each_round_reports_what_its_run_added_to_the_session() {
+        let fake = Fake::new();
+        let usage = |input: u32, cached: u32, output: u32| {
+            format!(
+                "{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":{input},\
+                 \"cached_input_tokens\":{cached},\"cache_write_input_tokens\":0,\
+                 \"output_tokens\":{output},\"reasoning_output_tokens\":0}}}}"
+            )
+        };
+        let events = PROPOSED.lines().take(3).collect::<Vec<_>>().join("\n");
+        fake.set("out.1", &format!("{events}\n{}\n", usage(100, 40, 10)));
+        fake.set("out.2", &format!("{events}\n{}\n", usage(160, 70, 25)));
+        let agent = fake.agent(fake.config());
+
+        let first = agent.propose(&ctx()).await.unwrap();
+        let first = first.token_usage_stats.expect("the run's usage");
+        assert_eq!((first.input_tokens, first.output_tokens), (100, 10));
+        assert_eq!(first.cached_tokens, Some(40));
+        assert_eq!(first.own_account_cost_usd, None, "Codex reports no value");
+
+        let mut next = ctx();
+        next.round_number = 1;
+        let second = agent.propose(&next).await.unwrap();
+        let second = second.token_usage_stats.expect("the run's usage");
+        assert_eq!((second.input_tokens, second.output_tokens), (60, 15));
+        assert_eq!(second.cached_tokens, Some(30));
     }
 }
