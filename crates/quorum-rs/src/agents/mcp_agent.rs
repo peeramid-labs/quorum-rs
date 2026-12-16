@@ -1358,10 +1358,9 @@ impl ClaudeAgent {
         }
 
         // Directory access: --add-dir entries.
-        // SECURITY: Without --add-dir, Claude CLI grants full CWD access in
-        // bypassPermissions mode. If user didn't configure any add_dirs, we
-        // add an empty temp dir as sandbox — Claude can only interact via MCP
-        // tools (nsed_propose/nsed_evaluate) and context_files we inlined.
+        // With no add_dirs configured, an empty temp dir is added as Claude's
+        // scratch directory. It widens the file tools' scope by one empty
+        // directory; the working directory and Bash keep their full reach.
         let mut added_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut sandbox_dir: Option<tempfile::TempDir> = None;
         if self.claude_config.add_dirs.is_empty() {
@@ -1931,6 +1930,7 @@ impl ClaudeAgent {
             "Spawning Claude CLI"
         );
 
+        cli_base::own_process_group(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => {
                 if !session_id_for_telemetry.is_empty() {
@@ -1968,6 +1968,7 @@ impl ClaudeAgent {
             }
         };
 
+        let _group = cli_base::ProcessGroup::of(&child);
         let mut stdin = child.stdin.take().expect("stdin piped");
         if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
             // Claude exited before reading the prompt (typically a rate-limit /
@@ -3576,9 +3577,11 @@ impl super::ChatCapable for ClaudeAgent {
             cmd.env(k, v);
         }
 
+        cli_base::own_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("claude agent '{}': failed to spawn for chat", self.name))?;
+        let _group = cli_base::ProcessGroup::of(&child);
 
         // Pipe prompt to stdin
         let mut stdin = child.stdin.take().expect("stdin piped");
@@ -6372,6 +6375,34 @@ mod tests {
             }
         }
         agent.chat(messages).await
+    }
+
+    #[tokio::test]
+    async fn a_claude_timeout_ends_every_process_claude_started() {
+        let (mut agent, dir) = make_chat_test_agent(
+            "#!/bin/sh\ncat > /dev/null\nsleep 60 &\necho $! > \"$GRANDCHILD_PID\"\nwait\n",
+        );
+        let pid_file = dir.path().join("grandchild.pid");
+        agent.claude_config.timeout_secs = Some(1);
+        agent
+            .claude_config
+            .env
+            .insert("GRANDCHILD_PID".into(), pid_file.display().to_string());
+
+        let err = agent.propose(&minimal_context()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("timed out after 1s"), "{err:#}");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let ended = || crate::providers::cli_base::process_ended(pid);
+        while !ended() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ended(), "a process claude started outlived the timeout");
     }
 
     #[test]

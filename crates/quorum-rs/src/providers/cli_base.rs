@@ -109,6 +109,26 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Whether `pid` has ended. A zombie counts as ended: it runs nothing and
+/// waits only for its parent to reap it, which an orphan in a container
+/// whose PID 1 does not reap never gets.
+#[cfg(all(test, unix))]
+// slop:allow naming_slop: `pid` is the POSIX name of a process id
+pub(crate) fn process_ended(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the command name, which may hold ')' itself.
+        return stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+    }
+    false
+}
+
 /// Mask credentials in text a CLI printed before it is logged or returned:
 /// API keys, bearer tokens, JWTs, `*_token` / `api_key` / `password` values
 /// and the user-info part of URLs.
@@ -213,8 +233,42 @@ mod tests {
     }
 
     fn alive(pid: i32) -> bool {
+        !process_ended(pid)
+    }
+
+    #[test]
+    fn a_running_process_has_not_ended() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn");
+        let pid = i32::try_from(child.id()).unwrap();
+        assert!(!process_ended(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(process_ended(pid), "a reaped process has ended");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_has_ended() {
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let pid = i32::try_from(child.id()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap()
+            .contains(") Z")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never became a zombie"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid, 0) == 0 }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the zombie still exists");
+        assert!(process_ended(pid));
+        child.wait().unwrap();
     }
 
     #[tokio::test]
