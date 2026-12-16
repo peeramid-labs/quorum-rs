@@ -7923,3 +7923,51 @@ fn render_agent_access_exec_uses_working_dir_prefers_write() {
     assert!(!cfg.contains("builtin_tools:"));
     assert!(!cfg.contains("    claude:"));
 }
+
+#[test]
+fn render_agent_config_codex_provider_has_no_api_key() {
+    let providers = vec![build_codex_provider()];
+    let agent = AgentSlot::new(
+        "CODEX".to_string(),
+        "codex_cli".to_string(),
+        "custom".to_string(),
+        None,
+        None,
+    );
+    let cfg = render_agent_config(
+        "http://nsed:8080",
+        "${NSED_BEARER_TOKEN}",
+        &providers,
+        &[agent],
+    );
+    let idx = cfg.find("codex_cli:").unwrap();
+    let section = &cfg[idx..];
+    let section = &section[..section.find("\n\n").unwrap_or(section.len())];
+    assert!(section.contains("type: codex"), "got:\n{section}");
+    assert!(!section.contains("api_key:"), "got:\n{section}");
+    assert!(!section.contains("base_url:"), "got:\n{section}");
+}
+
+#[test]
+fn render_agent_access_codex_writes_provider_config() {
+    let cfg = render_agent_config(
+        "http://nsed:8080",
+        "${NSED_BEARER_TOKEN}",
+        &provider_of_type("codex"),
+        &[access_agent(&["docs/"], &["./src"])],
+    );
+    assert!(cfg.contains("    provider_config:"), "got:\n{cfg}");
+    assert!(cfg.contains("      context_files: [\"docs/\"]"));
+    assert!(cfg.contains("      add_dirs: [\"./src\"]"));
+    assert!(cfg.contains("      writable: true"));
+    assert!(!cfg.contains("    claude:"));
+}
+
+#[test]
+fn the_codex_provider_runs_the_model_of_codex_config() {
+    let provider = build_codex_provider();
+    assert_eq!(provider.provider_type, "codex");
+    assert_eq!(provider.api_key, None);
+    let names: Vec<&str> = provider.models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["custom"]);
+}

@@ -39,9 +39,10 @@ fn repair_flags_from_selection(selected: &[&str]) -> (Option<bool>, Option<bool>
     )
 }
 use super::providers::{
-    DetectedTool, FetchedModel, ModelInfo, Provider, build_claude_exec_provider,
-    build_exec_provider, build_ollama_provider, build_provider_env_key, build_simulated_provider,
-    derive_provider_pricing, fetch_models, fetched_to_model_infos, sanitize_provider_id,
+    CODEX_NOT_SIGNED_IN, CODEX_TOO_OLD, DetectedTool, FetchedModel, ModelInfo, Provider,
+    build_claude_exec_provider, build_codex_provider, build_exec_provider, build_ollama_provider,
+    build_provider_env_key, build_simulated_provider, derive_provider_pricing, fetch_models,
+    fetched_to_model_infos, sanitize_provider_id,
 };
 use crate::brand;
 
@@ -151,6 +152,39 @@ pub(super) async fn wizard_providers(
             providers.push(build_claude_exec_provider());
             brand::success("Claude CLI provider added (exec, subscription pricing).");
         }
+    }
+
+    // Auto-offer Codex CLI if detected; point to its install otherwise
+    match exec_tools.iter().find(|t| t.name == "codex") {
+        Some(codex) if codex.version.contains(CODEX_TOO_OLD) => brand::warn(&format!(
+            "Codex {} — update it with `npm install -g @openai/codex` to use it.",
+            codex.version
+        )),
+        Some(codex) if !providers.iter().any(|p| p.provider_type == "codex") => {
+            let Some(add_codex) = ask(Confirm::new(
+                "Add Codex (your ChatGPT plan or API key) as agent provider?",
+            )
+            .with_default(true)
+            .with_render_config(rc)
+            .prompt())?
+            else {
+                return Ok(None);
+            };
+            if add_codex {
+                providers.push(build_codex_provider());
+                brand::success("Codex provider added.");
+                if codex.version.contains(CODEX_NOT_SIGNED_IN) {
+                    brand::warn(
+                        "Codex is not signed in: run `codex login` before starting the agent.",
+                    );
+                }
+            }
+        }
+        Some(_) => {}
+        None => println!(
+            "  {} Codex: install with `npm install -g @openai/codex` to run agents on your ChatGPT plan or API key",
+            brand::dim("ℹ")
+        ),
     }
 
     // Provider-type menu
@@ -798,7 +832,7 @@ pub(super) fn wizard_agents(
                 };
                 slot.write_dirs = split_paths(&wd);
             }
-            "claude" => {
+            "claude" | "codex" => {
                 // Read context → context_files: inlined, read-only, per-file.
                 let Some(ctx) = ask(Text::new(&format!(
                     "Context files for {name} — read-only, inlined (comma-separated, optional):"

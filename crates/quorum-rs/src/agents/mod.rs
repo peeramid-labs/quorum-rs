@@ -1,5 +1,6 @@
 pub mod cite;
 pub mod claude_recovery;
+pub(crate) mod codex_agent;
 pub mod config;
 pub mod exec_agent;
 pub mod mcp_agent;
