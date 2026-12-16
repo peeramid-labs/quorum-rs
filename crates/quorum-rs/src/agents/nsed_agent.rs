@@ -1394,6 +1394,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 estimated_cost_usd: agent_response.provider_usage.estimated_cost_usd,
                 cached_tokens: agent_response.provider_usage.cached_tokens,
                 cache_write_tokens: agent_response.provider_usage.cache_write_tokens,
+                ..Default::default()
             }),
             // Propagate terminal signal ("max_iterations" partial
             // fallback, otherwise LLM-driven stop/tool_calls). Lets
@@ -1553,6 +1554,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             estimated_cost_usd: batch_provider_usage.estimated_cost_usd,
             cached_tokens: batch_provider_usage.cached_tokens,
             cache_write_tokens: batch_provider_usage.cache_write_tokens,
+            ..Default::default()
         });
 
         emit_context_assembled(

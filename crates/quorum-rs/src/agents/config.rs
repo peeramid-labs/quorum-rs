@@ -888,6 +888,75 @@ impl Default for ClaudeProviderConfig {
     }
 }
 
+/// Configuration of the `codex` provider, which drives the Codex CLI
+/// (`codex exec`) with the deliberation tools over MCP.
+///
+/// Read from the agent's `provider_config` map. Every field is optional:
+/// an empty map runs `codex` from `PATH` with its own sign-in, a read-only
+/// sandbox and no approval prompts. Field names match
+/// [`ClaudeProviderConfig`] where the meaning is the same.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct CodexProviderConfig {
+    /// Model passed as `--model`. Falls back to `AgentConfig.model_name`;
+    /// with neither set, Codex uses the model of its own configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+
+    /// Path of the `codex` program. Default: `codex` found on `PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub binary: Option<PathBuf>,
+
+    /// Working directory of the Codex session, passed as `--cd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub working_dir: Option<PathBuf>,
+
+    /// Extra environment variables for the subprocess, added to the
+    /// inherited environment. Values of secret-looking keys are redacted
+    /// when serialized.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_redacted_env"
+    )]
+    #[schema(value_type = HashMap<String, String>)]
+    pub env: HashMap<String, String>,
+
+    /// Hard timeout in seconds per phase call. Falls back to the remaining
+    /// phase budget, then 300s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+
+    /// Codex sandbox for the shell commands the model runs, passed as
+    /// `--sandbox`: `read-only`, `workspace-write` or `danger-full-access`.
+    /// Default: `workspace-write` when `writable` is set, else `read-only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+
+    /// Let Codex write files: selects the `workspace-write` sandbox unless
+    /// `sandbox_mode` is set. Default `false`.
+    #[serde(default)]
+    pub writable: bool,
+
+    /// Directories Codex may write to besides the working directory,
+    /// passed as `--add-dir`. Writable only in the `workspace-write`
+    /// sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<String>)]
+    pub add_dirs: Vec<PathBuf>,
+
+    /// Files inlined into the developer instructions of a new session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<String>)]
+    pub context_files: Vec<PathBuf>,
+
+    /// Arguments passed verbatim to `codex exec` after the ones quorum
+    /// sets, e.g. `["-c", "web_search=\"disabled\""]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
 /// OpenRouter provider routing extensions.
 /// Docs: <https://openrouter.ai/docs/guides/routing/provider-selection>
 ///

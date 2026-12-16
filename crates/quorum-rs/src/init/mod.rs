@@ -80,7 +80,7 @@ fn print_exec_tools_status(exec_tools: &[DetectedTool]) {
             tool.version,
         );
     }
-    for name in &["claude", "python3", "docker"] {
+    for name in &["claude", "codex", "python3", "docker"] {
         if !exec_tools.iter().any(|t| t.name == *name) {
             println!("  {} {} not found", brand::dim("✗"), brand::dim(name));
         }
@@ -563,7 +563,7 @@ pub async fn run_owner(
                 tool.version,
             );
         }
-        for name in &["claude", "python3", "docker"] {
+        for name in &["claude", "codex", "python3", "docker"] {
             if !exec_tools.iter().any(|t| t.name == *name) {
                 println!("  {} {} not found", brand::dim("✗"), brand::dim(name));
             }
@@ -772,7 +772,7 @@ pub async fn run_worker(
             tool.version,
         );
     }
-    for name in &["claude", "python3", "docker"] {
+    for name in &["claude", "codex", "python3", "docker"] {
         if !exec_tools.iter().any(|t| t.name == *name) {
             println!("  {} {} not found", brand::dim("✗"), brand::dim(name));
         }

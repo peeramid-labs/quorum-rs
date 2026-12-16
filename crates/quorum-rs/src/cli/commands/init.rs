@@ -239,6 +239,14 @@ providers:
   # claude_cli:
   #   type: claude
 
+  # ── Codex CLI ────────────────────────────────────────────────────────
+  # Uncomment if you have `codex` on $PATH (npm install -g @openai/codex)
+  # and signed in with `codex login` — your ChatGPT plan or an API key.
+  # No api_key here — Codex handles its own sign-in. Agent options go
+  # under the agent's `provider_config:`.
+  # codex_cli:
+  #   type: codex
+
   # ── Subprocess agent (any language) via the exec protocol ────────────
   # Uncomment to drive an agent from Python/TypeScript/etc. via
   # stdin/stdout framing. See docs/reference/exec-agent-protocol.md.
@@ -798,6 +806,10 @@ mod tests {
         assert!(
             yaml.contains("# claude_cli:"),
             "claude provider must ship commented"
+        );
+        assert!(
+            yaml.contains("# codex_cli:") && yaml.contains("#   type: codex"),
+            "codex provider must ship commented"
         );
         assert!(
             yaml.contains("# exec_local:"),

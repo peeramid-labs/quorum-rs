@@ -26,7 +26,7 @@
 //!                           Arc<dyn NsedAgent>
 //! ```
 //!
-//! The built-in factories (`exec`, `mcp`, `claude`, `openai`,
+//! The built-in factories (`exec`, `mcp`, `claude`, `codex`, `openai`,
 //! `ollama`, `simulated`, `stub`) preserve the exact behaviour of the old
 //! hard-coded dispatch, including the "skip this agent cleanly
 //! (`Ok(None)`)" semantics when a config section is missing.
@@ -35,9 +35,9 @@
 /// [`ProviderRegistry::with_builtins`].
 pub mod builtins;
 /// Shared subprocess spawn + timeout helpers for CLI-agent providers.
-/// Public so third-party `ProviderFactory` crates (e.g. a `codex`
-/// provider) can reuse the exact spawn/timeout plumbing the built-in
-/// `exec` / `mcp` providers use, instead of reimplementing it.
+/// Public so third-party `ProviderFactory` crates can reuse the exact
+/// spawn/timeout plumbing the built-in `exec` / `mcp` providers use,
+/// instead of reimplementing it.
 pub mod cli_base;
 pub mod model_availability;
 pub use model_availability::{Availability, ModelAvailability};
@@ -182,12 +182,13 @@ impl ProviderRegistry {
     }
 
     /// A registry preloaded with every built-in provider: `exec`,
-    /// `mcp`, `claude`, `openai`, `ollama`, `simulated`, `stub`.
+    /// `mcp`, `claude`, `codex`, `openai`, `ollama`, `simulated`, `stub`.
     pub fn with_builtins() -> Self {
         let mut registry = Self::empty();
         registry.register(Arc::new(builtins::ExecFactory));
         registry.register(Arc::new(builtins::McpFactory));
         registry.register(Arc::new(builtins::ClaudeFactory));
+        registry.register(Arc::new(builtins::CodexFactory));
         // One OpenAI-compatible factory per wire-compatible type. Only
         // `openai` requires an API key; `ollama` and `simulated` are
         // local (the old dispatch exempted them via `is_local`).
@@ -290,6 +291,7 @@ mod tests {
             registry.provider_types(),
             vec![
                 "claude",
+                "codex",
                 "exec",
                 "mcp",
                 "ollama",
@@ -335,7 +337,15 @@ agents:
     fn is_local_matches_old_dispatch_exemptions() {
         let registry = ProviderRegistry::with_builtins();
         // Local providers (no API key) — exempt from key validation.
-        for local in ["exec", "mcp", "claude", "ollama", "simulated", "stub"] {
+        for local in [
+            "exec",
+            "mcp",
+            "claude",
+            "codex",
+            "ollama",
+            "simulated",
+            "stub",
+        ] {
             assert!(registry.is_local(local), "{local} must be local");
         }
         // Remote — needs a key.

@@ -662,8 +662,8 @@ pub(super) fn render_agent_config(
                 writeln!(out, "    concurrency: 100").unwrap();
             }
             // TODO(slop): add test for new `match_arm` branch (no paired test file in this patch)
-            "exec" | "claude" => {
-                // Exec/Claude providers have no additional config at the provider level.
+            "exec" | "claude" | "codex" => {
+                // Exec/Claude/Codex providers have no additional config at the provider level.
             }
             // TODO(slop): add test for new `match_arm` branch (no paired test file in this patch)
             _ if p.is_local() => {
@@ -914,7 +914,7 @@ pub(super) fn render_agent_config(
 /// Emit an agent's read/write file access, mapped to the knob its provider
 /// supports.
 ///
-/// Claude separates the two mechanisms so read stays read-only:
+/// Claude and Codex separate the two mechanisms so read stays read-only:
 /// - read paths → `context_files`: inlined into the system prompt at session
 ///   start (read-only, per-file — never in the writable tool scope).
 /// - write dirs → `add_dirs` + `writable: true`: the ONLY directories the
@@ -934,11 +934,16 @@ fn render_agent_access(out: &mut String, agent: &AgentSlot, provider_type: &str)
             .collect::<Vec<_>>()
             .join(", ")
     };
-    if provider_type == "claude" {
+    if provider_type == "claude" || provider_type == "codex" {
         if agent.read_paths.is_empty() && agent.write_dirs.is_empty() {
             return;
         }
-        writeln!(out, "    claude:").unwrap();
+        let section = if provider_type == "codex" {
+            "provider_config"
+        } else {
+            "claude"
+        };
+        writeln!(out, "    {section}:").unwrap();
         // Read context is inlined read-only — keep it OUT of add_dirs so the
         // write tools can never reach it.
         if !agent.read_paths.is_empty() {
@@ -964,7 +969,7 @@ fn render_agent_access(out: &mut String, agent: &AgentSlot, provider_type: &str)
         if !agent.write_dirs.is_empty() {
             writeln!(
                 out,
-                "    # write access requested but {provider_type} has no write tool — use a claude provider to grant it"
+                "    # write access requested but {provider_type} has no write tool — use a claude or codex provider to grant it"
             )
             .unwrap();
         }
@@ -1115,7 +1120,7 @@ pub(super) fn render_orchestrator_config(
                 writeln!(out, "    concurrency: 100").unwrap();
             }
             // TODO(slop): add test for new `match_arm` branch (no paired test file in this patch)
-            "exec" | "claude" => {}
+            "exec" | "claude" | "codex" => {}
             // TODO(slop): add test for new `match_arm` branch (no paired test file in this patch)
             _ if p.is_local() => {
                 // TODO(slop): `.unwrap()` / `.expect()` outside tests — propagate the error with `?` or handle it

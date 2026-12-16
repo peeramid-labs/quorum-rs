@@ -1137,6 +1137,7 @@ pub struct ClaudeAgent {
     agent_config: crate::agents::AgentConfig,
     claude_config: crate::agents::config::ClaudeProviderConfig,
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
+    run_usage: super::session_store::RunUsage,
 }
 
 impl ClaudeAgent {
@@ -1148,7 +1149,7 @@ impl ClaudeAgent {
     /// was still active and surfaced as task failure → orch's
     /// fabricator fired → run contaminated with empties (issue #402,
     /// 2026-05-09 incident).
-    const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+    pub(super) const MAX_RATE_LIMIT_RETRIES: u32 = 8;
 
     /// Create a new ClaudeAgent with the given prompt set.
     ///
@@ -1164,6 +1165,9 @@ impl ClaudeAgent {
             prompt_set,
             agent_config,
             claude_config,
+            run_usage: super::session_store::RunUsage::new(
+                super::session_store::SessionStore::new(),
+            ),
         }
     }
 
@@ -1282,16 +1286,10 @@ impl ClaudeAgent {
 
             // MCP tool usage — static: names both submit tools; the user message
             // states the current phase's tool.
-            let tool_instructions = "<tool_instructions>\n\
-                 You have access to NSED deliberation tools via MCP.\n\
-                 - Call `nsed_get_context` to retrieve the full deliberation context.\n\
-                 - Submit your result with the tool for the CURRENT phase (named at the top of \
-                 the user message): `nsed_propose` when Proposing, `nsed_evaluate` when Evaluating. \
-                 This is the ONLY way to deliver your output. Do NOT just print text.\n\
-                 - Your response is NOT captured from stdout — only the tool call result counts.\n\
-                 </tool_instructions>"
-                .to_string();
-            command.extend(["--append-system-prompt".into(), tool_instructions]);
+            command.extend([
+                "--append-system-prompt".into(),
+                NSED_TOOL_INSTRUCTIONS.to_string(),
+            ]);
 
             if let Some(ref persona) = self.agent_config.persona {
                 command.extend(["--append-system-prompt".into(), persona.clone()]);
@@ -1358,72 +1356,15 @@ impl ClaudeAgent {
                 .working_dir_override
                 .as_ref()
                 .or(self.claude_config.working_dir.as_ref());
-            let expanded_files: Vec<std::path::PathBuf> = self
-                .claude_config
-                .context_files
-                .iter()
-                .flat_map(|p| {
-                    // Prefer the original path if it resolves on disk — file
-                    // names can legitimately contain ", ". Only fall back to
-                    // splitting on "," / ", " when the original path does not
-                    // exist (including when resolved against working_dir).
-                    let exists_as_is = if p.is_absolute() {
-                        p.exists()
-                    } else if let Some(wd) = effective_wd {
-                        wd.join(p).exists() || p.exists()
-                    } else {
-                        p.exists()
-                    };
-                    if exists_as_is {
-                        vec![p.clone()]
-                    } else {
-                        let s = p.to_string_lossy();
-                        if s.contains(',') {
-                            s.split(',')
-                                .map(|part| std::path::PathBuf::from(part.trim()))
-                                .filter(|pb| !pb.as_os_str().is_empty())
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec![p.clone()]
-                        }
-                    }
-                })
-                .collect();
-
-            for file_path in &expanded_files {
-                let resolved = if file_path.is_absolute() {
-                    file_path.clone()
-                } else if let Some(wd) = effective_wd {
-                    wd.join(file_path)
-                } else {
-                    file_path.clone()
-                };
-                match std::fs::read_to_string(&resolved) {
-                    Ok(contents) => {
-                        let fname = resolved
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| resolved.display().to_string());
-                        let block =
-                            format!("<context_file name=\"{fname}\">\n{contents}\n</context_file>");
-                        command.extend(["--append-system-prompt".into(), block]);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %resolved.display(),
-                            error = %e,
-                            "Failed to read context file, skipping"
-                        );
-                    }
-                }
+            for block in context_file_blocks(&self.claude_config.context_files, effective_wd) {
+                command.extend(["--append-system-prompt".into(), block]);
             }
         }
 
         // Directory access: --add-dir entries.
-        // SECURITY: Without --add-dir, Claude CLI grants full CWD access in
-        // bypassPermissions mode. If user didn't configure any add_dirs, we
-        // add an empty temp dir as sandbox — Claude can only interact via MCP
-        // tools (nsed_propose/nsed_evaluate) and context_files we inlined.
+        // With no add_dirs configured, an empty temp dir is added as Claude's
+        // scratch directory. It widens the file tools' scope by one empty
+        // directory; the working directory and Bash keep their full reach.
         let mut added_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut sandbox_dir: Option<tempfile::TempDir> = None;
         if self.claude_config.add_dirs.is_empty() {
@@ -1503,49 +1444,7 @@ impl ClaudeAgent {
         ctx: &AgentContext,
         phase: ActivePhase,
     ) -> Result<(u16, CancellationToken, oneshot::Receiver<McpResult>)> {
-        let (result_tx, result_rx) = oneshot::channel();
-        let shared = Arc::new(SharedMcpState {
-            context: ctx.clone(),
-            phase,
-            store: ctx.store.clone(),
-            result_tx: Arc::new(Mutex::new(Some(result_tx))),
-            cite_retries: Arc::new(AtomicU32::new(0)),
-        });
-
-        let ct = CancellationToken::new();
-        let config = StreamableHttpServerConfig::default()
-            .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
-            .with_cancellation_token(ct.child_token());
-
-        let service: StreamableHttpService<NsedMcpServer, LocalSessionManager> =
-            StreamableHttpService::new(
-                {
-                    let shared = Arc::clone(&shared);
-                    move || Ok(NsedMcpServer::from_shared(&shared))
-                },
-                Default::default(),
-                config,
-            );
-
-        let router = axum::Router::new().nest_service("/mcp", service);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("binding MCP HTTP server")?;
-        let port = listener
-            .local_addr()
-            .context("getting bound address")?
-            .port();
-
-        tokio::spawn({
-            let ct = ct.clone();
-            async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-                    .await;
-            }
-        });
-
-        Ok((port, ct, result_rx))
+        start_http_mcp_server(ctx, phase).await
     }
 
     /// Compute the deterministic claude-CLI session UUID for the
@@ -1768,7 +1667,7 @@ impl ClaudeAgent {
     /// Deliberately takes NO phase budget — an external reset wait is not the agent's
     /// work time, so it is never shortened to fit the phase SLA (the regression that
     /// made rate-limited jobs give up + complete early instead of waiting for reset).
-    fn rate_limit_sleep(hint: Duration, attempt: u32) -> Duration {
+    pub(super) fn rate_limit_sleep(hint: Duration, attempt: u32) -> Duration {
         if hint.is_zero() {
             Self::rate_limit_backoff(attempt)
         } else {
@@ -1897,6 +1796,24 @@ impl ClaudeAgent {
     /// session jsonl); callers surface it loudly so the regression can't hide.
     fn resume_degraded_to_full(round_number: u32, restart_fresh: bool) -> bool {
         round_number > 0 && restart_fresh
+    }
+
+    /// Add the usage a finished claude run reported on stdout to its phase.
+    async fn record_usage(&self, session_uuid: &str, stdout: &str) {
+        if let Some(totals) = claude_usage_totals(stdout) {
+            let agent = format!("usage:claude:{}", self.name);
+            self.run_usage
+                .record(session_uuid, session_uuid, &agent, totals)
+                .await;
+        }
+    }
+
+    /// What the claude runs of the phase for `ctx` used.
+    fn take_usage(&self, ctx: &AgentContext) -> Option<super::TokenUsage> {
+        self.run_usage.take(&Self::claude_session_uuid_for(
+            &self.name,
+            ctx.claude_session_key(),
+        ))
     }
 
     /// Effective cwd for the claude phase subprocess: a per-task override declared
@@ -2035,6 +1952,7 @@ impl ClaudeAgent {
             "Spawning Claude CLI"
         );
 
+        cli_base::own_process_group(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => {
                 if !session_id_for_telemetry.is_empty() {
@@ -2072,6 +1990,7 @@ impl ClaudeAgent {
             }
         };
 
+        let _group = cli_base::ProcessGroup::of(&child);
         let mut stdin = child.stdin.take().expect("stdin piped");
         if let Err(e) = stdin.write_all(prompt.as_bytes()).await {
             // Claude exited before reading the prompt (typically a rate-limit /
@@ -2102,10 +2021,12 @@ impl ClaudeAgent {
         let process_result = tokio::time::timeout(timeout, async {
             let (stdout_res, stderr_res) = tokio::try_join!(stdout_handle, stderr_handle)
                 .context("join error reading claude output")?;
-            let _stdout_str = stdout_res.context("reading stdout")?;
+            let stdout_str = stdout_res.context("reading stdout")?;
             let stderr_str = stderr_res.context("reading stderr")?;
             let status = child.wait().await.context("waiting for claude process")?;
-            Ok::<(String, std::process::ExitStatus), anyhow::Error>((stderr_str, status))
+            Ok::<(String, String, std::process::ExitStatus), anyhow::Error>((
+                stdout_str, stderr_str, status,
+            ))
         })
         .await;
 
@@ -2119,6 +2040,9 @@ impl ClaudeAgent {
         // genuinely-completed call gets misclassified as Timeout
         // and triggers a wasted retry (CR PR #349 outside-diff
         // finding 1280-1348).
+        if let (Ok(Ok((stdout, _, _))), Some(uuid)) = (&process_result, claude_session_uuid) {
+            self.record_usage(uuid, stdout).await;
+        }
         if let Ok(result) = result_rx.try_recv() {
             // Cancel the MCP server up front; on the happy path
             // this matches the cancel that would happen at the
@@ -2134,7 +2058,7 @@ impl ClaudeAgent {
         // upstream can't classify failures correctly when the
         // stderr position is zeroed out (CR PR #349 finding).
         let captured_stderr: String = match process_result {
-            Ok(Ok((stderr_str, status))) => {
+            Ok(Ok((_, stderr_str, status))) => {
                 if !stderr_str.is_empty() {
                     for line in stderr_str.lines() {
                         tracing::warn!(agent = %agent_name, "[claude stderr] {line}");
@@ -2680,6 +2604,306 @@ impl ClaudeAgent {
     }
 }
 
+/// Start the in-process HTTP MCP server with the deliberation tools on a
+/// random loopback port.
+///
+/// Returns the bound port, a cancellation token for shutdown, and a
+/// receiver for the terminal tool result.
+pub(super) async fn start_http_mcp_server(
+    ctx: &AgentContext,
+    phase: ActivePhase,
+) -> Result<(u16, CancellationToken, oneshot::Receiver<McpResult>)> {
+    let (result_tx, result_rx) = oneshot::channel();
+    let shared = Arc::new(SharedMcpState {
+        context: ctx.clone(),
+        phase,
+        store: ctx.store.clone(),
+        result_tx: Arc::new(Mutex::new(Some(result_tx))),
+        cite_retries: Arc::new(AtomicU32::new(0)),
+    });
+
+    let ct = CancellationToken::new();
+    let config = StreamableHttpServerConfig::default()
+        .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
+        .with_cancellation_token(ct.child_token());
+
+    let service: StreamableHttpService<NsedMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            {
+                let shared = Arc::clone(&shared);
+                move || Ok(NsedMcpServer::from_shared(&shared))
+            },
+            Default::default(),
+            config,
+        );
+
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding MCP HTTP server")?;
+    let port = listener
+        .local_addr()
+        .context("getting bound address")?
+        .port();
+
+    tokio::spawn({
+        let ct = ct.clone();
+        async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .await;
+        }
+    });
+
+    Ok((port, ct, result_rx))
+}
+
+pub(super) fn proposer_prompts(
+    prompt_set: &dyn crate::prompts::PromptSet,
+    context: &AgentContext,
+) -> (String, String) {
+    // Delta prompt for resumed sessions (omits task + general instructions).
+    // On a resumed thread turn the prior turns already live in the session, so
+    // the round-1 fallback carries only `new_turn` — not the whole flattened
+    // history. Fresh sessions use the full prompt below.
+    let delta_task = context.delta_task();
+    let prompt = prompt_set.get_proposer_delta_prompt(
+        delta_task,
+        context.previous_round_matrix.clone(),
+        context.previous_own_proposal.as_ref(),
+        context.previous_own_score,
+        context.previous_critiques.clone(),
+        &context.user_injections,
+        context.structured_feedback.as_ref(),
+    );
+
+    // Full prompt for session fallback (includes everything)
+    let full_prompt = prompt_set.get_proposer_prompt(
+        &context.task_description,
+        context.previous_round_matrix.clone(),
+        context.previous_own_proposal.as_ref(),
+        context.previous_own_score,
+        context.previous_critiques.clone(),
+        &context.user_injections,
+        context.structured_feedback.as_ref(),
+    );
+
+    // Dynamic per-turn state lives in the user message (the system prompt is
+    // static for cache reuse) — prepend it to both the delta and full prompts.
+    let turn = format!(
+        "{}{}",
+        crate::prompts::clock_block(context.issued_at.as_deref()),
+        prompt_set.get_turn_header(
+            context.round_number as usize,
+            context.total_rounds as usize,
+            context.phase,
+        )
+    );
+    let prompt = format!("{turn}{prompt}");
+    let full_prompt = format!("{turn}{full_prompt}");
+    (prompt, full_prompt)
+}
+
+pub(super) fn evaluator_prompts(
+    prompt_set: &dyn crate::prompts::PromptSet,
+    context: &AgentContext,
+) -> (String, String) {
+    // Delta prompt for resumed sessions — carries only `new_turn` on the
+    // round-1 fallback (the flattened history is already in the session).
+    let delta_task = context.delta_task();
+    let prompt = prompt_set.get_evaluator_delta_prompt(
+        delta_task,
+        &context.candidates,
+        context.previous_own_proposal.as_ref(),
+        context.round_number as usize,
+        &context.user_injections,
+    );
+
+    // Full prompt for session fallback
+    let full_prompt = prompt_set.get_batch_evaluator_prompt(
+        &context.task_description,
+        &context.candidates,
+        context.previous_own_proposal.as_ref(),
+        context.round_number as usize,
+        &context.user_injections,
+    );
+
+    // Per-turn state → user message (static system prompt for cache reuse).
+    let turn = format!(
+        "{}{}",
+        crate::prompts::clock_block(context.issued_at.as_deref()),
+        prompt_set.get_turn_header(
+            context.round_number as usize,
+            context.total_rounds as usize,
+            context.phase,
+        )
+    );
+    let prompt = format!("{turn}{prompt}");
+    let full_prompt = format!("{turn}{full_prompt}");
+    (prompt, full_prompt)
+}
+
+/// Give every evaluation of one batch the batch's usage, as the evaluator
+/// agents do: one run scored them all.
+pub(super) fn with_batch_usage(
+    mut evals: Vec<(String, Evaluation)>,
+    usage: Option<super::TokenUsage>,
+) -> Vec<(String, Evaluation)> {
+    for (_, eval) in &mut evals {
+        eval.token_usage = usage.clone();
+    }
+    evals
+}
+
+/// Convert the evaluations a CLI agent submitted into SDK evaluations with
+/// their claim citations grounded against the candidates.
+pub(super) fn evaluations_from_mcp(
+    context: &AgentContext,
+    evals: Vec<McpEvaluationResult>,
+) -> Vec<(String, Evaluation)> {
+    let mut out: Vec<(String, Evaluation)> = evals
+        .into_iter()
+        .map(|e| (e.target_id.clone(), mcp_eval_to_evaluation(e)))
+        .collect();
+    // Second grounding pass, Repair. The tool handler already ran
+    // the strict pass, and re-grounding an already-resolved cite is
+    // a no-op — it resolves to itself. This exists for the salvage
+    // path: evaluations recovered from the session transcript never
+    // reached the handler, so without this they would arrive with
+    // no anchors at all. Repair, not Reject, because a salvaged
+    // evaluation has no turn left in which to re-quote.
+    super::cite::ground_all(
+        &context.candidates,
+        context.round_number,
+        &mut out,
+        super::cite::GroundingPolicy::Repair,
+    );
+    out
+}
+
+pub(super) const NSED_TOOL_INSTRUCTIONS: &str = "<tool_instructions>\n\
+     You have access to NSED deliberation tools via MCP.\n\
+     - Call `nsed_get_context` to retrieve the full deliberation context.\n\
+     - Submit your result with the tool for the CURRENT phase (named at the top of \
+     the user message): `nsed_propose` when Proposing, `nsed_evaluate` when Evaluating. \
+     This is the ONLY way to deliver your output. Do NOT just print text.\n\
+     - Your response is NOT captured from stdout — only the tool call result counts.\n\
+     </tool_instructions>";
+
+/// The running session totals in the result `claude --print --output-format
+/// json` prints: tokens by kind summed over `modelUsage` (subagents included),
+/// else from `usage`, and `total_cost_usd`.
+fn claude_usage_totals(stdout: &str) -> Option<super::session_store::UsageTotals> {
+    let result_message = std::iter::once(stdout.trim())
+        .chain(stdout.lines().rev())
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))?;
+    let count = |v: &serde_json::Value, key: &str| v.get(key).and_then(|n| n.as_u64()).unwrap_or(0);
+    let mut totals = super::session_store::UsageTotals {
+        cost_usd: result_message
+            .get("total_cost_usd")
+            .and_then(|c| c.as_f64()),
+        ..Default::default()
+    };
+    let by_model = result_message.get("modelUsage").and_then(|m| m.as_object());
+    let per_model: Vec<(u64, u64, u64, u64)> = match by_model {
+        Some(models) if !models.is_empty() => models
+            .values()
+            .map(|m| {
+                (
+                    count(m, "inputTokens"),
+                    count(m, "outputTokens"),
+                    count(m, "cacheReadInputTokens"),
+                    count(m, "cacheCreationInputTokens"),
+                )
+            })
+            .collect(),
+        _ => {
+            let usage = result_message.get("usage")?;
+            vec![(
+                count(usage, "input_tokens"),
+                count(usage, "output_tokens"),
+                count(usage, "cache_read_input_tokens"),
+                count(usage, "cache_creation_input_tokens"),
+            )]
+        }
+    };
+    for (input, output, read, write) in per_model {
+        totals.input_tokens += input + read + write;
+        totals.output_tokens += output;
+        totals.cached_tokens += read;
+        totals.cache_write_tokens += write;
+    }
+    Some(totals)
+}
+
+/// Read each context file and wrap it as a `<context_file>` block. Relative
+/// paths resolve against `effective_wd` (the agent's working directory);
+/// unreadable files are logged and skipped.
+pub(super) fn context_file_blocks(
+    context_files: &[std::path::PathBuf],
+    effective_wd: Option<&std::path::PathBuf>,
+) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let expanded_files: Vec<std::path::PathBuf> = context_files
+        .iter()
+        .flat_map(|p| {
+            // Prefer the original path if it resolves on disk — file
+            // names can legitimately contain ", ". Only fall back to
+            // splitting on "," / ", " when the original path does not
+            // exist (including when resolved against working_dir).
+            let exists_as_is = if p.is_absolute() {
+                p.exists()
+            } else if let Some(wd) = effective_wd {
+                wd.join(p).exists() || p.exists()
+            } else {
+                p.exists()
+            };
+            if exists_as_is {
+                vec![p.clone()]
+            } else {
+                let s = p.to_string_lossy();
+                if s.contains(',') {
+                    s.split(',')
+                        .map(|part| std::path::PathBuf::from(part.trim()))
+                        .filter(|pb| !pb.as_os_str().is_empty())
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![p.clone()]
+                }
+            }
+        })
+        .collect();
+
+    for file_path in &expanded_files {
+        let resolved = if file_path.is_absolute() {
+            file_path.clone()
+        } else if let Some(wd) = effective_wd {
+            wd.join(file_path)
+        } else {
+            file_path.clone()
+        };
+        match std::fs::read_to_string(&resolved) {
+            Ok(contents) => {
+                let fname = resolved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| resolved.display().to_string());
+                let block = format!("<context_file name=\"{fname}\">\n{contents}\n</context_file>");
+                blocks.push(block);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %resolved.display(),
+                    error = %e,
+                    "Failed to read context file, skipping"
+                );
+            }
+        }
+    }
+    blocks
+}
+
 /// Permissive string extraction: present + string-typed → owned
 /// `String`; everything else → empty. Shared by the recovered-input
 /// helpers below (CR PR #349 nitpick — extracted from
@@ -2831,7 +3055,7 @@ fn validate_proposal_against_schema(
 /// prose/XML blob or a wrong-typed `ops` is surfaced as `Malformed` so the
 /// retry feedback tells the model exactly what to fix, rather than entering
 /// deliberation as an unparseable proposal (0 ops applied).
-fn extract_propose_args(
+pub(super) fn extract_propose_args(
     raw: serde_json::Value,
     forced_schema: Option<&serde_json::Value>,
 ) -> super::claude_recovery::RecoveryOutcome<super::mcp_tools::McpResult> {
@@ -2873,7 +3097,7 @@ fn extract_propose_args(
 /// Optional fields default permissively. Missing-required → drop
 /// the entry; if every entry is dropped, surface Malformed so the
 /// retry feedback explains why.
-fn extract_evaluate_args(
+pub(super) fn extract_evaluate_args(
     raw: serde_json::Value,
 ) -> super::claude_recovery::RecoveryOutcome<super::mcp_tools::McpResult> {
     use super::claude_recovery::RecoveryOutcome;
@@ -2993,46 +3217,7 @@ fn extract_evaluate_args(
 #[async_trait]
 impl NsedAgent for ClaudeAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
-        // Delta prompt for resumed sessions (omits task + general instructions).
-        // On a resumed thread turn the prior turns already live in the session, so
-        // the round-1 fallback carries only `new_turn` — not the whole flattened
-        // history. Fresh sessions use the full prompt below.
-        let delta_task = context.delta_task();
-        let prompt = self.prompt_set.get_proposer_delta_prompt(
-            delta_task,
-            context.previous_round_matrix.clone(),
-            context.previous_own_proposal.as_ref(),
-            context.previous_own_score,
-            context.previous_critiques.clone(),
-            &context.user_injections,
-            context.structured_feedback.as_ref(),
-        );
-
-        // Full prompt for session fallback (includes everything)
-        let full_prompt = self.prompt_set.get_proposer_prompt(
-            &context.task_description,
-            context.previous_round_matrix.clone(),
-            context.previous_own_proposal.as_ref(),
-            context.previous_own_score,
-            context.previous_critiques.clone(),
-            &context.user_injections,
-            context.structured_feedback.as_ref(),
-        );
-
-        // Dynamic per-turn state lives in the user message (the system prompt is
-        // static for cache reuse) — prepend it to both the delta and full prompts.
-        let turn = format!(
-            "{}{}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
-        let prompt = format!("{turn}{prompt}");
-        let full_prompt = format!("{turn}{full_prompt}");
-
+        let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase_with_rate_limit_retry("propose", &prompt, &full_prompt, context)
             .await?;
@@ -3043,6 +3228,7 @@ impl NsedAgent for ClaudeAgent {
             } => Ok(Proposal {
                 thought_process,
                 content,
+                token_usage_stats: self.take_usage(context),
                 ..Default::default()
             }),
             _ => bail!(
@@ -3053,63 +3239,15 @@ impl NsedAgent for ClaudeAgent {
     }
 
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
-        // Delta prompt for resumed sessions — carries only `new_turn` on the
-        // round-1 fallback (the flattened history is already in the session).
-        let delta_task = context.delta_task();
-        let prompt = self.prompt_set.get_evaluator_delta_prompt(
-            delta_task,
-            &context.candidates,
-            context.previous_own_proposal.as_ref(),
-            context.round_number as usize,
-            &context.user_injections,
-        );
-
-        // Full prompt for session fallback
-        let full_prompt = self.prompt_set.get_batch_evaluator_prompt(
-            &context.task_description,
-            &context.candidates,
-            context.previous_own_proposal.as_ref(),
-            context.round_number as usize,
-            &context.user_injections,
-        );
-
-        // Per-turn state → user message (static system prompt for cache reuse).
-        let turn = format!(
-            "{}{}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
-        let prompt = format!("{turn}{prompt}");
-        let full_prompt = format!("{turn}{full_prompt}");
-
+        let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase_with_rate_limit_retry("evaluate", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
-            super::mcp_tools::McpResult::Evaluations(evals) => {
-                let mut out: Vec<(String, Evaluation)> = evals
-                    .into_iter()
-                    .map(|e| (e.target_id.clone(), mcp_eval_to_evaluation(e)))
-                    .collect();
-                // Second grounding pass, Repair. The tool handler already ran
-                // the strict pass, and re-grounding an already-resolved cite is
-                // a no-op — it resolves to itself. This exists for the salvage
-                // path: evaluations recovered from the session transcript never
-                // reached the handler, so without this they would arrive with
-                // no anchors at all. Repair, not Reject, because a salvaged
-                // evaluation has no turn left in which to re-quote.
-                super::cite::ground_all(
-                    &context.candidates,
-                    context.round_number,
-                    &mut out,
-                    super::cite::GroundingPolicy::Repair,
-                );
-                Ok(out)
-            }
+            super::mcp_tools::McpResult::Evaluations(evals) => Ok(with_batch_usage(
+                evaluations_from_mcp(context, evals),
+                self.take_usage(context),
+            )),
             _ => bail!(
                 "claude agent '{}': expected Evaluations result but got Proposal",
                 self.name
@@ -3527,9 +3665,11 @@ impl super::ChatCapable for ClaudeAgent {
             cmd.env(k, v);
         }
 
+        cli_base::own_process_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("claude agent '{}': failed to spawn for chat", self.name))?;
+        let _group = cli_base::ProcessGroup::of(&child);
 
         // Pipe prompt to stdin
         let mut stdin = child.stdin.take().expect("stdin piped");
@@ -6323,6 +6463,114 @@ mod tests {
             }
         }
         agent.chat(messages).await
+    }
+
+    /// The result line of `claude --print --output-format json`, with the
+    /// session's running totals.
+    fn claude_result(input: u64, output: u64, cache_read: u64, cost: f64) -> String {
+        serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false,
+            "result": "", "session_id": "s", "total_cost_usd": cost,
+            "usage": {"input_tokens": 3, "output_tokens": 2,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {
+                "claude-main": {"inputTokens": input, "outputTokens": output,
+                    "cacheReadInputTokens": cache_read, "cacheCreationInputTokens": 5,
+                    "costUSD": cost},
+                "claude-sub": {"inputTokens": 1, "outputTokens": 1,
+                    "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                    "costUSD": 0.0}
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn claude_usage_totals_sum_every_model() {
+        let totals = claude_usage_totals(&claude_result(10, 4, 100, 0.25)).unwrap();
+        assert_eq!(totals.input_tokens, 10 + 100 + 5 + 1);
+        assert_eq!(totals.output_tokens, 5);
+        assert_eq!(totals.cached_tokens, 100);
+        assert_eq!(totals.cache_write_tokens, 5);
+        assert_eq!(totals.cost_usd, Some(0.25));
+
+        let only_usage = r#"{"type":"result","total_cost_usd":0.1,"usage":{"input_tokens":7,"output_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}}"#;
+        let totals = claude_usage_totals(&format!("noise\n{only_usage}\n")).unwrap();
+        assert_eq!((totals.input_tokens, totals.output_tokens), (10, 3));
+        assert_eq!(claude_usage_totals("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn a_claude_phase_reports_what_its_run_added_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = ClaudeAgent::new(
+            minimal_agent_config("usage-agent"),
+            crate::agents::config::ClaudeProviderConfig::default(),
+            stub_prompt_set(),
+        );
+        agent.run_usage = super::super::session_store::RunUsage::new(
+            super::super::session_store::SessionStore::with_path(dir.path().join("s.json")),
+        );
+        let ctx = minimal_context();
+        let uuid = ClaudeAgent::claude_session_uuid_for("usage-agent", ctx.claude_session_key());
+
+        agent
+            .record_usage(&uuid, &claude_result(10, 4, 100, 0.25))
+            .await;
+        let first = agent.take_usage(&ctx).expect("first run");
+        assert_eq!(first.input_tokens, 116);
+        assert_eq!(first.own_account_cost_usd, Some(0.25));
+        assert_eq!(
+            first.reported_cost_usd, None,
+            "the value is no provider charge"
+        );
+
+        agent
+            .record_usage(&uuid, &claude_result(30, 9, 150, 0.40))
+            .await;
+        let second = agent.take_usage(&ctx).expect("second run");
+        assert_eq!(second.input_tokens, 70);
+        assert_eq!(second.output_tokens, 5);
+        assert_eq!(second.cached_tokens, Some(50));
+        assert!((second.own_account_cost_usd.unwrap() - 0.15).abs() < 1e-9);
+        assert!(agent.take_usage(&ctx).is_none(), "taken once");
+    }
+
+    #[tokio::test]
+    async fn a_claude_timeout_ends_every_process_claude_started() {
+        // Long enough for the fake to start its child on a loaded machine.
+        let limit = 5;
+        let (mut agent, dir) = make_chat_test_agent(
+            "#!/bin/sh\ncat > /dev/null\nsleep 60 &\necho $! > \"$GRANDCHILD_PID\"\nwait\n",
+        );
+        let pid_file = dir.path().join("grandchild.pid");
+        agent.claude_config.timeout_secs = Some(limit);
+        agent
+            .claude_config
+            .env
+            .insert("GRANDCHILD_PID".into(), pid_file.display().to_string());
+
+        let err = agent.propose(&minimal_context()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("timed out after {limit}s")),
+            "{err:#}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "a process claude started outlived the timeout"
+        );
     }
 
     #[test]

@@ -75,3 +75,26 @@ captured on the same terms. They are not used for billing here — prompt-cache
 pricing is a separate question — but they were free to read while we were
 already in the JSON, and a cache-hit rate is hard to reconstruct after the
 fact.
+
+## CLI agents on their owner's account
+
+The `claude` and `codex` providers run a CLI that is signed in to its owner's
+own plan or key. Their provider bills that account directly, so their work
+carries no charge here; what they report is a fact about the work:
+
+- Token counts, cached and cache-written ones apart, on the same
+  `TokenUsage` as every other agent.
+- For Claude Code, the value it states for the run at API list prices
+  (`total_cost_usd`), in `TokenUsage::own_account_cost_usd`. It stays out of
+  `reported_cost_usd`, which holds what a provider charged. Codex states no
+  value.
+
+Both CLIs count per session, and a resumed session reports its running totals
+— Claude Code since 2.1.277, Codex in every `turn.completed`. quorum keeps the
+last totals of each session in `~/.nsed/sessions.json` and reports the
+difference, so each proposal or evaluation carries what its own run added. A
+total that went down means the CLI counted the session anew, and the run is
+reported whole.
+
+Neither CLI states its plan's usage windows (share used, length, reset) in the
+non-interactive output quorum reads, so they are not reported.
