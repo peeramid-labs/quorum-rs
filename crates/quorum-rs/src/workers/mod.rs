@@ -455,6 +455,7 @@ pub struct NatsNsedWorker {
     /// the future so the scheduler stops assigning doomed tasks, and it clears
     /// automatically on expiry so a transient outage doesn't bench forever.
     model_down_until_ms: Arc<AtomicU64>,
+    simulated: bool,
     /// Count of consecutive model-down task failures. Drives escalating bench
     /// backoff via [`escalated_cooldown_ms`] so a chronically-dead model is
     /// quiesced (progressively longer benches, capped) instead of re-entering
@@ -619,6 +620,7 @@ impl NatsNsedWorker {
             response_buffer: None,
             paused: Arc::new(AtomicBool::new(false)),
             model_down_until_ms: Arc::new(AtomicU64::new(0)),
+            simulated: false,
             model_down_strikes: Arc::new(AtomicU64::new(0)),
             model_down_detector: Arc::new(HeuristicModelDownDetector),
             model_availability: None,
@@ -639,6 +641,14 @@ impl NatsNsedWorker {
     /// Sets a [`WorkerHook`] for intercepting NATS publishes.
     pub fn with_hook(mut self, hook: Arc<dyn WorkerHook>) -> Self {
         self.hook = Some(hook);
+        self
+    }
+
+    /// Marks the agent as running on the simulated provider; its heartbeat
+    /// then carries `simulated: true`, so the orchestrator keeps its scripted
+    /// answers out of what it learns about agents.
+    pub fn with_simulated(mut self, simulated: bool) -> Self {
+        self.simulated = simulated;
         self
     }
 
@@ -2525,6 +2535,7 @@ impl NatsNsedWorker {
             signing_schemes: self.agent_config.signing_schemes.clone(),
             model_down,
             health,
+            simulated: self.simulated.then_some(true),
         };
         let subject = format!(
             "{}.agent.heartbeat.{}",
@@ -2871,6 +2882,7 @@ impl Clone for NatsNsedWorker {
             response_buffer: self.response_buffer.clone(),
             paused: self.paused.clone(),
             model_down_until_ms: self.model_down_until_ms.clone(),
+            simulated: self.simulated,
             model_down_strikes: self.model_down_strikes.clone(),
             model_down_detector: self.model_down_detector.clone(),
             model_availability: self.model_availability.clone(),

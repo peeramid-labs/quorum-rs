@@ -332,7 +332,8 @@ pub async fn build_worker(
     let mut worker =
         NatsNsedWorker::from_dyn_agent(agent, agent_config.clone(), worker_config, None)
             .await?
-            .with_user_tool_factory(Arc::new(crate::agents::NatsUserToolHandlerFactory));
+            .with_user_tool_factory(Arc::new(crate::agents::NatsUserToolHandlerFactory))
+            .with_simulated(provider.provider_type == "simulated");
     // Proactive model-availability self-bench: the same catalog probe polls
     // periodically so the agent benches itself if its pinned model leaves
     // the catalog — before a task fails.
