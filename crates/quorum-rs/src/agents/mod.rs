@@ -8,6 +8,7 @@ pub mod mcp_tools;
 pub mod nsed_agent;
 pub mod output_guard;
 pub mod session_store;
+pub(crate) mod unavailable;
 pub mod user_tools;
 
 pub use nsed_agent::{AgentResponse, ProposerEvaluatorAgent};

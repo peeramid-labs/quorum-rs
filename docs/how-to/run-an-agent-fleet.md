@@ -246,6 +246,22 @@ Requires `claude` on `$PATH`. The agent invokes the CLI directly
 — no API key in `quorum.yml` because Claude CLI handles its own
 auth.
 
+When the Claude account reaches a usage limit, or the model is
+overloaded, each phase waits `limit_wait_secs` and tries again, up to
+`limit_retries` times, before it reports the failure. For an agent a
+person is waiting on, report the limit at once:
+
+```yaml
+  - name: cortex-claude
+    provider_id: claude_cli
+    model_name: claude-sonnet-4
+    provider_config:
+      limit_retries: 0
+```
+
+The failure then carries `reason: limit_reached` with the reset time
+the CLI printed as `resets`, or `reason: model_unavailable`.
+
 ### Codex CLI as the agent runtime
 
 ```yaml

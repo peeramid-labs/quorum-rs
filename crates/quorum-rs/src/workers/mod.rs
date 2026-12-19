@@ -2322,15 +2322,14 @@ impl NatsNsedWorker {
                     // missing vote — the orchestrator advances the round on
                     // this event the same way it would on a phase-timeout
                     // for this agent.
-                    let reason = classify_abstention_reason(&err_str);
-                    let error_payload = serde_json::json!({
+                    let mut error_payload = serde_json::json!({
                         "agent_id": self.agent_id,
                         "round": context.round_number,
                         "action": action,
                         "error": err_str,
-                        "reason": reason,
                         "status": "Failed"
                     });
+                    add_failure_reason(&mut error_payload, &e, &err_str);
                     let error_bytes = serde_json::to_vec(&error_payload)?;
 
                     // TODO(removal): legacy session-wide event. Kept so
@@ -3395,6 +3394,21 @@ fn model_down_active(until_ms: u64, now_ms: u64) -> bool {
 /// the check so it runs on its own cadence, not on every (faster) heartbeat.
 fn availability_probe_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
     last_ms == 0 || now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
+/// Adds `reason` to a failure payload and, when a usage limit's reset time
+/// is known, `resets`. A model the agent found unavailable gives
+/// `limit_reached` or `model_unavailable`; any other failure is classified
+/// from its text.
+fn add_failure_reason(payload: &mut serde_json::Value, err: &anyhow::Error, err_str: &str) {
+    let unavailable = err.downcast_ref::<crate::agents::unavailable::Unavailable>();
+    payload["reason"] = match unavailable {
+        Some(u) => u.reason().into(),
+        None => classify_abstention_reason(err_str).into(),
+    };
+    if let Some(at) = unavailable.and_then(|u| u.resets()) {
+        payload["resets"] = at.into();
+    }
 }
 
 fn classify_abstention_reason(err: &str) -> String {
@@ -8143,6 +8157,32 @@ mod tests {
             assert!(escalated_cooldown_ms(s) <= escalated_cooldown_ms(s + 1));
             assert!(escalated_cooldown_ms(s) <= 1_800_000);
         }
+    }
+
+    #[test]
+    fn a_failure_payload_carries_why_the_model_was_unavailable() {
+        use crate::agents::unavailable::Unavailable;
+        let reason = |err: anyhow::Error| {
+            let mut payload = serde_json::json!({ "error": format!("{err:#}") });
+            add_failure_reason(&mut payload, &err, &format!("{err:#}"));
+            payload
+        };
+        let limited = anyhow::anyhow!("process exited with code 1")
+            .context("gave up after 0 retries")
+            .context(Unavailable::LimitReached {
+                resets: Some("7am (Europe/Madrid)".into()),
+            });
+        let payload = reason(limited);
+        assert_eq!(payload["reason"], "limit_reached");
+        assert_eq!(payload["resets"], "7am (Europe/Madrid)");
+
+        let down = reason(anyhow::anyhow!("overloaded").context(Unavailable::ModelDown));
+        assert_eq!(down["reason"], "model_unavailable");
+        assert!(down.get("resets").is_none());
+
+        let other = reason(anyhow::anyhow!("request timed out"));
+        assert_eq!(other["reason"], "timeout");
+        assert!(other.get("resets").is_none());
     }
 
     #[test]

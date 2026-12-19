@@ -1149,7 +1149,7 @@ impl ClaudeAgent {
     /// was still active and surfaced as task failure → orch's
     /// fabricator fired → run contaminated with empties (issue #402,
     /// 2026-05-09 incident).
-    pub(super) const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+    pub(super) const MAX_RATE_LIMIT_RETRIES: u32 = crate::agents::config::DEFAULT_LIMIT_RETRIES;
 
     /// Create a new ClaudeAgent with the given prompt set.
     ///
@@ -1537,26 +1537,29 @@ impl ClaudeAgent {
     /// Read that stderr, capture the exit code, and fold the stderr into the error
     /// message so the rate-limit loop (which substring-matches the bubbled
     /// `{err:?}`) detects the limit and backs off through the usage window instead.
-    /// Returns `(error_with_stderr, stderr, exit_code)`.
+    /// Returns `(error, reported, exit_code)`, `reported` being what
+    /// [`failure_output`] gives.
     async fn reap_stdin_write_failure(
         child: &mut tokio::process::Child,
         write_err: std::io::Error,
         agent: &str,
     ) -> (anyhow::Error, String, i32) {
-        let stderr_str = match child.stderr.take() {
-            Some(mut s) => {
-                let mut buf = String::new();
-                let _ = tokio::io::AsyncReadExt::read_to_string(&mut s, &mut buf).await;
-                buf
+        async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+            let mut buf = String::new();
+            if let Some(mut p) = pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut p, &mut buf).await;
             }
-            None => String::new(),
-        };
+            buf
+        }
+        let stderr_str = drain(child.stderr.take()).await;
+        let stdout_str = drain(child.stdout.take()).await;
         let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+        let reported = failure_output(&stderr_str, &stdout_str);
         let err = anyhow::Error::from(write_err).context(format!(
             "claude agent '{agent}': exited before reading the prompt (exit {exit_code}): {}",
-            stderr_str.trim()
+            reported.trim()
         ));
-        (err, stderr_str, exit_code)
+        (err, reported, exit_code)
     }
 
     /// Detect rate-limit / overloaded / usage-window errors in claude
@@ -1576,7 +1579,7 @@ impl ClaudeAgent {
     ///
     /// `exit_code` is checked too: claude returns non-zero on
     /// rate-limit; exit 0 cannot be a rate-limit case.
-    fn is_rate_limited(stderr: &str, exit_code: i32) -> Option<Duration> {
+    fn is_rate_limited(stderr: &str, exit_code: i32, limit_wait: Duration) -> Option<Duration> {
         if exit_code == 0 {
             return None;
         }
@@ -1601,7 +1604,8 @@ impl ClaudeAgent {
             "quota exceeded",
         ];
         let is_transient = transient_signatures.iter().any(|s| lower.contains(s));
-        let is_structural = structural_signatures.iter().any(|s| lower.contains(s));
+        let is_structural = structural_signatures.iter().any(|s| lower.contains(s))
+            || (lower.contains("hit your") && lower.contains("limit"));
         if !is_transient && !is_structural {
             return None;
         }
@@ -1609,13 +1613,11 @@ impl ClaudeAgent {
             return Some(Duration::from_secs(secs));
         }
         if is_structural {
-            // 45 min default — Anthropic 5-hour window. With
-            // MAX_RATE_LIMIT_RETRIES=8 this gives ~6h cumulative
-            // wait, outlasting the rate window with margin. Older
-            // 1h × 4 retries = 4h cut off exactly inside the window
-            // and triggered the empty-fill corruption (issue #402,
-            // 2026-05-09). Caller clamps to remaining phase budget.
-            Some(Duration::from_secs(2700))
+            // `limit_wait` (45 min by default) × `limit_retries` (8)
+            // outlasts the 5-hour window. Older 1h × 4 retries = 4h
+            // cut off inside the window and triggered the empty-fill
+            // corruption (issue #402, 2026-05-09).
+            Some(limit_wait)
         } else {
             // Transient: zero-sentinel; caller applies progressive
             // backoff (30 s → 240 s).
@@ -1708,21 +1710,24 @@ impl ClaudeAgent {
                     // because run_phase only bubbles non-zero failures
                     // here (success returns Ok above).
                     let msg = format!("{err:?}");
-                    let Some(hint) = Self::is_rate_limited(&msg, 1) else {
+                    let limit_wait = Duration::from_secs(self.claude_config.limit_wait_secs);
+                    let Some(hint) = Self::is_rate_limited(&msg, 1, limit_wait) else {
                         return Err(err);
                     };
-                    if rl_attempt >= Self::MAX_RATE_LIMIT_RETRIES {
+                    if rl_attempt >= self.claude_config.limit_retries {
                         tracing::error!(
                             agent = %self.name,
                             phase = %phase,
                             attempt = rl_attempt,
                             "Rate-limit retries exhausted; surfacing error"
                         );
-                        return Err(err.context(format!(
-                            "claude agent '{}': phase '{phase}' rate-limited; \
-                             gave up after {rl_attempt} retries",
-                            self.name
-                        )));
+                        return Err(err
+                            .context(format!(
+                                "claude agent '{}': phase '{phase}' rate-limited; \
+                                 gave up after {rl_attempt} retries",
+                                self.name
+                            ))
+                            .context(super::unavailable::Unavailable::of(&msg)));
                     }
                     // A rate-limit / credit reset is EXTERNAL — waiting for it is not the
                     // agent being slow, so the wait must NOT be clamped to the phase
@@ -2058,7 +2063,7 @@ impl ClaudeAgent {
         // upstream can't classify failures correctly when the
         // stderr position is zeroed out (CR PR #349 finding).
         let captured_stderr: String = match process_result {
-            Ok(Ok((_, stderr_str, status))) => {
+            Ok(Ok((stdout_str, stderr_str, status))) => {
                 if !stderr_str.is_empty() {
                     for line in stderr_str.lines() {
                         tracing::warn!(agent = %agent_name, "[claude stderr] {line}");
@@ -2066,7 +2071,8 @@ impl ClaudeAgent {
                 }
                 if !status.success() {
                     let code = status.code().unwrap_or(-1);
-                    let snippet: String = stderr_str.chars().take(500).collect();
+                    let reported = failure_output(&stderr_str, &stdout_str);
+                    let snippet: String = reported.chars().take(500).collect();
                     emit_claude_subprocess_exit(
                         ctx,
                         &session_id_for_telemetry,
@@ -2079,7 +2085,7 @@ impl ClaudeAgent {
                             "claude agent '{}': process exited with code {code}: {snippet}",
                             self.name
                         ),
-                        stderr_str,
+                        reported,
                         code,
                         None,
                     ));
@@ -2789,6 +2795,24 @@ pub(super) const NSED_TOOL_INSTRUCTIONS: &str = "<tool_instructions>\n\
      This is the ONLY way to deliver your output. Do NOT just print text.\n\
      - Your response is NOT captured from stdout — only the tool call result counts.\n\
      </tool_instructions>";
+
+/// What a failed claude run reported: its stderr, then the text of the error
+/// result it printed on stdout. `claude --print --output-format json` reports
+/// a turn that ended in an error, such as a usage-limit notice, as a result
+/// with `is_error` set, and may leave stderr empty.
+fn failure_output(stderr: &str, stdout: &str) -> String {
+    let error_result = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|v| v.get("is_error").and_then(|e| e.as_bool()) == Some(true))
+        .and_then(|v| v.get("result")?.as_str().map(str::to_string));
+    match (stderr.trim(), error_result) {
+        ("", Some(said)) => said,
+        (_, Some(said)) => format!("{stderr}\n{said}"),
+        (_, None) => stderr.to_string(),
+    }
+}
 
 /// The running session totals in the result `claude --print --output-format
 /// json` prints: tokens by kind summed over `modelUsage` (subagents included),
@@ -5298,13 +5322,16 @@ mod tests {
         }
     }
 
+    const LIMIT_WAIT: Duration =
+        Duration::from_secs(crate::agents::config::DEFAULT_LIMIT_WAIT_SECS);
+
     #[test]
     fn is_rate_limited_recognises_anthropic_signatures() {
         // Exit 0 is never rate-limited regardless of stderr.
-        assert!(ClaudeAgent::is_rate_limited("rate_limit_error: blah", 0).is_none());
+        assert!(ClaudeAgent::is_rate_limited("rate_limit_error: blah", 0, LIMIT_WAIT).is_none());
 
         // No matching signatures → None.
-        assert!(ClaudeAgent::is_rate_limited("connection refused", 1).is_none());
+        assert!(ClaudeAgent::is_rate_limited("connection refused", 1, LIMIT_WAIT).is_none());
 
         // Transient signatures → Some(0) (caller applies progressive backoff).
         for stderr in [
@@ -5317,7 +5344,7 @@ mod tests {
             "overloaded_error: please wait",
             "model overloaded",
         ] {
-            let hit = ClaudeAgent::is_rate_limited(stderr, 1);
+            let hit = ClaudeAgent::is_rate_limited(stderr, 1, LIMIT_WAIT);
             assert_eq!(
                 hit,
                 Some(Duration::from_secs(0)),
@@ -5325,10 +5352,11 @@ mod tests {
             );
         }
 
-        // Structural usage-window → Some(2700) (45 min default).
-        // Sized so MAX_RATE_LIMIT_RETRIES=8 × 45min = 6h cumulative
-        // outlasts Anthropic's 5h window with margin (issue #402).
+        // Structural usage-window → the configured limit wait, the CLI's
+        // own "You've hit your … limit" notice included.
         for stderr in [
+            "You've hit your 5-hour limit · resets 7am (Europe/Madrid)",
+            "You've hit your limit",
             "5-hour usage limit reached",
             "5 hour usage limit hit",
             "usage limit reached",
@@ -5337,11 +5365,11 @@ mod tests {
             "quota_exceeded",
             "quota exceeded",
         ] {
-            let hit = ClaudeAgent::is_rate_limited(stderr, 1);
+            let hit = ClaudeAgent::is_rate_limited(stderr, 1, LIMIT_WAIT);
             assert_eq!(
                 hit,
-                Some(Duration::from_secs(2700)),
-                "structural signature should default to 45 min: {stderr:?}"
+                Some(LIMIT_WAIT),
+                "structural signature should wait the limit wait: {stderr:?}"
             );
         }
     }
@@ -5380,9 +5408,41 @@ mod tests {
         // The payoff: the rate-limit loop's detector now fires on this error,
         // routing it to the long-backoff path instead of a fast transient fail.
         assert!(
-            ClaudeAgent::is_rate_limited(&bubbled, code).is_some(),
+            ClaudeAgent::is_rate_limited(&bubbled, code, LIMIT_WAIT).is_some(),
             "a rate-limit reaped from a broken-pipe exit must be detectable"
         );
+    }
+
+    #[tokio::test]
+    async fn reap_stdin_write_failure_reads_a_limit_notice_from_stdout() {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"echo '{"type":"result","is_error":true,"result":"You hit your limit · resets 7am"}'; exit 1"#)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mock claude");
+        let epipe =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Broken pipe (os error 32)");
+        let (err, output, code) =
+            ClaudeAgent::reap_stdin_write_failure(&mut child, epipe, "TestBot").await;
+        assert_eq!(output, "You hit your limit · resets 7am");
+        assert!(ClaudeAgent::is_rate_limited(&format!("{err:?}"), code, LIMIT_WAIT).is_some());
+    }
+
+    #[test]
+    fn failure_output_adds_the_error_result_from_stdout() {
+        let result = r#"{"type":"result","is_error":true,"result":"limit hit"}"#;
+        assert_eq!(failure_output("", result), "limit hit");
+        assert_eq!(
+            failure_output("warn\n", &format!("noise\n{result}\n")),
+            "warn\n\nlimit hit"
+        );
+        // A successful result and text that is not JSON add nothing.
+        let ok = r#"{"type":"result","is_error":false,"result":"fine"}"#;
+        assert_eq!(failure_output("boom", ok), "boom");
+        assert_eq!(failure_output("", "plain text"), "");
     }
 
     #[tokio::test]
@@ -5401,7 +5461,7 @@ mod tests {
         let (err, _stderr, code) =
             ClaudeAgent::reap_stdin_write_failure(&mut child, epipe, "TestBot").await;
         assert!(
-            ClaudeAgent::is_rate_limited(&format!("{err:?}"), code).is_none(),
+            ClaudeAgent::is_rate_limited(&format!("{err:?}"), code, LIMIT_WAIT).is_none(),
             "a non-rate-limit crash must not be classified as rate-limited"
         );
     }
@@ -5409,11 +5469,15 @@ mod tests {
     #[test]
     fn is_rate_limited_explicit_retry_after_overrides_class_default() {
         // Transient + retry-after → use the hint instead of zero-sentinel.
-        let h = ClaudeAgent::is_rate_limited("rate_limit_error retry-after: 47", 1);
+        let h = ClaudeAgent::is_rate_limited("rate_limit_error retry-after: 47", 1, LIMIT_WAIT);
         assert_eq!(h, Some(Duration::from_secs(47)));
 
         // Structural + retry-after → use hint instead of 1h default.
-        let h = ClaudeAgent::is_rate_limited("5-hour usage limit; please retry in 1200s", 1);
+        let h = ClaudeAgent::is_rate_limited(
+            "5-hour usage limit; please retry in 1200s",
+            1,
+            LIMIT_WAIT,
+        );
         assert_eq!(h, Some(Duration::from_secs(1200)));
     }
 

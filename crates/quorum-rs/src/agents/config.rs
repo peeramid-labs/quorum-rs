@@ -787,6 +787,31 @@ pub struct ClaudeProviderConfig {
     /// Example: `["--verbose", "--no-session-persistence"]`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+
+    /// How many times a phase waits for a usage limit or an overload to clear
+    /// before it reports the failure. An agent a person is waiting on sets `0`,
+    /// so the limit reaches them at once.
+    #[serde(default = "default_limit_retries")]
+    pub limit_retries: u32,
+
+    /// Seconds each of those waits lasts when the CLI names no retry time.
+    #[serde(default = "default_limit_wait_secs")]
+    pub limit_wait_secs: u64,
+}
+
+/// Default [`ClaudeProviderConfig::limit_retries`]: eight waits of
+/// [`DEFAULT_LIMIT_WAIT_SECS`] outlast a 5-hour usage window.
+pub const DEFAULT_LIMIT_RETRIES: u32 = 8;
+
+/// Default [`ClaudeProviderConfig::limit_wait_secs`]: 45 minutes.
+pub const DEFAULT_LIMIT_WAIT_SECS: u64 = 2700;
+
+fn default_limit_retries() -> u32 {
+    DEFAULT_LIMIT_RETRIES
+}
+
+fn default_limit_wait_secs() -> u64 {
+    DEFAULT_LIMIT_WAIT_SECS
 }
 
 /// Sub-agent definition for Claude CLI `--agents` flag.
@@ -884,6 +909,8 @@ impl Default for ClaudeProviderConfig {
             agents: HashMap::new(),
             extra_args: Vec::new(),
             writable: false,
+            limit_retries: DEFAULT_LIMIT_RETRIES,
+            limit_wait_secs: DEFAULT_LIMIT_WAIT_SECS,
         }
     }
 }
@@ -2241,6 +2268,18 @@ provider_config:
         );
         let persona = parse_agent_persona(&yaml);
         assert_eq!(persona.as_deref(), Some("lead\n\nfrom-md\n\n\ntail"));
+    }
+
+    #[test]
+    fn claude_limit_waits_parse_and_default_to_the_batch_values() {
+        let unset = serde_yaml::from_str::<ClaudeProviderConfig>("{}").unwrap();
+        assert_eq!(unset.limit_retries, DEFAULT_LIMIT_RETRIES);
+        assert_eq!(unset.limit_wait_secs, DEFAULT_LIMIT_WAIT_SECS);
+        assert_eq!(unset, ClaudeProviderConfig::default());
+        let short =
+            serde_yaml::from_str::<ClaudeProviderConfig>("limit_retries: 0\nlimit_wait_secs: 5\n")
+                .unwrap();
+        assert_eq!((short.limit_retries, short.limit_wait_secs), (0, 5));
     }
 
     #[test]
