@@ -46,6 +46,7 @@ pub trait ProviderFactory: Send + Sync {
     async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>>;  // default: the `models:` block
     fn direct_model(&self, agent_config: &AgentConfig, provider: &ProviderEntry)
         -> Option<Box<dyn AiModel>>;  // default: None; the model `quorum smoke` calls
+    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal>;  // default: None
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
@@ -98,12 +99,20 @@ They differ where the two programs differ:
 | Our MCP server | `--mcp-config` file | a `-c mcp_servers.nsed=…` override for the one run, its tools approved |
 | Own tools, default | `bypassPermissions`; `Write`, `Edit`, `NotebookEdit` and `git` in Bash blocked unless `writable` | `approval_policy = "never"`; the `read-only` sandbox, `workspace-write` with `writable`, any mode with `sandbox_mode` |
 | Recovering a lost submit | scans Claude's session transcript | reads the `mcp_tool_call` event of the run |
-| Plan limit wait | 45 minutes, or the stated `retry-after` | until the reset time Codex prints, else 45 minutes |
+| Plan limit wait | the stated `retry-after`, else the agent's `limits.wait_secs` | until the reset time Codex prints, else the agent's `limits.wait_secs` |
 | Program check | none | at start: present, at least 0.178.0, signed in (warning only) |
 | Telemetry | `claude_subprocess_*` events | none of its own |
 | Usage reported | tokens and `total_cost_usd` from the JSON result | tokens from `turn.completed` |
 | Budget cap | `max_budget_usd` | none in Codex |
 | Dashboard chat | `ChatCapable` | not offered |
+
+## Usage limits and outages
+
+Every provider meets the same situations: an account at its usage limit, a provider asking to slow down, a provider that is down. What differs is only how each one says so: the Claude CLI prints a notice, Codex an error event, an HTTP API a status code. So recognising a limit belongs to the provider's factory, as `limit_signal`, and everything after it belongs to the registry. `ProviderRegistry::build_agent` wraps each agent it builds in one wait-and-retry loop that asks the factory about every failed phase, waits under the agent's `limits:` policy and, once the retries run out, attaches an `Unavailable` notice that the worker reports the same way for every provider.
+
+The seam sits on the factory, beside `requires_api_key` and `models`, because the registry already holds the factory of every agent it builds; the loop then needs no cooperation from the agent, and `NsedAgent` stays the deliberation contract alone. A factory that does not override `limit_signal` recognises nothing, so its agents' errors reach the worker unchanged. An agent built outside the registry, for example with `ClaudeAgent::new`, runs without the loop.
+
+A wait for the provider is not work the agent does, so the phase's work budget does not shorten it.
 
 ## Listing models
 

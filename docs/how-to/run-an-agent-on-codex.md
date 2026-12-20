@@ -73,7 +73,7 @@ At start the agent checks once that `codex` exists and is new enough, and logs w
 | `the Codex CLI was not found at codex` | Install it, or set `provider_config.binary` to its path. |
 | `Codex CLI x is older than 0.178.0` | `npm install -g @openai/codex`. |
 | `Codex is not signed in on this machine` | Run `codex login` or `codex login --with-api-key` as the user that runs quorum. |
-| `the Codex plan limit is reached; it resets at …` | Nothing: the agent waits until the reset time (45 minutes when Codex names none) and retries, up to eight times. |
+| `the Codex plan limit is reached; it resets at …` | Nothing: the agent waits until the reset time and retries under its `limits:` policy (see [Run an agent fleet](run-an-agent-fleet.md#set-how-an-agent-waits-out-usage-limits-and-outages)). |
 | `the model is not available to Codex` | Set `model_name` to a model your plan offers, or `custom`. |
 
 Codex's error output is redacted before quorum logs or returns it.

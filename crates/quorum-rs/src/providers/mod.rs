@@ -50,6 +50,7 @@ use tracing::warn;
 
 use crate::agents::NsedAgent;
 use crate::agents::config::AgentConfig;
+use crate::agents::limits::{LimitRetry, LimitSignal};
 use crate::config::ProviderEntry;
 use crate::llms::AiModel;
 
@@ -130,6 +131,16 @@ pub trait ProviderFactory: Send + Sync {
         _agent_config: &AgentConfig,
         _provider: &ProviderEntry,
     ) -> Option<Box<dyn AiModel>> {
+        None
+    }
+
+    /// Whether `error`, from a phase of an agent this factory built, reports
+    /// a usage limit, an overloaded provider or an outage. A recognised limit
+    /// makes the phase wait and run again under the agent's
+    /// [`LimitPolicy`](crate::agents::limits::LimitPolicy), then report the
+    /// agent [`Unavailable`](crate::agents::limits::Unavailable). Defaults to
+    /// `None`: every error reaches the worker as the agent returned it.
+    fn limit_signal(&self, _error: &anyhow::Error) -> Option<LimitSignal> {
         None
     }
 
@@ -235,7 +246,9 @@ impl ProviderRegistry {
 
     /// Dispatch to the matching factory. Unknown `provider_type`s are
     /// skipped (`Ok(None)`) with a warning that lists the supported
-    /// set — mirroring the old catch-all arm.
+    /// set — mirroring the old catch-all arm. The agent built waits out the
+    /// limits its factory recognises ([`ProviderFactory::limit_signal`])
+    /// under [`AgentConfig::limit_policy`].
     pub fn build_agent(
         &self,
         provider_type: &str,
@@ -243,7 +256,9 @@ impl ProviderRegistry {
         provider: &ProviderEntry,
     ) -> Result<Option<Arc<dyn NsedAgent>>> {
         match self.factories.get(provider_type) {
-            Some(factory) => factory.build_agent(agent_config, provider),
+            Some(factory) => Ok(factory.build_agent(agent_config, provider)?.map(|agent| {
+                LimitRetry::wrap(agent, agent_config.limit_policy(), Arc::clone(factory))
+            })),
             None => {
                 warn!(
                     agent = %agent_config.name,
@@ -641,5 +656,118 @@ agents:
             .expect("custom factory must build")
             .expect("custom factory must yield an agent");
         assert_eq!(agent.name(), "custom-agent");
+    }
+
+    /// A third-party agent whose every phase fails with "quota spent".
+    #[derive(Debug, Clone, Default)]
+    struct QuotaBoundAgent(Arc<std::sync::atomic::AtomicU32>);
+
+    #[async_trait::async_trait]
+    impl NsedAgent for QuotaBoundAgent {
+        async fn propose(
+            &self,
+            _context: &crate::agents::AgentContext,
+        ) -> Result<crate::agents::Proposal> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("quota spent")
+        }
+        async fn evaluate(
+            &self,
+            _context: &crate::agents::AgentContext,
+        ) -> Result<Vec<(String, crate::agents::Evaluation)>> {
+            unreachable!("not exercised in this test")
+        }
+        fn name(&self) -> String {
+            "spent".to_string()
+        }
+    }
+
+    /// A third-party provider of [`QuotaBoundAgent`]; `classifies` says whether
+    /// it overrides [`ProviderFactory::limit_signal`].
+    struct QuotaBoundProvider {
+        runs: Arc<std::sync::atomic::AtomicU32>,
+        classifies: bool,
+    }
+
+    impl ProviderFactory for QuotaBoundProvider {
+        fn provider_type(&self) -> &str {
+            "spent"
+        }
+        fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
+            use crate::agents::limits::LimitKind;
+            (self.classifies && error.to_string() == "quota spent")
+                .then(|| LimitSignal::new(LimitKind::UsageLimit).with_resets("tomorrow"))
+        }
+        fn build_agent(
+            &self,
+            _agent_config: &AgentConfig,
+            _provider: &ProviderEntry,
+        ) -> Result<Option<Arc<dyn NsedAgent>>> {
+            Ok(Some(Arc::new(QuotaBoundAgent(self.runs.clone()))))
+        }
+    }
+
+    /// Builds the `spent` agent through a registry, its policy two retries
+    /// of no wait, proposes once; returns the error and the run count.
+    async fn spent_propose(classifies: bool) -> (anyhow::Error, u32) {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut registry = ProviderRegistry::empty();
+        registry.register(Arc::new(QuotaBoundProvider {
+            runs: runs.clone(),
+            classifies,
+        }));
+        let (cfg, provider) = resolve(
+            r#"
+providers:
+  mine:
+    type: spent
+    api_key: "sk-real-key"
+agents:
+  - name: my-agent
+    provider_id: mine
+    model_name: m
+    limits:
+      retries: 2
+      wait_secs: 0
+"#,
+            "my-agent",
+        );
+        let built = registry
+            .build_agent("spent", &cfg, &provider)
+            .unwrap()
+            .unwrap();
+        let err = built
+            .propose(&crate::agents::AgentContext::default())
+            .await
+            .unwrap_err();
+        (err, runs.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_third_party_factory_with_no_classifier_gets_its_errors_unchanged() {
+        let (err, runs) = spent_propose(false).await;
+        assert_eq!(runs, 1);
+        assert_eq!(format!("{err:#}"), "quota spent");
+        assert!(
+            err.downcast_ref::<crate::agents::limits::Unavailable>()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_third_party_classifier_gets_the_shared_retries_and_notice() {
+        use crate::agents::limits::Unavailable;
+        let (err, runs) = spent_propose(true).await;
+        assert_eq!(runs, 3, "one run and two retries");
+        assert_eq!(
+            err.downcast_ref::<Unavailable>(),
+            Some(&Unavailable::LimitReached {
+                resets: Some("tomorrow".into())
+            })
+        );
+        assert_eq!(
+            err.to_string(),
+            "the model account reached its usage limit, which resets tomorrow"
+        );
     }
 }
