@@ -1315,15 +1315,11 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 
         let pid: i32 = fake.read("grandchild.1").trim().parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+        let ended = || crate::providers::cli_base::process_ended(pid);
+        while !ended() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_ne!(
-            unsafe { libc::kill(pid, 0) },
-            0,
-            "the grandchild outlived the timeout"
-        );
+        assert!(ended(), "the grandchild outlived the timeout");
         assert_eq!(fake.runs(), 1, "no budget is left for a retry");
     }
 
