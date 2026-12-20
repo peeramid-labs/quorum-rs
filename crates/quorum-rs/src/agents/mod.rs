@@ -3,6 +3,7 @@ pub mod claude_recovery;
 pub(crate) mod codex_agent;
 pub mod config;
 pub mod exec_agent;
+pub mod limits;
 pub mod mcp_agent;
 pub mod mcp_tools;
 pub mod nsed_agent;

@@ -132,6 +132,32 @@ fn direct_model(
 }
 ```
 
+### Recognise your provider's usage limits and outages
+
+Return a `LimitSignal` from `ProviderFactory::limit_signal` for an error that reports a usage limit, an overloaded provider or an outage. The registry then runs that phase again under the agent's `limits:` policy and, when the retries run out, fails it with an `Unavailable` notice the worker reports as `limit_reached` or `model_unavailable`. Without an override, every error reaches the worker as your agent returned it.
+
+```rust
+use std::time::Duration;
+use quorum_rs::agents::limits::{LimitKind, LimitSignal};
+
+impl ProviderFactory for CodexFactory {
+    // provider_type and build_agent as above
+
+    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
+        let text = format!("{error:#}");
+        if text.contains("plan limit reached") {
+            return Some(LimitSignal::new(LimitKind::UsageLimit).with_resets("in 2 hours"));
+        }
+        if text.contains("status 429") {
+            return Some(LimitSignal::new(LimitKind::Overloaded).with_retry_after(Duration::from_secs(20)));
+        }
+        None
+    }
+}
+```
+
+Your agent returns the error and keeps no retry loop of its own.
+
 ## 3. Register it and serve
 
 ```rust

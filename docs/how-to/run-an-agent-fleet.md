@@ -281,6 +281,35 @@ The subprocess receives deliberation context on stdin and writes
 its result to stdout wrapped in delimiter tokens. See the
 [exec protocol reference](../reference/exec-agent-protocol.md).
 
+### Set how an agent waits out usage limits and outages
+
+When a phase fails because the model account reached a usage limit,
+or the provider is overloaded or down, the agent waits and runs the
+phase again, up to `retries` times, before it reports itself
+unavailable. A usage-limit wait lasts until the reset time the
+provider names, else `wait_secs`; an overload or an outage waits 30
+seconds, doubling to 4 minutes. The defaults are 8 retries and
+2700 seconds. The `claude`, `codex`, `openai`, `ollama` and
+`simulated` providers recognise their own limits.
+
+For an agent a person is waiting on, report the limit at once:
+
+```yaml
+  - name: cortex-claude
+    provider_id: claude_cli
+    model_name: claude-sonnet-4
+    limits:
+      retries: 0
+```
+
+The failure then carries `reason: limit_reached` with the reset time
+the provider printed as `resets`, or `reason: model_unavailable`.
+
+The keys `provider_config.limit_retries` and
+`provider_config.limit_wait_secs` still load, as `limits.retries` and
+`limits.wait_secs`, and log a deprecation warning; a `limits:` block
+replaces them.
+
 ## Step 3 — run
 
 Pointing at production:
