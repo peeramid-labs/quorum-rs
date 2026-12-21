@@ -2705,7 +2705,7 @@ mod tests {
 
     #[test]
     fn test_generic_proposal_cuts_a_long_task_at_a_character_boundary() {
-        let task = format!("{}ä wie lang ist die Kündigungsfrist", "x".repeat(119));
+        let task = format!("{}é and the rest of the sentence", "x".repeat(119));
         let (thought, _) = SimulatedModel::generic_proposal("Agent_A", 1, Some(&task));
         let cut: String = task.chars().take(TASK_SNIPPET_CHARS).collect();
         assert!(thought.contains(&format!("\"{cut}...\"")), "{thought}");
