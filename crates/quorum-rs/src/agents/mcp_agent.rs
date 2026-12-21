@@ -1141,16 +1141,6 @@ pub struct ClaudeAgent {
 }
 
 impl ClaudeAgent {
-    /// Maximum rate-limit retries per phase. Sized to outlast
-    /// Anthropic's 5-hour heavy-use window: 8 attempts × structural
-    /// 45min sleep (see `is_rate_limited` defaults below) yields
-    /// ~6h cumulative wait, with margin past the rate window.
-    /// Earlier value (4 × 1h = 4h) cut off exactly while the window
-    /// was still active and surfaced as task failure → orch's
-    /// fabricator fired → run contaminated with empties (issue #402,
-    /// 2026-05-09 incident).
-    pub(super) const MAX_RATE_LIMIT_RETRIES: u32 = 8;
-
     /// Create a new ClaudeAgent with the given prompt set.
     ///
     /// The caller provides the `PromptSet` implementation — this decouples the
@@ -1537,50 +1527,42 @@ impl ClaudeAgent {
     /// Read that stderr, capture the exit code, and fold the stderr into the error
     /// message so the rate-limit loop (which substring-matches the bubbled
     /// `{err:?}`) detects the limit and backs off through the usage window instead.
-    /// Returns `(error_with_stderr, stderr, exit_code)`.
+    /// Returns `(error, reported, exit_code)`, `reported` being what
+    /// [`failure_output`] gives.
     async fn reap_stdin_write_failure(
         child: &mut tokio::process::Child,
         write_err: std::io::Error,
         agent: &str,
     ) -> (anyhow::Error, String, i32) {
-        let stderr_str = match child.stderr.take() {
-            Some(mut s) => {
-                let mut buf = String::new();
-                let _ = tokio::io::AsyncReadExt::read_to_string(&mut s, &mut buf).await;
-                buf
+        async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+            let mut buf = String::new();
+            if let Some(mut p) = pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut p, &mut buf).await;
             }
-            None => String::new(),
-        };
+            buf
+        }
+        let stderr_str = drain(child.stderr.take()).await;
+        let stdout_str = drain(child.stdout.take()).await;
         let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+        let reported = failure_output(&stderr_str, &stdout_str);
         let err = anyhow::Error::from(write_err).context(format!(
             "claude agent '{agent}': exited before reading the prompt (exit {exit_code}): {}",
-            stderr_str.trim()
+            reported.trim()
         ));
-        (err, stderr_str, exit_code)
+        (err, reported, exit_code)
     }
 
-    /// Detect rate-limit / overloaded / usage-window errors in claude
-    /// CLI stderr (or in any text-form bubble of the same — `to_string`
-    /// of the anyhow error from `execute_phase_attempt` carries the
-    /// stderr snippet, so this works on both raw stderr and bubbled
-    /// error text).
-    ///
-    /// Returns:
-    /// - `None` when the error is not rate-limit-related.
-    /// - `Some(Duration::ZERO)` for transient overload (`overloaded_error`,
-    ///   `429`, `rate_limit_error` without explicit retry-after) —
-    ///   caller applies its own progressive backoff.
-    /// - `Some(>0)` for structural usage-window hits (`5-hour usage
-    ///   limit`, `quota_exceeded`, `weekly limit`) → 1 hour default;
-    ///   or any explicit numeric retry-after parsed from the message.
-    ///
-    /// `exit_code` is checked too: claude returns non-zero on
-    /// rate-limit; exit 0 cannot be a rate-limit case.
-    fn is_rate_limited(stderr: &str, exit_code: i32) -> Option<Duration> {
-        if exit_code == 0 {
-            return None;
-        }
-        let lower = stderr.to_lowercase();
+    /// The limit a failed claude run reported in `text`, its stderr or the
+    /// text of its bubbled error: a usage window (`5-hour usage limit`,
+    /// `You've hit your … limit`, `quota_exceeded`, `weekly limit`) is a
+    /// [`LimitKind::UsageLimit`](super::limits::LimitKind::UsageLimit) with the
+    /// reset time the notice names; a rate limit or an overload (`429`,
+    /// `rate_limit_error`, `overloaded_error`) is
+    /// [`LimitKind::Overloaded`](super::limits::LimitKind::Overloaded). A
+    /// numeric retry-after in the text is the signal's retry time.
+    pub(crate) fn limit_signal(text: &str) -> Option<super::limits::LimitSignal> {
+        use super::limits::{LimitKind, LimitSignal};
+        let lower = text.to_lowercase();
         let transient_signatures = [
             "rate_limit_error",
             "rate limit exceeded",
@@ -1600,27 +1582,23 @@ impl ClaudeAgent {
             "quota_exceeded",
             "quota exceeded",
         ];
-        let is_transient = transient_signatures.iter().any(|s| lower.contains(s));
-        let is_structural = structural_signatures.iter().any(|s| lower.contains(s));
-        if !is_transient && !is_structural {
-            return None;
-        }
-        if let Some(secs) = Self::parse_retry_after_secs(&lower) {
-            return Some(Duration::from_secs(secs));
-        }
-        if is_structural {
-            // 45 min default — Anthropic 5-hour window. With
-            // MAX_RATE_LIMIT_RETRIES=8 this gives ~6h cumulative
-            // wait, outlasting the rate window with margin. Older
-            // 1h × 4 retries = 4h cut off exactly inside the window
-            // and triggered the empty-fill corruption (issue #402,
-            // 2026-05-09). Caller clamps to remaining phase budget.
-            Some(Duration::from_secs(2700))
+        let is_structural = structural_signatures.iter().any(|s| lower.contains(s))
+            || (lower.contains("hit your") && lower.contains("limit"));
+        let mut signal = if is_structural {
+            let signal = LimitSignal::new(LimitKind::UsageLimit);
+            match resets_in(text) {
+                Some(at) => signal.with_resets(at),
+                None => signal,
+            }
+        } else if transient_signatures.iter().any(|s| lower.contains(s)) {
+            LimitSignal::new(LimitKind::Overloaded)
         } else {
-            // Transient: zero-sentinel; caller applies progressive
-            // backoff (30 s → 240 s).
-            Some(Duration::from_secs(0))
+            return None;
+        };
+        if let Some(secs) = Self::parse_retry_after_secs(&lower) {
+            signal = signal.with_retry_after(Duration::from_secs(secs));
         }
+        Some(signal)
     }
 
     /// Parse a numeric retry-after hint from error text. Recognizes
@@ -1650,102 +1628,6 @@ impl ClaudeAgent {
             }
         }
         None
-    }
-
-    /// Progressive backoff for rate-limit retries. Sequence: 30s,
-    /// 60s, 120s, 240s. Caps at 240s so a 5-hour usage limit doesn't
-    /// burn an entire phase budget on a single sleep — caller can
-    /// keep retrying or surface the error after MAX_RATE_LIMIT_RETRIES.
-    fn rate_limit_backoff(attempt: u32) -> Duration {
-        let base = 30u64;
-        let secs = base.saturating_mul(1u64 << attempt.min(3));
-        Duration::from_secs(secs)
-    }
-
-    /// How long to sleep before the next rate-limit retry: the server's
-    /// `retry-after` hint when present, else the structural [`rate_limit_backoff`].
-    /// Deliberately takes NO phase budget — an external reset wait is not the agent's
-    /// work time, so it is never shortened to fit the phase SLA (the regression that
-    /// made rate-limited jobs give up + complete early instead of waiting for reset).
-    pub(super) fn rate_limit_sleep(hint: Duration, attempt: u32) -> Duration {
-        if hint.is_zero() {
-            Self::rate_limit_backoff(attempt)
-        } else {
-            hint
-        }
-    }
-
-    /// Outer rate-limit retry wrapper around `run_phase`. Reads the
-    /// failed attempt's anyhow message (which carries the stderr
-    /// snippet in dev's recovery design) for rate-limit / overloaded
-    /// signatures and sleeps with progressive backoff before retrying
-    /// — `--resume` picks back up from the last completed user turn.
-    /// Cap at `MAX_RATE_LIMIT_RETRIES`; clamp every sleep to the
-    /// remaining phase budget so a single sleep can't burn the
-    /// whole window. Non-rate-limit errors bubble up unchanged. CR
-    /// review on PR #327.
-    async fn run_phase_with_rate_limit_retry(
-        &self,
-        phase: &str,
-        prompt: &str,
-        full_prompt: &str,
-        ctx: &AgentContext,
-    ) -> Result<super::mcp_tools::McpResult> {
-        // Note: the phase work-budget (`ctx.phase_budget_remaining_secs`) bounds the
-        // actual claude call inside `run_phase`; it deliberately does NOT bound the
-        // rate-limit wait below — an external reset is not the agent's work time.
-        let mut rl_attempt: u32 = 0;
-        loop {
-            match self.run_phase(phase, prompt, full_prompt, ctx).await {
-                Ok(result) => return Ok(result),
-                Err(err) => {
-                    // run_phase's anyhow message embeds the failing
-                    // process's stderr snippet (see execute_phase_attempt
-                    // line `process exited with code N: <snippet>`),
-                    // so substring-matching the bubbled message
-                    // catches the same rate-limit signatures the
-                    // claude-CLI stderr would carry. Pass exit_code=1
-                    // because run_phase only bubbles non-zero failures
-                    // here (success returns Ok above).
-                    let msg = format!("{err:?}");
-                    let Some(hint) = Self::is_rate_limited(&msg, 1) else {
-                        return Err(err);
-                    };
-                    if rl_attempt >= Self::MAX_RATE_LIMIT_RETRIES {
-                        tracing::error!(
-                            agent = %self.name,
-                            phase = %phase,
-                            attempt = rl_attempt,
-                            "Rate-limit retries exhausted; surfacing error"
-                        );
-                        return Err(err.context(format!(
-                            "claude agent '{}': phase '{phase}' rate-limited; \
-                             gave up after {rl_attempt} retries",
-                            self.name
-                        )));
-                    }
-                    // A rate-limit / credit reset is EXTERNAL — waiting for it is not the
-                    // agent being slow, so the wait must NOT be clamped to the phase
-                    // work-budget (`phase_budget_remaining_secs`, ~SLA seconds). Clamping
-                    // it there turned the structural ~45min reset wait into a ~budget-sized
-                    // sleep that woke still-limited, then bailed "no budget left" → the
-                    // agent failed and the job completed with survivors instead of waiting
-                    // for the reset and continuing (regression of the #402 design: 8 ×
-                    // ~45min ≈ outlasts Anthropic's 5h window). Bound solely by
-                    // MAX_RATE_LIMIT_RETRIES (checked above); sleep the full suggested wait.
-                    let sleep = Self::rate_limit_sleep(hint, rl_attempt);
-                    tracing::warn!(
-                        agent = %self.name,
-                        phase = %phase,
-                        attempt = rl_attempt,
-                        sleep_secs = sleep.as_secs(),
-                        "Claude CLI hit rate-limit / overloaded — waiting for reset (not clamped to phase budget), then retrying"
-                    );
-                    tokio::time::sleep(sleep).await;
-                    rl_attempt += 1;
-                }
-            }
-        }
     }
 
     /// Returns `true` if the error output indicates a missing/expired session,
@@ -2058,7 +1940,7 @@ impl ClaudeAgent {
         // upstream can't classify failures correctly when the
         // stderr position is zeroed out (CR PR #349 finding).
         let captured_stderr: String = match process_result {
-            Ok(Ok((_, stderr_str, status))) => {
+            Ok(Ok((stdout_str, stderr_str, status))) => {
                 if !stderr_str.is_empty() {
                     for line in stderr_str.lines() {
                         tracing::warn!(agent = %agent_name, "[claude stderr] {line}");
@@ -2066,7 +1948,8 @@ impl ClaudeAgent {
                 }
                 if !status.success() {
                     let code = status.code().unwrap_or(-1);
-                    let snippet: String = stderr_str.chars().take(500).collect();
+                    let reported = failure_output(&stderr_str, &stdout_str);
+                    let snippet: String = reported.chars().take(500).collect();
                     emit_claude_subprocess_exit(
                         ctx,
                         &session_id_for_telemetry,
@@ -2079,7 +1962,7 @@ impl ClaudeAgent {
                             "claude agent '{}': process exited with code {code}: {snippet}",
                             self.name
                         ),
-                        stderr_str,
+                        reported,
                         code,
                         None,
                     ));
@@ -2790,6 +2673,35 @@ pub(super) const NSED_TOOL_INSTRUCTIONS: &str = "<tool_instructions>\n\
      - Your response is NOT captured from stdout — only the tool call result counts.\n\
      </tool_instructions>";
 
+/// What a failed claude run reported: its stderr, then the text of the error
+/// result it printed on stdout. `claude --print --output-format json` reports
+/// a turn that ended in an error, such as a usage-limit notice, as a result
+/// with `is_error` set, and may leave stderr empty.
+fn failure_output(stderr: &str, stdout: &str) -> String {
+    let error_result = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|v| v.get("is_error").and_then(|e| e.as_bool()) == Some(true))
+        .and_then(|v| v.get("result")?.as_str().map(str::to_string));
+    match (stderr.trim(), error_result) {
+        ("", Some(said)) => said,
+        (_, Some(said)) => format!("{stderr}\n{said}"),
+        (_, None) => stderr.to_string(),
+    }
+}
+
+/// The text after `resets ` up to the end of its line, e.g. `7am
+/// (Europe/Madrid)` in `You've hit your 5-hour limit · resets 7am
+/// (Europe/Madrid)`.
+fn resets_in(text: &str) -> Option<String> {
+    const MARK: &str = "resets ";
+    let at = text.find(MARK).or_else(|| text.find("Resets "))? + MARK.len();
+    let rest = text.get(at..)?.lines().next()?;
+    let when = rest.trim().trim_end_matches(['.', '"', '\'']).trim();
+    (!when.is_empty()).then(|| when.chars().take(60).collect())
+}
+
 /// The running session totals in the result `claude --print --output-format
 /// json` prints: tokens by kind summed over `modelUsage` (subagents included),
 /// else from `usage`, and `total_cost_usd`.
@@ -3219,7 +3131,7 @@ impl NsedAgent for ClaudeAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
-            .run_phase_with_rate_limit_retry("propose", &prompt, &full_prompt, context)
+            .run_phase("propose", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
             super::mcp_tools::McpResult::Proposal {
@@ -3241,7 +3153,7 @@ impl NsedAgent for ClaudeAgent {
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
         let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
-            .run_phase_with_rate_limit_retry("evaluate", &prompt, &full_prompt, context)
+            .run_phase("evaluate", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
             super::mcp_tools::McpResult::Evaluations(evals) => Ok(with_batch_usage(
@@ -5299,14 +5211,11 @@ mod tests {
     }
 
     #[test]
-    fn is_rate_limited_recognises_anthropic_signatures() {
-        // Exit 0 is never rate-limited regardless of stderr.
-        assert!(ClaudeAgent::is_rate_limited("rate_limit_error: blah", 0).is_none());
+    fn limit_signal_recognises_anthropic_signatures() {
+        use crate::agents::limits::LimitKind;
+        assert!(ClaudeAgent::limit_signal("connection refused").is_none());
+        assert!(ClaudeAgent::limit_signal("").is_none());
 
-        // No matching signatures → None.
-        assert!(ClaudeAgent::is_rate_limited("connection refused", 1).is_none());
-
-        // Transient signatures → Some(0) (caller applies progressive backoff).
         for stderr in [
             "rate_limit_error: too many requests",
             "Rate limit exceeded for 5-min window",
@@ -5317,18 +5226,14 @@ mod tests {
             "overloaded_error: please wait",
             "model overloaded",
         ] {
-            let hit = ClaudeAgent::is_rate_limited(stderr, 1);
-            assert_eq!(
-                hit,
-                Some(Duration::from_secs(0)),
-                "transient signature should map to Some(0): {stderr:?}"
-            );
+            let hit = ClaudeAgent::limit_signal(stderr).expect(stderr);
+            assert_eq!(hit.kind, LimitKind::Overloaded, "{stderr:?}");
+            assert_eq!(hit.retry_after, None, "{stderr:?}");
         }
 
-        // Structural usage-window → Some(2700) (45 min default).
-        // Sized so MAX_RATE_LIMIT_RETRIES=8 × 45min = 6h cumulative
-        // outlasts Anthropic's 5h window with margin (issue #402).
         for stderr in [
+            "You've hit your 5-hour limit · resets 7am (Europe/Madrid)",
+            "You've hit your limit",
             "5-hour usage limit reached",
             "5 hour usage limit hit",
             "usage limit reached",
@@ -5336,14 +5241,42 @@ mod tests {
             "weekly limit exceeded",
             "quota_exceeded",
             "quota exceeded",
+            "rate_limit_error: usage limit reached",
         ] {
-            let hit = ClaudeAgent::is_rate_limited(stderr, 1);
-            assert_eq!(
-                hit,
-                Some(Duration::from_secs(2700)),
-                "structural signature should default to 45 min: {stderr:?}"
-            );
+            let hit = ClaudeAgent::limit_signal(stderr).expect(stderr);
+            assert_eq!(hit.kind, LimitKind::UsageLimit, "{stderr:?}");
+            assert_eq!(hit.retry_after, None, "{stderr:?}");
         }
+    }
+
+    #[test]
+    fn limit_signal_carries_the_reset_the_notice_names() {
+        let hit = ClaudeAgent::limit_signal(
+            "process exited with code 1: You've hit your 5-hour limit · resets 7am (Europe/Madrid)",
+        )
+        .unwrap();
+        assert_eq!(hit.resets.as_deref(), Some("7am (Europe/Madrid)"));
+        assert_eq!(
+            ClaudeAgent::limit_signal("You've hit your limit")
+                .unwrap()
+                .resets,
+            None
+        );
+        // An overload names no reset.
+        assert_eq!(
+            ClaudeAgent::limit_signal("overloaded_error resets 3pm")
+                .unwrap()
+                .resets,
+            None
+        );
+    }
+
+    #[test]
+    fn resets_in_ends_with_its_line() {
+        assert_eq!(resets_in("x: resets 3pm.\nmore").as_deref(), Some("3pm"));
+        assert_eq!(resets_in("Resets 9am").as_deref(), Some("9am"));
+        assert_eq!(resets_in("resets \nnext"), None);
+        assert_eq!(resets_in("no reset here"), None);
     }
 
     #[tokio::test]
@@ -5380,9 +5313,42 @@ mod tests {
         // The payoff: the rate-limit loop's detector now fires on this error,
         // routing it to the long-backoff path instead of a fast transient fail.
         assert!(
-            ClaudeAgent::is_rate_limited(&bubbled, code).is_some(),
+            ClaudeAgent::limit_signal(&bubbled).is_some() && code == 1,
             "a rate-limit reaped from a broken-pipe exit must be detectable"
         );
+    }
+
+    #[tokio::test]
+    async fn reap_stdin_write_failure_reads_a_limit_notice_from_stdout() {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"echo '{"type":"result","is_error":true,"result":"You hit your limit · resets 7am"}'; exit 1"#)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mock claude");
+        let epipe =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Broken pipe (os error 32)");
+        let (err, output, code) =
+            ClaudeAgent::reap_stdin_write_failure(&mut child, epipe, "TestBot").await;
+        assert_eq!(output, "You hit your limit · resets 7am");
+        assert!(ClaudeAgent::limit_signal(&format!("{err:?}")).is_some());
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn failure_output_adds_the_error_result_from_stdout() {
+        let result = r#"{"type":"result","is_error":true,"result":"limit hit"}"#;
+        assert_eq!(failure_output("", result), "limit hit");
+        assert_eq!(
+            failure_output("warn\n", &format!("noise\n{result}\n")),
+            "warn\n\nlimit hit"
+        );
+        // A successful result and text that is not JSON add nothing.
+        let ok = r#"{"type":"result","is_error":false,"result":"fine"}"#;
+        assert_eq!(failure_output("boom", ok), "boom");
+        assert_eq!(failure_output("", "plain text"), "");
     }
 
     #[tokio::test]
@@ -5401,20 +5367,17 @@ mod tests {
         let (err, _stderr, code) =
             ClaudeAgent::reap_stdin_write_failure(&mut child, epipe, "TestBot").await;
         assert!(
-            ClaudeAgent::is_rate_limited(&format!("{err:?}"), code).is_none(),
+            ClaudeAgent::limit_signal(&format!("{err:?}")).is_none() && code == 139,
             "a non-rate-limit crash must not be classified as rate-limited"
         );
     }
 
     #[test]
-    fn is_rate_limited_explicit_retry_after_overrides_class_default() {
-        // Transient + retry-after → use the hint instead of zero-sentinel.
-        let h = ClaudeAgent::is_rate_limited("rate_limit_error retry-after: 47", 1);
-        assert_eq!(h, Some(Duration::from_secs(47)));
-
-        // Structural + retry-after → use hint instead of 1h default.
-        let h = ClaudeAgent::is_rate_limited("5-hour usage limit; please retry in 1200s", 1);
-        assert_eq!(h, Some(Duration::from_secs(1200)));
+    fn limit_signal_takes_an_explicit_retry_after() {
+        let h = ClaudeAgent::limit_signal("rate_limit_error retry-after: 47").unwrap();
+        assert_eq!(h.retry_after, Some(Duration::from_secs(47)));
+        let h = ClaudeAgent::limit_signal("5-hour usage limit; please retry in 1200s").unwrap();
+        assert_eq!(h.retry_after, Some(Duration::from_secs(1200)));
     }
 
     #[test]
@@ -5443,40 +5406,6 @@ mod tests {
                 "parse_retry_after_secs({input:?}) mismatch",
             );
         }
-    }
-
-    #[test]
-    fn rate_limit_backoff_progresses_30_60_120_240_capped() {
-        assert_eq!(ClaudeAgent::rate_limit_backoff(0), Duration::from_secs(30));
-        assert_eq!(ClaudeAgent::rate_limit_backoff(1), Duration::from_secs(60));
-        assert_eq!(ClaudeAgent::rate_limit_backoff(2), Duration::from_secs(120));
-        assert_eq!(ClaudeAgent::rate_limit_backoff(3), Duration::from_secs(240));
-        // Capped at attempt=3 (240s) so a structural rate-limit
-        // doesn't burn an entire phase budget on a single sleep.
-        assert_eq!(ClaudeAgent::rate_limit_backoff(4), Duration::from_secs(240));
-        assert_eq!(
-            ClaudeAgent::rate_limit_backoff(99),
-            Duration::from_secs(240)
-        );
-    }
-
-    #[test]
-    fn rate_limit_sleep_uses_hint_or_backoff_never_a_phase_budget() {
-        // A server retry-after hint (e.g. a 45-min reset) is honoured VERBATIM — not
-        // shortened to fit any phase SLA. This is the fix for jobs giving up + completing
-        // early instead of waiting for the credit/rate-limit reset.
-        let reset = Duration::from_secs(45 * 60);
-        assert_eq!(ClaudeAgent::rate_limit_sleep(reset, 0), reset);
-        assert_eq!(ClaudeAgent::rate_limit_sleep(reset, 7), reset);
-        // No hint → the structural backoff (never zero, never budget-derived).
-        assert_eq!(
-            ClaudeAgent::rate_limit_sleep(Duration::ZERO, 0),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            ClaudeAgent::rate_limit_sleep(Duration::ZERO, 5),
-            Duration::from_secs(240)
-        );
     }
 
     #[test]
@@ -6562,15 +6491,11 @@ mod tests {
             .parse()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+        let ended = || crate::providers::cli_base::process_ended(pid);
+        while !ended() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_ne!(
-            unsafe { libc::kill(pid, 0) },
-            0,
-            "a process claude started outlived the timeout"
-        );
+        assert!(ended(), "a process claude started outlived the timeout");
     }
 
     #[test]

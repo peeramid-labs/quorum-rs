@@ -393,6 +393,11 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing)]
     #[schema(value_type = Vec<String>)]
     pub read_file_roots: Vec<PathBuf>,
+
+    /// How this agent waits out a usage limit or an outage of its provider.
+    /// Read through [`AgentConfig::limit_policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::agents::limits::LimitPolicy>,
 }
 
 /// SDK-builtin tool grants attached to an agent at startup.
@@ -544,6 +549,44 @@ impl AgentConfig {
             .map(|(k, v)| (serde_yaml::Value::String(k.clone()), v.clone()))
             .collect();
         serde_yaml::from_value(serde_yaml::Value::Mapping(mapping))
+    }
+
+    /// The agent's [`LimitPolicy`](crate::agents::limits::LimitPolicy): its
+    /// `limits:` block when set; else the deprecated `provider_config` keys
+    /// `limit_retries` and `limit_wait_secs`, each unset one at its default;
+    /// else the defaults.
+    pub fn limit_policy(&self) -> crate::agents::limits::LimitPolicy {
+        if let Some(policy) = self.limits {
+            return policy;
+        }
+        let legacy: serde_yaml::Mapping = ["limit_retries", "limit_wait_secs"]
+            .into_iter()
+            .filter_map(|key| {
+                let setting = self.provider_config.get(key)?;
+                Some((serde_yaml::Value::String(key.to_string()), setting.clone()))
+            })
+            .collect();
+        if legacy.is_empty() {
+            return Default::default();
+        }
+        match serde_yaml::from_value(serde_yaml::Value::Mapping(legacy)) {
+            Ok(policy) => {
+                tracing::warn!(
+                    agent = %self.name,
+                    "provider_config.limit_retries / limit_wait_secs are deprecated: \
+                     set `limits: {{ retries, wait_secs }}` on the agent"
+                );
+                policy
+            }
+            Err(e) => {
+                tracing::warn!(
+                    agent = %self.name,
+                    error = %e,
+                    "provider_config.limit_retries / limit_wait_secs unreadable; using the default limit policy"
+                );
+                Default::default()
+            }
+        }
     }
 
     /// Validate that at most one provider section is populated and, when
@@ -1178,6 +1221,7 @@ impl Default for AgentConfig {
             prompt_exposure_guard: false,
             read_file_roots: Vec::new(),
             middleware: Default::default(),
+            limits: None,
         }
     }
 }
@@ -2241,6 +2285,61 @@ provider_config:
         );
         let persona = parse_agent_persona(&yaml);
         assert_eq!(persona.as_deref(), Some("lead\n\nfrom-md\n\n\ntail"));
+    }
+
+    #[test]
+    fn an_agent_reads_its_limit_policy_from_limits() {
+        use crate::agents::limits::{DEFAULT_LIMIT_WAIT_SECS, LimitPolicy};
+        let unset: AgentConfig = serde_yaml::from_str("name: a\n").unwrap();
+        assert_eq!(unset.limits, None);
+        assert_eq!(unset.limit_policy(), LimitPolicy::default());
+        assert!(!serde_yaml::to_string(&unset).unwrap().contains("limits"));
+
+        let set: AgentConfig = serde_yaml::from_str("name: a\nlimits:\n  retries: 0\n").unwrap();
+        assert_eq!(
+            set.limit_policy(),
+            LimitPolicy {
+                retries: 0,
+                wait_secs: DEFAULT_LIMIT_WAIT_SECS
+            }
+        );
+    }
+
+    #[test]
+    fn the_legacy_provider_config_limit_keys_still_load() {
+        use crate::agents::limits::{DEFAULT_LIMIT_WAIT_SECS, LimitPolicy};
+        let legacy: AgentConfig = serde_yaml::from_str(
+            "name: a\nprovider_config:\n  limit_retries: 0\n  limit_wait_secs: 5\n  retries: 9\n",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.limit_policy(),
+            LimitPolicy {
+                retries: 0,
+                wait_secs: 5
+            },
+            "only the two legacy keys are read; a provider's own `retries` is its own"
+        );
+
+        let one: AgentConfig =
+            serde_yaml::from_str("name: a\nprovider_config:\n  limit_retries: 2\n").unwrap();
+        assert_eq!(
+            one.limit_policy(),
+            LimitPolicy {
+                retries: 2,
+                wait_secs: DEFAULT_LIMIT_WAIT_SECS
+            }
+        );
+
+        let both: AgentConfig = serde_yaml::from_str(
+            "name: a\nlimits:\n  retries: 3\nprovider_config:\n  limit_retries: 0\n",
+        )
+        .unwrap();
+        assert_eq!(both.limit_policy().retries, 3, "`limits:` wins");
+
+        let garbled: AgentConfig =
+            serde_yaml::from_str("name: a\nprovider_config:\n  limit_retries: soon\n").unwrap();
+        assert_eq!(garbled.limit_policy(), LimitPolicy::default());
     }
 
     #[test]

@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::claude_recovery::{LastFailureKind, RecoveryOutcome, retry_feedback_block};
 use super::config::{AgentConfig, CodexProviderConfig};
 use super::mcp_agent::{
-    ActivePhase, ClaudeAgent, NSED_TOOL_INSTRUCTIONS, context_file_blocks, evaluations_from_mcp,
+    ActivePhase, NSED_TOOL_INSTRUCTIONS, context_file_blocks, evaluations_from_mcp,
     evaluator_prompts, extract_evaluate_args, extract_propose_args, proposer_prompts,
     start_http_mcp_server, with_batch_usage,
 };
@@ -35,10 +35,6 @@ use super::{AgentContext, Evaluation, NsedAgent, Proposal};
 use crate::providers::cli_base::{self, ProcessGroup};
 
 pub const MIN_CODEX_VERSION: &str = "0.178.0";
-
-/// Wait before retrying after a plan limit whose reset time Codex did not
-/// state.
-const DEFAULT_LIMIT_WAIT: Duration = Duration::from_secs(2700);
 
 /// Name of the deliberation MCP server in the Codex configuration.
 const MCP_SERVER_NAME: &str = "nsed";
@@ -95,10 +91,10 @@ pub enum CodexFailure {
     /// Codex has no sign-in for its model provider.
     NotSignedIn,
     /// The plan's usage limit is reached; `resets_at` is Codex's own wording
-    /// of the reset time when it gave one.
+    /// of the reset time when it gave one, `wait` the time until it.
     UsageLimit {
         resets_at: Option<String>,
-        wait: Duration,
+        wait: Option<Duration>,
     },
     /// The provider asked to slow down.
     RateLimited,
@@ -121,8 +117,7 @@ impl CodexFailure {
             let resets_at = reset_time(message);
             let wait = resets_at
                 .as_deref()
-                .and_then(|t| wait_until(t, chrono::Local::now()))
-                .unwrap_or(DEFAULT_LIMIT_WAIT);
+                .and_then(|t| wait_until(t, chrono::Local::now()));
             return Self::UsageLimit { resets_at, wait };
         }
         let status = http_status(&lower);
@@ -166,11 +161,11 @@ impl std::fmt::Display for CodexFailure {
                 resets_at: Some(at),
                 ..
             } => write!(f, "the Codex plan limit is reached; it resets at {at}"),
-            Self::UsageLimit { wait, .. } => write!(
-                f,
-                "the Codex plan limit is reached; retrying in {}s",
-                wait.as_secs()
-            ),
+            Self::UsageLimit {
+                resets_at: None, ..
+            } => {
+                write!(f, "the Codex plan limit is reached")
+            }
             Self::RateLimited => write!(f, "Codex was rate-limited"),
             Self::ModelUnavailable(m) => write!(f, "the model is not available to Codex: {m}"),
             Self::SessionMissing => write!(f, "the Codex session to resume is gone"),
@@ -180,6 +175,29 @@ impl std::fmt::Display for CodexFailure {
 }
 
 impl std::error::Error for CodexFailure {}
+
+/// The limit a failed Codex phase reported: its plan limit, with the reset
+/// time Codex printed, or a rate limit.
+pub(crate) fn limit_signal(error: &anyhow::Error) -> Option<super::limits::LimitSignal> {
+    use super::limits::{LimitKind, LimitSignal};
+    let failure = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<CodexFailure>())?;
+    match failure {
+        CodexFailure::UsageLimit { resets_at, wait } => {
+            let mut signal = LimitSignal::new(LimitKind::UsageLimit);
+            if let Some(at) = resets_at {
+                signal = signal.with_resets(at.clone());
+            }
+            if let Some(wait) = wait {
+                signal = signal.with_retry_after(*wait);
+            }
+            Some(signal)
+        }
+        CodexFailure::RateLimited => Some(LimitSignal::new(LimitKind::Overloaded)),
+        _ => None,
+    }
+}
 
 /// The HTTP status code in an error message, read only where a status code
 /// stands: after `status` or `code`, or before its reason phrase.
@@ -763,51 +781,6 @@ impl CodexAgent {
         };
         self.attempt(run, &mut result_rx).await.map_err(|f| f.error)
     }
-
-    /// [`Self::run_phase`] with waits on rate and plan limits: a plan limit
-    /// waits until its reset time, a rate limit backs off, and the phase
-    /// gives up after [`ClaudeAgent::MAX_RATE_LIMIT_RETRIES`] waits. A missing
-    /// sign-in or model fails at once.
-    async fn run_phase_with_limit_retry(
-        &self,
-        phase: &str,
-        prompt: &str,
-        full_prompt: &str,
-        ctx: &AgentContext,
-        usage_key: &str,
-    ) -> Result<McpResult> {
-        let mut attempt: u32 = 0;
-        loop {
-            let err = match self
-                .run_phase(phase, prompt, full_prompt, ctx, usage_key)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(err) => err,
-            };
-            let hint = match err.downcast_ref::<CodexFailure>() {
-                Some(CodexFailure::UsageLimit { wait, .. }) => *wait,
-                Some(CodexFailure::RateLimited) => Duration::ZERO,
-                _ => return Err(err),
-            };
-            if attempt >= ClaudeAgent::MAX_RATE_LIMIT_RETRIES {
-                return Err(err.context(format!(
-                    "codex agent '{}': phase '{phase}' limited; gave up after {attempt} retries",
-                    self.name
-                )));
-            }
-            let sleep = ClaudeAgent::rate_limit_sleep(hint, attempt);
-            tracing::warn!(
-                agent = %self.name,
-                phase = %phase,
-                attempt,
-                sleep_secs = sleep.as_secs(),
-                "{err:#} — waiting, then retrying"
-            );
-            tokio::time::sleep(sleep).await;
-            attempt += 1;
-        }
-    }
 }
 
 /// Stops the MCP server when the phase ends, however it ends.
@@ -825,7 +798,7 @@ impl NsedAgent for CodexAgent {
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let usage_key = Self::usage_key(context);
         match self
-            .run_phase_with_limit_retry("propose", &prompt, &full_prompt, context, &usage_key)
+            .run_phase("propose", &prompt, &full_prompt, context, &usage_key)
             .await?
         {
             McpResult::Proposal {
@@ -848,7 +821,7 @@ impl NsedAgent for CodexAgent {
         let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
         let usage_key = Self::usage_key(context);
         match self
-            .run_phase_with_limit_retry("evaluate", &prompt, &full_prompt, context, &usage_key)
+            .run_phase("evaluate", &prompt, &full_prompt, context, &usage_key)
             .await?
         {
             McpResult::Evaluations(evals) => Ok(with_batch_usage(
@@ -1024,7 +997,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
             CodexFailure::classify("You’ve hit your usage limit. Try again later."),
             CodexFailure::UsageLimit {
                 resets_at: None,
-                wait: DEFAULT_LIMIT_WAIT
+                wait: None
             }
         );
         match CodexFailure::classify(
@@ -1033,7 +1006,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         ) {
             CodexFailure::UsageLimit { resets_at, wait } => {
                 assert_eq!(resets_at.as_deref(), Some("11:13 AM"));
-                assert!(wait <= Duration::from_secs(24 * 3600));
+                assert!(wait.is_some_and(|w| w <= Duration::from_secs(24 * 3600)));
             }
             other => panic!("expected a usage limit, got {other:?}"),
         }
@@ -1265,34 +1238,66 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
     }
 
     #[tokio::test]
-    async fn a_plan_limit_waits_instead_of_retrying_fast() {
+    async fn a_plan_limit_is_retried_under_the_policy_then_reported() {
+        use crate::agents::limits::{LimitPolicy, LimitRetry, Unavailable};
         let fake = Fake::new();
         let message = "You’ve hit your usage limit. Try again later.";
-        for n in 1..=2 {
+        for n in 1..=3 {
             fake.set(&format!("out.{n}"), &failed(message));
             fake.set(&format!("exit.{n}"), "1");
         }
-        let agent = fake.agent(fake.config());
-
-        let err = agent
-            .run_phase("propose", "p", "p", &ctx(), "usage")
-            .await
-            .unwrap_err();
+        let agent = LimitRetry::wrap(
+            Arc::new(fake.agent(fake.config())),
+            LimitPolicy {
+                retries: 1,
+                wait_secs: 0,
+            },
+            Arc::new(crate::providers::builtins::CodexFactory),
+        );
+        let err = agent.propose(&ctx()).await.unwrap_err();
+        assert_eq!(fake.runs(), 2, "one run and one retry");
+        assert_eq!(
+            err.downcast_ref::<Unavailable>(),
+            Some(&Unavailable::LimitReached { resets: None })
+        );
         assert!(matches!(
             err.downcast_ref::<CodexFailure>(),
-            Some(CodexFailure::UsageLimit {
-                resets_at: None,
-                ..
-            })
+            Some(CodexFailure::UsageLimit { .. })
         ));
+    }
 
-        let waiting = tokio::time::timeout(
-            Duration::from_secs(3),
-            agent.run_phase_with_limit_retry("propose", "p", "p", &ctx(), "usage"),
-        )
-        .await;
-        assert!(waiting.is_err(), "the phase must still be waiting");
-        assert_eq!(fake.runs(), 2, "one run per call, no fast retries");
+    #[test]
+    fn limit_signal_reads_plan_and_rate_limits() {
+        use crate::agents::limits::LimitKind;
+        let plan = anyhow::Error::new(CodexFailure::UsageLimit {
+            resets_at: Some("11:13 AM".into()),
+            wait: Some(Duration::from_secs(60)),
+        })
+        .context("codex agent 'x': propose failed");
+        let signal = limit_signal(&plan).unwrap();
+        assert_eq!(signal.kind, LimitKind::UsageLimit);
+        assert_eq!(signal.resets.as_deref(), Some("11:13 AM"));
+        assert_eq!(signal.retry_after, Some(Duration::from_secs(60)));
+
+        let bare = anyhow::Error::new(CodexFailure::UsageLimit {
+            resets_at: None,
+            wait: None,
+        });
+        let signal = limit_signal(&bare).unwrap();
+        assert_eq!((signal.resets, signal.retry_after), (None, None));
+
+        let rate = limit_signal(&anyhow::Error::new(CodexFailure::RateLimited)).unwrap();
+        assert_eq!(rate.kind, LimitKind::Overloaded);
+
+        for other in [
+            CodexFailure::NotSignedIn,
+            CodexFailure::SessionMissing,
+            CodexFailure::ModelUnavailable("m".into()),
+            CodexFailure::Other("x".into()),
+        ] {
+            assert!(limit_signal(&anyhow::Error::new(other)).is_none());
+        }
+        assert!(limit_signal(&anyhow::anyhow!("usage limit")).is_none());
     }
 
     #[tokio::test]
@@ -1310,15 +1315,11 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 
         let pid: i32 = fake.read("grandchild.1").trim().parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+        let ended = || crate::providers::cli_base::process_ended(pid);
+        while !ended() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_ne!(
-            unsafe { libc::kill(pid, 0) },
-            0,
-            "the grandchild outlived the timeout"
-        );
+        assert!(ended(), "the grandchild outlived the timeout");
         assert_eq!(fake.runs(), 1, "no budget is left for a retry");
     }
 

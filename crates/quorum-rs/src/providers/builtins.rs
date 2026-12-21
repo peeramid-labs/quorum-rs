@@ -14,6 +14,7 @@ use super::{Availability, ModelAvailability, ModelOffer, ProviderFactory, config
 use crate::agents::codex_agent::{CodexAgent, CodexInstall, MIN_CODEX_VERSION, probe};
 use crate::agents::config::{AgentConfig, ClaudeProviderConfig, CodexProviderConfig};
 use crate::agents::exec_agent::ExecAgent;
+use crate::agents::limits::{LimitKind, LimitSignal};
 use crate::agents::mcp_agent::{ClaudeAgent, McpAgent};
 use crate::agents::{NsedAgent, ProposerEvaluatorAgent};
 use crate::config::ProviderEntry;
@@ -35,6 +36,28 @@ pub(crate) fn resolve_openai_base_url(provider_type: &str, base_url: &str) -> Op
         Some("https://api.openai.com/v1".to_string())
     } else {
         None
+    }
+}
+
+/// The limit an [`LlmError`](crate::llms::LlmError) in `error`'s chain
+/// reports: `429` or `529` an overloaded provider, with the `Retry-After` the
+/// provider sent; any other `5xx` an outage.
+fn http_limit_signal(error: &anyhow::Error) -> Option<LimitSignal> {
+    use crate::llms::LlmError;
+    let llm = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LlmError>())?;
+    match llm {
+        LlmError::RateLimit { retry_after_ms, .. } => {
+            let signal = LimitSignal::new(LimitKind::Overloaded);
+            Some(match retry_after_ms {
+                Some(ms) => signal.with_retry_after(std::time::Duration::from_millis(*ms)),
+                None => signal,
+            })
+        }
+        LlmError::ServerError { status: 529 } => Some(LimitSignal::new(LimitKind::Overloaded)),
+        LlmError::ServerError { .. } => Some(LimitSignal::new(LimitKind::Outage)),
+        _ => None,
     }
 }
 
@@ -155,6 +178,12 @@ impl ProviderFactory for ClaudeFactory {
         "claude"
     }
 
+    /// A usage-window, rate-limit or overload notice the CLI printed, as
+    /// [`ClaudeAgent::limit_signal`] reads it from the error text.
+    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
+        ClaudeAgent::limit_signal(&format!("{error:?}"))
+    }
+
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
@@ -203,6 +232,11 @@ pub struct CodexFactory; // slop:allow naming_slop: named after the `codex` prov
 impl ProviderFactory for CodexFactory {
     fn provider_type(&self) -> &str {
         "codex"
+    }
+
+    /// Codex's plan limit, with its reset time, or a rate limit.
+    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
+        crate::agents::codex_agent::limit_signal(error)
     }
 
     fn build_agent(
@@ -307,6 +341,12 @@ impl ProviderFactory for OpenAiCompatibleFactory {
 
     fn requires_api_key(&self) -> bool {
         self.requires_api_key
+    }
+
+    /// The HTTP status the model's own request retries ended on: `429` or
+    /// `529` is an overloaded provider, any other `5xx` an outage.
+    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
+        http_limit_signal(error)
     }
 
     /// The in-process [`SimulatedModel`] for `simulated`, which needs no
@@ -1212,5 +1252,79 @@ agents:
             .build_agent(&cfg, &provider)
             .expect("the delegated form alone is the supported bypass")
             .expect("ollama with base_url must build");
+    }
+
+    #[test]
+    fn the_http_provider_recognises_429_529_and_outages() {
+        use crate::llms::LlmError;
+        let factory = OpenAiCompatibleFactory::new("openai", true);
+        let signal = |e: LlmError| factory.limit_signal(&anyhow::Error::from(e).context("propose"));
+
+        let rate = signal(LlmError::RateLimit {
+            retry_after_ms: None,
+            status: 429,
+        })
+        .unwrap();
+        assert_eq!((rate.kind, rate.retry_after), (LimitKind::Overloaded, None));
+        let hinted = signal(LlmError::RateLimit {
+            retry_after_ms: Some(1500),
+            status: 429,
+        })
+        .unwrap();
+        assert_eq!(
+            hinted.retry_after,
+            Some(std::time::Duration::from_millis(1500))
+        );
+        assert_eq!(
+            signal(LlmError::ServerError { status: 529 }).unwrap().kind,
+            LimitKind::Overloaded
+        );
+        assert_eq!(
+            signal(LlmError::ServerError { status: 503 }).unwrap().kind,
+            LimitKind::Outage
+        );
+        for other in [
+            LlmError::PaymentRequired { status: 402 },
+            LlmError::Api {
+                status: 404,
+                body: String::new(),
+            },
+            LlmError::Parse(Box::new(std::io::Error::other("bad json"))),
+        ] {
+            assert!(signal(other).is_none());
+        }
+        assert!(
+            factory
+                .limit_signal(&anyhow::anyhow!("429 in plain text"))
+                .is_none(),
+            "only a typed status counts"
+        );
+    }
+
+    #[test]
+    fn the_claude_and_codex_providers_recognise_their_own_limits() {
+        let claude = ClaudeFactory.limit_signal(
+            &anyhow::anyhow!("You've hit your 5-hour limit · resets 7am")
+                .context("claude agent 'a': process exited with code 1"),
+        );
+        let claude = claude.expect("the CLI's notice is a limit");
+        assert_eq!(claude.kind, LimitKind::UsageLimit);
+        assert_eq!(claude.resets.as_deref(), Some("7am"));
+        assert!(
+            ClaudeFactory
+                .limit_signal(&anyhow::anyhow!("process exited with code 1"))
+                .is_none()
+        );
+
+        let codex = CodexFactory.limit_signal(&anyhow::Error::new(
+            crate::agents::codex_agent::CodexFailure::RateLimited,
+        ));
+        assert_eq!(codex.unwrap().kind, LimitKind::Overloaded);
+        assert!(
+            ExecFactory
+                .limit_signal(&anyhow::anyhow!("rate_limit_error"))
+                .is_none(),
+            "a provider without a classifier recognises nothing"
+        );
     }
 }
