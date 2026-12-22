@@ -1329,6 +1329,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 &*self.prompt_set,
                 context,
                 prompt,
+                None,
                 &all_tools,
                 submit_tool_schema,
                 "submit_proposal",
@@ -1466,7 +1467,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // Generate, then ground the batch's claim citations. An unresolvable
         // cite goes back to the model as an error it can act on — the same
         // re-quote signal the tool-calling runtime sends — and the model gets
-        // another turn to produce a verbatim quote.
+        // another turn, in the same conversation, to produce a verbatim quote.
         //
         // The budget is counted HERE, separately from the parse-failure retries
         // inside `generate_structured_output`. Sharing one budget would let a
@@ -1474,7 +1475,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // genuinely malformed batch needs to recover, turning a cosmetic fault
         // into a lost evaluation.
         let mut cite_attempts: u32 = 0;
-        let mut attempt_prompt = prompt.clone();
+        let mut requote_history: Option<Vec<ChatCompletionRequestMessage>> = None;
         // Retries re-run generation, so tokens must accumulate across attempts
         // or the discarded attempts bill as free.
         let mut requote_input_tokens: u32 = 0;
@@ -1491,7 +1492,8 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     &self.config,
                     &*self.prompt_set,
                     context,
-                    attempt_prompt.clone(),
+                    prompt.clone(),
+                    requote_history.take(),
                     &all_tools,
                     batch_evaluation_tool.clone(),
                     "submit_batch_evaluation",
@@ -1532,7 +1534,10 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 count = unresolved.len(),
                 "evaluation cites match no span of their target — asking for a verbatim re-quote"
             );
-            attempt_prompt = format!("{prompt}\n\n{}", requote_feedback(&unresolved));
+            requote_history = Some(continue_with_requote(
+                std::mem::take(&mut resp_meta.history),
+                requote_feedback(&unresolved),
+            ));
         };
 
         // Token usage for this entire evaluation batch (one LLM call produces all evals)
@@ -1671,8 +1676,49 @@ fn requote_feedback(unresolved: &[super::cite::UnresolvedCite]) -> String {
     format!(
         "These claim citations do not match any span of the proposal they target. \
          Quote each claim VERBATIM — copy-paste the exact text from the proposal \
-         (no paraphrase) — then resubmit submit_batch_evaluation:\n{detail}"
+         (no paraphrase) — then resubmit submit_batch_evaluation:\n{detail}\n\
+         Resubmit the evaluations you just gave with only these quotes replaced; \
+         no new search is needed. Keep each endorsement_weight, stance and verdict \
+         unless you change one on purpose and say why in its justification."
     )
+}
+
+/// The conversation that produced an evaluation, continued with the re-quote
+/// request: a tool result answering the `submit_batch_evaluation` call when
+/// the model made one natively, a user message otherwise.
+fn continue_with_requote(
+    mut history: Vec<ChatCompletionRequestMessage>,
+    feedback: String,
+) -> Vec<ChatCompletionRequestMessage> {
+    let call_id = match history.last() {
+        Some(ChatCompletionRequestMessage::Assistant(turn)) => turn
+            .tool_calls
+            .iter()
+            .flatten()
+            .find(|call| call.function.name == "submit_batch_evaluation")
+            .map(|call| call.id.clone()),
+        _ => None,
+    };
+    match call_id {
+        Some(tool_call_id) => {
+            history.push(
+                ChatCompletionRequestToolMessage {
+                    tool_call_id,
+                    content: ChatCompletionRequestToolMessageContent::Text(feedback),
+                }
+                .into(),
+            );
+            llm_repair::pair_orphan_tool_calls(&mut history);
+        }
+        None => history.push(
+            ChatCompletionRequestUserMessage {
+                content: feedback.into(),
+                ..Default::default()
+            }
+            .into(),
+        ),
+    }
+    history
 }
 
 /// Implement [`ChatCapable`] so `ProposerEvaluatorAgent` can be used with the
@@ -1844,6 +1890,8 @@ async fn generate_structured_output<T>(
     prompt_set: &dyn PromptSet,
     context: &AgentContext,
     initial_prompt: String,
+    // A conversation to continue instead of starting from `initial_prompt`.
+    initial_history: Option<Vec<ChatCompletionRequestMessage>>,
     tools: &[Box<dyn Tool>],
     terminal_tool_schema: ChatCompletionTool,
     terminal_tool_name: &str,
@@ -1859,8 +1907,8 @@ where
 {
     let max_retries = agent_config.max_retries.filter(|&v| v > 0).unwrap_or(3) as usize;
     let mut attempts = 0;
-    let mut current_prompt = Some(initial_prompt);
-    let mut current_history: Option<Vec<ChatCompletionRequestMessage>> = None;
+    let mut current_prompt = initial_history.is_none().then_some(initial_prompt);
+    let mut current_history = initial_history;
     // Accumulate tokens across retry attempts so failed-attempt tokens aren't lost
     let mut cumulative_input_tokens: u32 = 0;
     let mut cumulative_output_tokens: u32 = 0;
@@ -8358,6 +8406,105 @@ mod tests {
         assert!(msg.contains("runs in constant time"));
         assert!(msg.contains("is provably optimal"));
         assert!(msg.contains("Candidate_B"));
+    }
+
+    /// A model that submitted as text gets the re-quote as a user message; a
+    /// native call is answered with a tool result, and any sibling call left
+    /// unanswered gets a stub so the history stays valid.
+    #[test]
+    fn a_requote_answers_the_submission_in_the_form_it_was_made() {
+        let user = ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
+            content: "evaluate".to_string().into(),
+            ..Default::default()
+        });
+        let as_text = super::continue_with_requote(
+            vec![
+                user.clone(),
+                ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
+                    content: Some("{\"evaluations\": []}".to_string().into()),
+                    ..Default::default()
+                }),
+            ],
+            "re-quote".to_string(),
+        );
+        assert!(matches!(
+            as_text.last(),
+            Some(ChatCompletionRequestMessage::User(_))
+        ));
+
+        let call = |id: &str, name: &str| ChatCompletionMessageToolCall {
+            id: id.to_string(),
+            r#type: ChatCompletionToolType::Function,
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let native =
+            ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
+                tool_calls: Some(vec![
+                    call("call_a", "submit_batch_evaluation"),
+                    call("call_b", "update_scratchpad"),
+                ]),
+                ..Default::default()
+            });
+        let continued = super::continue_with_requote(vec![user, native], "re-quote".to_string());
+        let answered: Vec<_> = continued
+            .iter()
+            .filter_map(|m| match m {
+                ChatCompletionRequestMessage::Tool(t) => Some(t.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, ["call_a", "call_b"]);
+    }
+
+    /// An unanchored quote is re-asked inside the same conversation: the seat
+    /// sees its own submission and the re-quote request after it, instead of
+    /// a fresh session in which it searches and decides again.
+    #[tokio::test]
+    async fn a_requote_continues_the_conversation_that_produced_the_evaluation() {
+        let model = RecordingScriptModel::with(vec![
+            (
+                String::new(),
+                Some((
+                    "submit_batch_evaluation",
+                    evaluation_args("-40", "runs in constant time", "j"),
+                )),
+            ),
+            (
+                String::new(),
+                Some((
+                    "submit_batch_evaluation",
+                    evaluation_args("-40", "sorts the list in linear time", "j"),
+                )),
+            ),
+        ]);
+        crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
+            .await
+            .expect("the re-quoted evaluation is accepted");
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        let first = serde_json::to_value(&requests[0]).expect("serializes");
+        let second = serde_json::to_value(&requests[1]).expect("serializes");
+        let (first, second) = (first.as_array().unwrap(), second.as_array().unwrap());
+        assert_eq!(
+            &second[..first.len()],
+            &first[..],
+            "the re-quote request starts with the original conversation"
+        );
+        let submitted = &second[first.len()];
+        assert_eq!(submitted["role"], "assistant");
+        assert_eq!(
+            submitted["tool_calls"][0]["function"]["name"],
+            "submit_batch_evaluation"
+        );
+        let feedback = second.last().unwrap();
+        assert_eq!(feedback["role"], "tool");
+        let feedback = feedback["content"].as_str().unwrap_or_default();
+        assert!(feedback.contains("runs in constant time"), "{feedback}");
+        assert!(feedback.contains("VERBATIM"), "{feedback}");
     }
 
     /// Captures the tool schemas of every request, so a test can assert what
