@@ -134,6 +134,28 @@ fn normalize_number_signs(input: &str) -> String {
     out
 }
 
+const PARSE_ERROR_CONTEXT_BYTES: usize = 60;
+
+/// Returns the text around `error`'s position on its line in `text`, with
+/// `⟪HERE⟫` marking the position.
+pub fn parse_error_fragment(text: &str, error: &serde_json::Error) -> String {
+    let line = text
+        .lines()
+        .nth(error.line().saturating_sub(1))
+        .unwrap_or(text);
+    let boundary_at_or_before = |mut i: usize| {
+        i = i.min(line.len());
+        while !line.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let at = boundary_at_or_before(error.column().saturating_sub(1));
+    let start = boundary_at_or_before(at.saturating_sub(PARSE_ERROR_CONTEXT_BYTES));
+    let end = boundary_at_or_before(at + PARSE_ERROR_CONTEXT_BYTES);
+    format!("{}⟪HERE⟫{}", &line[start..at], &line[at..end])
+}
+
 /// Helper to split arguments while respecting nested brackets/quotes.
 /// e.g. `a, "b, c", [d, e]` -> `["a", "\"b, c\"", "[d, e]"]`
 pub fn split_args_respecting_brackets(args_str: &str) -> Vec<String> {
@@ -544,5 +566,16 @@ mod tests {
         // Unmatched close bracket: depth should not go negative
         let result = split_args_respecting_brackets("a], b");
         assert_eq!(result, vec!["a]", "b"]);
+    }
+
+    /// The fragment comes from the error's own line and never splits a
+    /// multi-byte character.
+    #[test]
+    fn a_parse_error_fragment_is_cut_from_the_error_line_on_char_boundaries() {
+        let text = format!("{{\n  \"note\": \"{}\", \"w\": oops\n}}", "é".repeat(80));
+        let error = serde_json::from_str::<serde_json::Value>(&text).expect_err("unparseable");
+        let fragment = parse_error_fragment(&text, &error);
+        assert!(fragment.contains("\"w\": ⟪HERE⟫oops"), "{fragment}");
+        assert!(!fragment.contains('{'), "only the error line: {fragment}");
     }
 }
