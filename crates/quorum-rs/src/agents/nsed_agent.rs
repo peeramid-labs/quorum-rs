@@ -2140,6 +2140,9 @@ where
         //
         // Gated by `agent_config.prompt_exposure_guard` so existing
         // deployments are unaffected until they opt in.
+        // Set when a check below rejects a parsed answer, so the retry names
+        // the rejection rather than a parse failure.
+        let mut rejected_by_check = false;
         let guard_block = if agent_config.prompt_exposure_guard
             && let Ok(ref parsed) = parse_result
             && let Some(detector) = output_guard
@@ -2220,6 +2223,7 @@ where
                     "prompt_exposure guard blocked output (redaction did not clear it): {}",
                     block_result.reason
                 );
+                rejected_by_check = true;
                 let synth_err: serde_json::Error =
                     serde_json::from_str::<serde_json::Value>("not-json-prompt-exposure-block")
                         .expect_err("invalid JSON always errors");
@@ -2250,6 +2254,7 @@ where
                 "submission validator rejected the proposal; triggering retry."
             );
             cleaned_json = format!("proposal rejected by reviewer: {reason}");
+            rejected_by_check = true;
             let synth_err: serde_json::Error =
                 serde_json::from_str::<serde_json::Value>("not-json-reviewer-block")
                     .expect_err("invalid JSON always errors");
@@ -2378,9 +2383,13 @@ where
                     // Common with reasoning/thinking models where tokens go to
                     // internal chain-of-thought that doesn't appear in the response.
                     "Your response was EMPTY — no content was returned. You MUST call the tool with a JSON argument. Do NOT just think about the answer — you must actually output the tool call with the required fields.".to_string()
+                } else if rejected_by_check {
+                    format!("{cleaned_json}.")
                 } else if !cleaned_json.trim().starts_with('{') {
                     format!(
-                        "Agent failed to use structured output tool. Returned conversational text instead. Raw: '{truncated_raw}'."
+                        "Your reply was plain text, not a `{terminal_tool_name}` call, so nothing \
+                         was submitted (parse error: {e}). Put this answer into the \
+                         `{terminal_tool_name}` arguments. Your reply began: '{truncated_raw}'."
                     )
                 } else {
                     let hint = if e.is_eof() && finish_reason == "Length" {
@@ -2391,7 +2400,10 @@ where
                         ""
                     };
                     format!(
-                        "Failed to parse structured output JSON. Error: {e} {hint}. Raw: '{truncated_raw}'."
+                        "Failed to parse structured output JSON. Error: {e} {hint}. \
+                         The error is at ⟪HERE⟫ in: '{}'. Fix that spot and send the whole \
+                         answer again as the `{terminal_tool_name}` call.",
+                        llm_repair::parse_error_fragment(&cleaned_json, &e)
                     )
                 };
 
@@ -8795,6 +8807,13 @@ mod tests {
         )
     }
 
+    fn text_of(message: &ChatCompletionRequestMessage) -> String {
+        serde_json::to_value(message)
+            .ok()
+            .and_then(|value| value["content"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
     /// A seat that writes its terminal call as text with a `+`-signed weight
     /// (`"endorsement_weight": +95`) is answered by the repair step, not by
     /// another request to the model.
@@ -8829,5 +8848,72 @@ mod tests {
             .expect("the repaired answer is accepted");
         assert_eq!(evals.len(), 1);
         (evals[0].1.score, model.requests().len())
+    }
+
+    /// The retry after unparseable JSON names the parse error and quotes the
+    /// text around it, even when that text lies past the start of the answer.
+    #[tokio::test]
+    async fn a_parse_failure_retry_quotes_the_offending_fragment() {
+        let long = "x".repeat(1500);
+        let broken = format!(
+            r#"{{"evaluations": [{{"agent_id": "Candidate_A", "justification": "{long}", "endorsement_weight": high, "claim_assessments": [], "disagreements": []}}]}}"#
+        );
+        let expected_error = serde_json::from_str::<serde_json::Value>(&broken)
+            .expect_err("the answer is unparseable")
+            .to_string();
+        let model = RecordingScriptModel::with(vec![
+            (String::new(), Some(("submit_batch_evaluation", broken))),
+            (
+                String::new(),
+                Some((
+                    "submit_batch_evaluation",
+                    evaluation_args("80", "sorts the list in linear time", "j"),
+                )),
+            ),
+        ]);
+        crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
+            .await
+            .expect("the second answer is accepted");
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        let feedback = text_of(requests[1].last().expect("a retry message"));
+        assert!(feedback.contains(&expected_error), "{feedback}");
+        assert!(
+            feedback.contains("⟪HERE⟫")
+                && feedback
+                    .replace("⟪HERE⟫", "")
+                    .contains(r#""endorsement_weight": high"#),
+            "quotes the fragment: {feedback}"
+        );
+        assert!(feedback.contains("`submit_batch_evaluation`"), "{feedback}");
+    }
+
+    #[tokio::test]
+    async fn a_prose_answer_retry_says_the_answer_must_be_the_tool_call() {
+        let model = RecordingScriptModel::with(vec![
+            ("The answer is forty-two.".to_string(), None),
+            (
+                String::new(),
+                Some((
+                    "submit_proposal",
+                    r#"{"thought_process": "t", "solution_content": "s"}"#.to_string(),
+                )),
+            ),
+        ]);
+        crate::agents::NsedAgent::propose(&seat_on(&model), &seat_context())
+            .await
+            .expect("the second answer is accepted");
+
+        let requests = model.requests();
+        let feedback = text_of(requests[1].last().expect("a retry message"));
+        assert!(
+            feedback.contains("not a `submit_proposal` call"),
+            "{feedback}"
+        );
+        assert!(
+            feedback.contains("expected value at line 1 column 1"),
+            "{feedback}"
+        );
     }
 }
