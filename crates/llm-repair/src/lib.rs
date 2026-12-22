@@ -22,4 +22,4 @@ pub use repair::{
     repair_aggressive_escapes, repair_conversational_response, repair_invalid_escapes,
     repair_tool_calls, repair_truncated_json, sanitize_json_string_lossy,
 };
-pub use utils::clean_json_string;
+pub use utils::{clean_json_string, parse_error_fragment};
