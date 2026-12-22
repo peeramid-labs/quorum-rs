@@ -8675,4 +8675,159 @@ mod tests {
             );
         }
     }
+
+    /// One scripted reply: plain text, or a call to the named tool.
+    type ScriptStep = (String, Option<(&'static str, String)>);
+
+    /// Answers each request with the next scripted reply and keeps the
+    /// messages of every request it was sent.
+    #[derive(Clone, Debug, Default)]
+    struct RecordingScriptModel {
+        replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptStep>>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<ChatCompletionRequestMessage>>>>,
+    }
+
+    impl RecordingScriptModel {
+        fn with(replies: Vec<ScriptStep>) -> Self {
+            Self {
+                replies: std::sync::Arc::new(std::sync::Mutex::new(replies.into())),
+                ..Default::default()
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<ChatCompletionRequestMessage>> {
+            self.requests.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl AiModel for RecordingScriptModel {
+        async fn chat_completion(
+            &self,
+            _agent: &AgentConfig,
+            request_config: RequestConfig,
+        ) -> Result<ChatCompletionResult, LlmError> {
+            self.requests
+                .lock()
+                .expect("lock")
+                .push(request_config.messages);
+            let (text, call) = self
+                .replies
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("the script has a reply for every call");
+            Ok(ChatCompletionResult {
+                response: CreateChatCompletionResponse {
+                    id: "scripted".into(),
+                    object: "chat.completion".into(),
+                    created: 0,
+                    model: "scripted".into(),
+                    choices: vec![ChatChoice {
+                        index: 0,
+                        message: ChatCompletionResponseMessage {
+                            role: Role::Assistant,
+                            content: Some(text),
+                            tool_calls: call.as_ref().map(|(name, args)| {
+                                vec![ChatCompletionMessageToolCall {
+                                    id: "call_1".into(),
+                                    r#type: ChatCompletionToolType::Function,
+                                    function: FunctionCall {
+                                        name: (*name).into(),
+                                        arguments: args.clone(),
+                                    },
+                                }]
+                            }),
+                            #[allow(deprecated)]
+                            function_call: None,
+                            refusal: None,
+                            audio: None,
+                        },
+                        finish_reason: Some(if call.is_some() {
+                            OAFinishReason::ToolCalls
+                        } else {
+                            OAFinishReason::Stop
+                        }),
+                        logprobs: None,
+                    }],
+                    usage: None,
+                    service_tier: None,
+                    system_fingerprint: None,
+                },
+                raw_request: String::new(),
+                timing: TimingMetadata {
+                    ttft_ms: None,
+                    generation_ms: None,
+                },
+                provider_backend: None,
+                shrink_info: None,
+                provider_usage: crate::llms::ProviderUsage::default(),
+            })
+        }
+    }
+
+    fn seat_on(model: &RecordingScriptModel) -> super::ProposerEvaluatorAgent {
+        super::ProposerEvaluatorAgent::new(
+            AgentConfig {
+                name: "Seat7".to_string(),
+                max_retries: Some(3),
+                ..Default::default()
+            },
+            Box::new(model.clone()),
+            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
+            vec![],
+            vec![],
+        )
+    }
+
+    const PROPOSAL_TEXT: &str = "The system sorts the list in linear time.";
+
+    fn evaluation_context() -> AgentContext {
+        AgentContext {
+            session_id: Some("room-5c1e0a72".to_string()),
+            ..ctx_with_candidate(PROPOSAL_TEXT, "t")
+        }
+    }
+
+    fn evaluation_args(weight: &str, cite: &str, justification: &str) -> String {
+        format!(
+            r#"{{"evaluations": [{{"agent_id": "Candidate_A", "endorsement_weight": {weight}, "justification": "{justification}", "claim_assessments": [{{"claim": "{cite}", "verdict": "verified", "reason": "r"}}], "disagreements": []}}]}}"#
+        )
+    }
+
+    /// A seat that writes its terminal call as text with a `+`-signed weight
+    /// (`"endorsement_weight": +95`) is answered by the repair step, not by
+    /// another request to the model.
+    #[tokio::test]
+    async fn a_text_tool_call_with_a_plus_signed_weight_is_repaired_without_a_retry() {
+        let (score, requests) = evaluate_text_tool_call_with_weight("+95").await;
+        assert_eq!(score, 1.0, "the sole evaluation endorses");
+        assert_eq!(requests, 1, "no retry was spent");
+    }
+
+    /// A negative weight written with a Unicode minus and a space
+    /// (`"endorsement_weight": − 40`) stays negative after the repair.
+    #[tokio::test]
+    async fn a_text_tool_call_with_a_unicode_minus_weight_is_repaired_without_a_retry() {
+        let (score, requests) = evaluate_text_tool_call_with_weight("\u{2212} 40").await;
+        assert_eq!(score, -1.0, "the sole evaluation opposes");
+        assert_eq!(requests, 1, "no retry was spent");
+    }
+
+    /// Evaluates one text tool call carrying `weight` as written, returning
+    /// the evaluation's score and the number of model requests made.
+    async fn evaluate_text_tool_call_with_weight(weight: &str) -> (f32, usize) {
+        let args = evaluation_args(weight, "sorts the list in linear time", "j");
+        let model = RecordingScriptModel::with(vec![(
+            format!(
+                "<tool_call>\n{{\"name\": \"submit_batch_evaluation\", \"arguments\": {args}}}\n</tool_call>"
+            ),
+            None,
+        )]);
+        let evals = crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
+            .await
+            .expect("the repaired answer is accepted");
+        assert_eq!(evals.len(), 1);
+        (evals[0].1.score, model.requests().len())
+    }
 }
