@@ -97,19 +97,55 @@ perf: batch KV reads in history retrieval
   every PR. If the PR title isn't conventional but a commit on the
   branch is, the workflow auto-edits the PR title to match. If
   nothing on the PR is conventional, the check fails with guidance.
-- **Local hooks** — `git config core.hooksPath .githooks` once per
-  clone. `pre-commit` runs `cargo fmt --check`, `cargo deny check`
-  (licenses and advisories) and, when `Cargo.lock` is staged, the
-  dependency age check: CI's Lint & Audit job minus clippy.
-  `commit-msg` runs your global `core.hooksPath` hook, if any.
+- **Local hooks** — see [The commit gate](#the-commit-gate).
+
+## The commit gate
+
+Enable it once per clone or submodule checkout; worktrees share the setting:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Each hook runs your global `core.hooksPath` hook of the same name first, if
+you have one. Then:
+
+- `pre-commit` runs `scripts/pre-commit.sh`: lint, unit tests and build.
+- `pre-push` runs `scripts/pre-push.sh`: the commit gate, then the whole
+  test suite, which is everything `.github/workflows/ci.yml` runs.
+- `commit-msg` runs nothing more.
+
+The scripts use CI's commands, cheapest first, and stop at the first
+failure, naming the step. CI's Lint & Audit and Test jobs call
+`scripts/pre-push.sh` with one step each, so the hooks and CI can not drift.
+
+| Step | Command | Runs on | Warm build |
+|---|---|---|---|
+| `fmt` | `cargo fmt --all -- --check` | commit | 1 s |
+| `typos` | `typos`, the version `ci.yml` pins | commit | under 1 s |
+| `clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | commit | 1 s; about 90 s after a change to `quorum-rs` |
+| `deny` | `cargo deny check` | commit | 2 s |
+| `dep-age` | `scripts/check-dep-age.py`, when `Cargo.lock` changed | commit | under 1 s; about 35 s when `Cargo.lock` changed |
+| `unit` | `cargo test --workspace --all-features --lib --bins` | commit | 214 s |
+| `build` | `cargo test --workspace --all-features --no-run` | commit | 1 s after `unit` |
+| `test` | `cargo test --workspace --all-features` | push | 284 s |
+
+A commit takes about 3.5 minutes on a warm build, a push about 8.5 minutes.
+`scripts/pre-commit.sh clippy unit` runs only the named steps. `unit` and
+`test` start a throwaway NATS (`nats-server` or Docker) and Postgres
+(Docker) and remove them on exit. Without `ffmpeg` the HLS transcode tests
+skip, which CI does not allow. The header of `scripts/pre-commit.sh` lists
+what the scripts leave out and why.
 
 ## Branch Workflow
 
 ```
-{issue#}-{description}  ──merge──▶  dev
+<type>/<slug>  ──merge──▶  dev
 ```
 
-1. Open or pick an issue, then branch off `dev`: `4-port-release-workflows`.
+1. Branch off `dev` as `<type>/<slug>`, where the type is one of `feat`,
+   `fix`, `chore`, `docs`, `test` or `refactor` and the slug is lowercase
+   words joined by `-`: `fix/reconnect-on-timeout`.
 2. Make changes with conventional commit messages.
 3. Open a PR targeting `dev` with a conventional commit title
    (the `commit-lint` check will auto-fix it if you forget, as

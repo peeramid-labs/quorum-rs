@@ -2,5 +2,5 @@
 [ -n "$QUORUM_COMMIT_MSG_DELEGATED" ] && exit 0
 global=$(git config --global --path core.hooksPath 2>/dev/null || true)
 if [ -n "$global" ] && [ -x "$global/commit-msg" ]; then
-  QUORUM_COMMIT_MSG_DELEGATED=1 exec "$global/commit-msg" "$@"
+  GIT_MACHINE_RULES_ONLY=1 QUORUM_COMMIT_MSG_DELEGATED=1 exec "$global/commit-msg" "$@"
 fi
