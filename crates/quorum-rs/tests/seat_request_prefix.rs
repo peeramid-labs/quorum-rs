@@ -58,7 +58,6 @@ impl Path {
             max_retries: Some(3),
             ..Default::default()
         };
-        config.conversation.append_only_requests = true;
         match self {
             Path::NativeTools => {}
             Path::MergedSystemPrompt => config.merge_system_prompt = true,

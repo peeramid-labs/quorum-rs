@@ -101,9 +101,8 @@ where
     }
 }
 
-/// Whether a hosted seat's requests are append-only by default. Judged by the
-/// cached share of a seat's input tokens per job.
-pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = false;
+/// Judged by the cached share of a seat's input tokens per job.
+pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = true;
 
 /// How a hosted seat builds the requests of one job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -115,6 +114,8 @@ pub struct SeatConversationConfig {
     /// plus new messages: the scratchpad stays where it was written, and the
     /// last steps keep every tool and accept only the submission tool. A
     /// provider's prefix cache then serves everything a request repeats.
+    /// Off, a phase sends its prompt as one user message, for a backend that
+    /// refuses two user messages in a row.
     pub append_only_requests: bool,
 }
 

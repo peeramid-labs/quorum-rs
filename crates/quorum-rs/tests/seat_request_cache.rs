@@ -48,7 +48,7 @@ const ROUTES: [Route; 4] = [
 ];
 
 fn seat(endpoint: &ScriptedEndpoint, route: &Route, name: &str) -> ProposerEvaluatorAgent {
-    let mut config = AgentConfig {
+    let config = AgentConfig {
         name: name.to_string(),
         provider_id: "scripted".to_string(),
         model_name: route.model.to_string(),
@@ -56,7 +56,6 @@ fn seat(endpoint: &ScriptedEndpoint, route: &Route, name: &str) -> ProposerEvalu
         max_retries: Some(3),
         ..Default::default()
     };
-    config.conversation.append_only_requests = true;
     ProposerEvaluatorAgent::new(
         config,
         Box::new(
