@@ -119,13 +119,6 @@ pub struct AgentConfig {
     pub model_name: String,
     #[serde(default)]
     pub temperature: f32,
-    /// Send no sampling parameters at all: `temperature`, `presence_penalty`
-    /// and `frequency_penalty` are omitted from the request. For backends that
-    /// fix these server-side and reject any value rather than clamping it —
-    /// `temperature: 0.0` is a real value, so there is otherwise no way to say
-    /// "unset". See docs/reference/sampling-params.md.
-    #[serde(default)]
-    pub omit_sampling_params: bool,
     #[serde(default)]
     pub max_tokens: i32,
     #[serde(default)]
@@ -145,23 +138,6 @@ pub struct AgentConfig {
     /// `None` (default) leaves it unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_jobs: Option<usize>,
-    /// Reference to this agent's signing key — `${VAR}`, `file:<path>`, or a
-    /// literal hex-encoded 32-byte seed.
-    ///
-    /// A reference, not the key: the seed stays in an environment variable or a key
-    /// file so it is not carried by a config that gets committed or copied. The
-    /// agent's public identity is *derived* from it and published on the heartbeat,
-    /// rather than declared here — a declared public key is unverifiable, and
-    /// nothing would reconcile it against the key actually doing the signing.
-    ///
-    /// Unset means the agent signs nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signing_key: Option<String>,
-    /// Public keys authorised to act for this agent — an operator editing its buffer
-    /// before release. Several, because an agent may be run by more than one person
-    /// and a key may be rotated without a window where neither works.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub operator_pubkeys: Vec<String>,
     #[serde(default)]
     pub supports_native_thinking: bool,
     #[serde(default)]
@@ -334,31 +310,6 @@ pub struct AgentConfig {
     /// implementation and its security model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub builtin_tools: Vec<BuiltinToolGrant>,
-    /// Tools the PROVIDER executes, named exactly as that backend expects.
-    ///
-    /// Declared to the model as `builtin_function` rather than `function`, and
-    /// never dispatched locally: when the model calls one, its arguments are
-    /// echoed straight back as the tool result and the backend does the work
-    /// itself. Empty for every agent whose backend offers none.
-    ///
-    /// These usually cost a fee per call, and their results are billed as
-    /// prompt tokens on the FOLLOWING request — neither of which a per-token
-    /// estimate models.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provider_executed_tools: Vec<String>,
-
-    /// Run the provider's search tool from a nested, search-only call instead
-    /// of declaring it beside our function tools.
-    ///
-    /// The value is the backend's own name for the tool, spelled as
-    /// [`Self::provider_executed_tools`] spells it. Set this instead of that
-    /// field for a backend that rejects a mixed tool array — Vertex answers
-    /// `Multiple tools are supported only when they are all search tools` with
-    /// a 400, which fails every task rather than only the search. Costs one
-    /// extra round trip per search. `None` leaves the agent with whatever
-    /// `provider_executed_tools` declares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_search: Option<String>,
 
     /// Enable the `prompt_exposure` safety guardrail on this agent's LLM
     /// responses. When `true`, the agent scans every terminal tool-call
@@ -393,11 +344,6 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing)]
     #[schema(value_type = Vec<String>)]
     pub read_file_roots: Vec<PathBuf>,
-
-    /// How this agent waits out a usage limit or an outage of its provider.
-    /// Read through [`AgentConfig::limit_policy`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<crate::agents::limits::LimitPolicy>,
 }
 
 /// SDK-builtin tool grants attached to an agent at startup.
@@ -551,44 +497,6 @@ impl AgentConfig {
         serde_yaml::from_value(serde_yaml::Value::Mapping(mapping))
     }
 
-    /// The agent's [`LimitPolicy`](crate::agents::limits::LimitPolicy): its
-    /// `limits:` block when set; else the deprecated `provider_config` keys
-    /// `limit_retries` and `limit_wait_secs`, each unset one at its default;
-    /// else the defaults.
-    pub fn limit_policy(&self) -> crate::agents::limits::LimitPolicy {
-        if let Some(policy) = self.limits {
-            return policy;
-        }
-        let legacy: serde_yaml::Mapping = ["limit_retries", "limit_wait_secs"]
-            .into_iter()
-            .filter_map(|key| {
-                let setting = self.provider_config.get(key)?;
-                Some((serde_yaml::Value::String(key.to_string()), setting.clone()))
-            })
-            .collect();
-        if legacy.is_empty() {
-            return Default::default();
-        }
-        match serde_yaml::from_value(serde_yaml::Value::Mapping(legacy)) {
-            Ok(policy) => {
-                tracing::warn!(
-                    agent = %self.name,
-                    "provider_config.limit_retries / limit_wait_secs are deprecated: \
-                     set `limits: {{ retries, wait_secs }}` on the agent"
-                );
-                policy
-            }
-            Err(e) => {
-                tracing::warn!(
-                    agent = %self.name,
-                    error = %e,
-                    "provider_config.limit_retries / limit_wait_secs unreadable; using the default limit policy"
-                );
-                Default::default()
-            }
-        }
-    }
-
     /// Validate that at most one provider section is populated and, when
     /// `resolved_provider_type` is known, that it matches the populated section.
     pub fn validate_provider_sections(
@@ -629,37 +537,6 @@ impl AgentConfig {
     /// `scratchpad_squeeze_fraction` outside `(0.0, 1.0]` and a
     /// `compact_history_default_keep` of zero would silently produce
     /// degenerate compaction behavior.
-    /// Reject a search configuration that would declare one tool twice.
-    ///
-    /// `delegated_search` and `provider_executed_tools` are alternatives, not
-    /// companions: the first exists for a backend that refuses our function
-    /// tools beside its own, and it runs the provider's search from a nested
-    /// call instead. Setting both puts the provider tool in the request's
-    /// `tools` array *and* a function tool of the same name beside it, and the
-    /// backend answers `Duplicate function declaration found` — which fails
-    /// every task, not only the searches.
-    ///
-    /// Caught here rather than deduplicated later because choosing which of
-    /// the two the operator meant is a guess, and the wrong guess is silent:
-    /// the agent would run, offer the name, and call the other thing behind it.
-    pub fn validate_search_tools(&self) -> Result<(), String> {
-        let Some(delegated) = self.delegated_search.as_deref().map(str::trim) else {
-            return Ok(());
-        };
-        if delegated.is_empty() || self.provider_executed_tools.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "agent {:?} sets both `delegated_search` ({delegated:?}) and \
-             `provider_executed_tools` ({:?}); they are alternatives — the delegated form runs \
-             the provider's search from a nested call, so declaring the same tool again beside \
-             our own makes the backend refuse every request. Keep `delegated_search` and clear \
-             `provider_executed_tools`, or drop `delegated_search` if the backend accepts a \
-             mixed tool array.",
-            self.name, self.provider_executed_tools
-        ))
-    }
-
     pub fn validate_compaction_knobs(&self) -> Result<(), String> {
         if !(self.scratchpad_squeeze_fraction > 0.0 && self.scratchpad_squeeze_fraction <= 1.0) {
             return Err(format!(
@@ -931,75 +808,6 @@ impl Default for ClaudeProviderConfig {
     }
 }
 
-/// Configuration of the `codex` provider, which drives the Codex CLI
-/// (`codex exec`) with the deliberation tools over MCP.
-///
-/// Read from the agent's `provider_config` map. Every field is optional:
-/// an empty map runs `codex` from `PATH` with its own sign-in, a read-only
-/// sandbox and no approval prompts. Field names match
-/// [`ClaudeProviderConfig`] where the meaning is the same.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
-pub struct CodexProviderConfig {
-    /// Model passed as `--model`. Falls back to `AgentConfig.model_name`;
-    /// with neither set, Codex uses the model of its own configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-
-    /// Path of the `codex` program. Default: `codex` found on `PATH`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
-    pub binary: Option<PathBuf>,
-
-    /// Working directory of the Codex session, passed as `--cd`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>)]
-    pub working_dir: Option<PathBuf>,
-
-    /// Extra environment variables for the subprocess, added to the
-    /// inherited environment. Values of secret-looking keys are redacted
-    /// when serialized.
-    #[serde(
-        default,
-        skip_serializing_if = "HashMap::is_empty",
-        serialize_with = "serialize_redacted_env"
-    )]
-    #[schema(value_type = HashMap<String, String>)]
-    pub env: HashMap<String, String>,
-
-    /// Hard timeout in seconds per phase call. Falls back to the remaining
-    /// phase budget, then 300s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<u64>,
-
-    /// Codex sandbox for the shell commands the model runs, passed as
-    /// `--sandbox`: `read-only`, `workspace-write` or `danger-full-access`.
-    /// Default: `workspace-write` when `writable` is set, else `read-only`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_mode: Option<String>,
-
-    /// Let Codex write files: selects the `workspace-write` sandbox unless
-    /// `sandbox_mode` is set. Default `false`.
-    #[serde(default)]
-    pub writable: bool,
-
-    /// Directories Codex may write to besides the working directory,
-    /// passed as `--add-dir`. Writable only in the `workspace-write`
-    /// sandbox.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(value_type = Vec<String>)]
-    pub add_dirs: Vec<PathBuf>,
-
-    /// Files inlined into the developer instructions of a new session.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schema(value_type = Vec<String>)]
-    pub context_files: Vec<PathBuf>,
-
-    /// Arguments passed verbatim to `codex exec` after the ones quorum
-    /// sets, e.g. `["-c", "web_search=\"disabled\""]`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_args: Vec<String>,
-}
-
 /// OpenRouter provider routing extensions.
 /// Docs: <https://openrouter.ai/docs/guides/routing/provider-selection>
 ///
@@ -1172,7 +980,6 @@ impl Default for AgentConfig {
             provider_id: String::new(),
             model_name: String::new(),
             temperature: 0.0,
-            omit_sampling_params: false,
             max_tokens: 0,
             system_prompt_override: None,
             persona: None,
@@ -1180,8 +987,6 @@ impl Default for AgentConfig {
             max_scratchpad_size: default_max_scratchpad_size(),
             max_retries: default_max_retries(),
             max_concurrent_jobs: None,
-            signing_key: None,
-            operator_pubkeys: Vec::new(),
             supports_native_thinking: false,
             frequency_penalty: None,
             presence_penalty: default_presence_penalty(),
@@ -1216,12 +1021,9 @@ impl Default for AgentConfig {
             provider_config: HashMap::new(),
             openrouter: None,
             builtin_tools: Vec::new(),
-            provider_executed_tools: Vec::new(),
-            delegated_search: None,
             prompt_exposure_guard: false,
             read_file_roots: Vec::new(),
             middleware: Default::default(),
-            limits: None,
         }
     }
 }
@@ -2112,51 +1914,6 @@ provider_config:
     }
 
     #[test]
-    fn setting_both_search_forms_is_refused_at_config_time() {
-        // The pair that produced `Duplicate function declaration found:
-        // search_web` in production: the provider tool rides in the same
-        // `tools` array as our function tools, so naming it twice is a 400 and
-        // every task fails, not only the searches.
-        let both = AgentConfig {
-            name: "COREPUNK".to_string(),
-            delegated_search: Some("search_web".to_string()),
-            provider_executed_tools: vec!["search_web".to_string()],
-            ..Default::default()
-        };
-        let said = both
-            .validate_search_tools()
-            .expect_err("the two forms are alternatives");
-        assert!(said.contains("COREPUNK"), "{said}");
-        assert!(said.contains("delegated_search"), "{said}");
-        assert!(said.contains("provider_executed_tools"), "{said}");
-    }
-
-    #[test]
-    fn the_delegated_search_bypass_on_its_own_is_accepted() {
-        // The whole point of the setting. If this ever starts failing, the
-        // backends that refuse a mixed tool array lose their only way to
-        // search, which reads as configured-and-working.
-        AgentConfig {
-            name: "VERTEX".to_string(),
-            delegated_search: Some("google_search".to_string()),
-            provider_executed_tools: Vec::new(),
-            ..Default::default()
-        }
-        .validate_search_tools()
-        .expect("the delegated form alone is the supported bypass");
-
-        // And the native form alone, for a backend that takes a mixed array.
-        AgentConfig {
-            name: "OPENAI".to_string(),
-            delegated_search: None,
-            provider_executed_tools: vec!["web_search".to_string()],
-            ..Default::default()
-        }
-        .validate_search_tools()
-        .expect("declaring the provider tool alone is ordinary");
-    }
-
-    #[test]
     fn validate_provider_sections_rejects_multiple() {
         let config: AgentConfig = serde_json::from_value(json!({
             "name": "a", "provider_id": "p", "model_name": "m",
@@ -2288,107 +2045,12 @@ provider_config:
     }
 
     #[test]
-    fn an_agent_reads_its_limit_policy_from_limits() {
-        use crate::agents::limits::{DEFAULT_LIMIT_WAIT_SECS, LimitPolicy};
-        let unset: AgentConfig = serde_yaml::from_str("name: a\n").unwrap();
-        assert_eq!(unset.limits, None);
-        assert_eq!(unset.limit_policy(), LimitPolicy::default());
-        assert!(!serde_yaml::to_string(&unset).unwrap().contains("limits"));
-
-        let set: AgentConfig = serde_yaml::from_str("name: a\nlimits:\n  retries: 0\n").unwrap();
-        assert_eq!(
-            set.limit_policy(),
-            LimitPolicy {
-                retries: 0,
-                wait_secs: DEFAULT_LIMIT_WAIT_SECS
-            }
-        );
-    }
-
-    #[test]
-    fn the_legacy_provider_config_limit_keys_still_load() {
-        use crate::agents::limits::{DEFAULT_LIMIT_WAIT_SECS, LimitPolicy};
-        let legacy: AgentConfig = serde_yaml::from_str(
-            "name: a\nprovider_config:\n  limit_retries: 0\n  limit_wait_secs: 5\n  retries: 9\n",
-        )
-        .unwrap();
-        assert_eq!(
-            legacy.limit_policy(),
-            LimitPolicy {
-                retries: 0,
-                wait_secs: 5
-            },
-            "only the two legacy keys are read; a provider's own `retries` is its own"
-        );
-
-        let one: AgentConfig =
-            serde_yaml::from_str("name: a\nprovider_config:\n  limit_retries: 2\n").unwrap();
-        assert_eq!(
-            one.limit_policy(),
-            LimitPolicy {
-                retries: 2,
-                wait_secs: DEFAULT_LIMIT_WAIT_SECS
-            }
-        );
-
-        let both: AgentConfig = serde_yaml::from_str(
-            "name: a\nlimits:\n  retries: 3\nprovider_config:\n  limit_retries: 0\n",
-        )
-        .unwrap();
-        assert_eq!(both.limit_policy().retries, 3, "`limits:` wins");
-
-        let garbled: AgentConfig =
-            serde_yaml::from_str("name: a\nprovider_config:\n  limit_retries: soon\n").unwrap();
-        assert_eq!(garbled.limit_policy(), LimitPolicy::default());
-    }
-
-    #[test]
     fn max_concurrent_jobs_parses_and_defaults_none() {
         let with =
             serde_yaml::from_str::<AgentConfig>("name: a\nmax_concurrent_jobs: 1\n").unwrap();
         assert_eq!(with.max_concurrent_jobs, Some(1));
         let without = serde_yaml::from_str::<AgentConfig>("name: a\n").unwrap();
         assert_eq!(without.max_concurrent_jobs, None);
-    }
-
-    /// Identity keys are additive: an agent carries its own public key and the
-    /// operator keys authorised to act for it. Every existing fleet config predates
-    /// both, so their absence must stay a silent default rather than a boot failure.
-    #[test]
-    fn identity_keys_parse_and_default_empty() {
-        let with = serde_yaml::from_str::<AgentConfig>(
-            "name: a\n\
-             signing_key: \"${REVIEWER_SIGNING_SEED}\"\n\
-             operator_pubkeys:\n  - \"0x03bb\"\n  - \"0x03cc\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            with.signing_key.as_deref(),
-            Some("${REVIEWER_SIGNING_SEED}"),
-            "the config keeps the reference, never the resolved seed"
-        );
-        assert_eq!(with.operator_pubkeys, vec!["0x03bb", "0x03cc"]);
-
-        let without = serde_yaml::from_str::<AgentConfig>("name: a\n").unwrap();
-        assert_eq!(without.signing_key, None);
-        assert!(without.operator_pubkeys.is_empty());
-    }
-
-    /// An agent that declares no keys must not advertise empty ones: a serialized
-    /// config is what a peer reads to decide whether this agent can be verified at
-    /// all, and `signing_key: null` there reads as a key that failed to load.
-    #[test]
-    fn identity_keys_are_omitted_when_unset() {
-        let cfg = serde_yaml::from_str::<AgentConfig>("name: a\n").unwrap();
-        let json = serde_json::to_value(&cfg).unwrap();
-        assert!(
-            json.get("signing_key").is_none(),
-            "an unset signing_key must not serialize: {json}"
-        );
-        assert!(
-            json.get("operator_pubkeys").is_none(),
-            "empty operator_pubkeys must not serialize: {json}"
-        );
     }
 
     /// Missing md file → parse error naming the path. Operators see

@@ -90,7 +90,7 @@ Three files, one operator identity, split by transport:
 
 > **Chat-only code?** If output says "chat-only" and no `agent.creds` is
 > written, you can submit tasks but not run an agent — ask the admin for a
-> unified code (`preset: "operator_agent"`).
+> unified code (`capabilities: ["chat", "agent"]`).
 
 (No need to copy the NATS URL — Step 3's `quorum init` writes it into your
 config, so `quorum serve` finds it automatically.)
@@ -320,7 +320,6 @@ Per-agent fields that harden parsing of malformed model output (defaults shown):
 
 - `repair_invalid_escapes: true` — fix invalid `\escapes` before JSON parse
 - `unwrap_hallucinated_tool_calls: false` — rescue tool calls emitted as text
-  without a tool name (one naming the expected tool is always unwrapped)
 - `tool_format: nous` — force a tool-call dialect (`nous` | `json`)
 - `max_retries: 3` — retries on API/parse errors
 

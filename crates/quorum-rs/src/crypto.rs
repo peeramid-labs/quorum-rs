@@ -53,24 +53,6 @@ impl AgentKeyPair {
         Some(Self::from_seed(&seed))
     }
 
-    /// Load from a config reference — `${VAR}`, `file:<path>`, or a literal —
-    /// resolved by [`crate::config::resolve_env_token`], then read as a
-    /// hex-encoded 32-byte seed.
-    ///
-    /// The config holds the *reference*; the seed itself stays in an env var or a
-    /// key file so it never lands in a config that gets committed, copied, or
-    /// serialized back out. A literal is accepted because the resolver allows one,
-    /// but writing a seed inline puts a private key wherever that file goes.
-    ///
-    /// `None` when the reference resolves to nothing or does not decode to 32
-    /// bytes — the caller decides whether an agent without a key may run.
-    pub fn from_config_ref(raw: &str) -> Option<Self> {
-        let resolved = crate::config::resolve_env_token("signing_key", raw);
-        let bytes = hex::decode(resolved.trim()).ok()?;
-        let seed: [u8; 32] = bytes.try_into().ok()?;
-        Some(Self::from_seed(&seed))
-    }
-
     /// Get the public key as hex string for display/logging.
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.signer.public_key_bytes())
@@ -85,81 +67,6 @@ impl AgentKeyPair {
     pub fn as_audit_signer(&self) -> Arc<dyn AuditSigner> {
         self.signer.clone()
     }
-}
-
-/// Resolve a configured `signing_key` reference to the signer it names.
-///
-/// Returns a signer rather than key material on purpose. `${VAR}`, `file:<path>`
-/// and a literal all name a *stored secret*, which this reads into a software
-/// Ed25519 signer — but a token, a TPM or a secure enclave never surrenders its
-/// private key, it signs on request. Handing back an [`AuditSigner`] is what lets
-/// such a backend be added as another arm here without changing any caller.
-///
-/// `None` when the reference resolves to nothing usable. The caller decides
-/// whether an agent without a signer may run; this does not invent one, because an
-/// agent signing under a key nobody expects is worse than one that will not start.
-pub fn signer_from_config_ref(raw: &str) -> Option<Arc<dyn AuditSigner>> {
-    AgentKeyPair::from_config_ref(raw).map(|kp| kp.as_audit_signer())
-}
-
-pub use quorum_crypto_core::{AuditRecord, TrailSummary, read_audit_record};
-
-/// The subject family carrying one job's audit trail.
-///
-/// A wildcard, because the trail spans every action a seat published — a reader
-/// asks for the job, not for each action it happens to have taken.
-pub fn job_trail_subject(subject_prefix: &str, job_id: &str) -> String {
-    format!("{subject_prefix}.{job_id}.audit.>")
-}
-
-/// Read a job's audit trail until it falls quiet, verifying every record.
-///
-/// Returns when no record arrives for `idle`. A trail has no terminator — the
-/// agents that write it do not announce that they are finished — so a reader
-/// waits out a silence rather than looking for an end.
-///
-/// Verification failures are counted, never returned as errors: one unsound
-/// record must not stop the reader from seeing the rest of the trail, which is
-/// the whole reason it is read.
-pub async fn verify_job_trail(
-    nats: &async_nats::Client,
-    subject_prefix: &str,
-    job_id: &str,
-    registry: &quorum_crypto_core::VerifierRegistry,
-    idle: std::time::Duration,
-) -> anyhow::Result<TrailSummary> {
-    use futures::StreamExt;
-    let subject = job_trail_subject(subject_prefix, job_id);
-    let mut sub = nats
-        .subscribe(subject.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("subscribe {subject}: {e}"))?;
-    let mut summary = TrailSummary::default();
-    while let Ok(Some(msg)) = tokio::time::timeout(idle, sub.next()).await {
-        summary.record(read_audit_record(&msg.payload, registry));
-    }
-    Ok(summary)
-}
-
-/// The audit subject that mirrors a working result subject.
-///
-/// An agent publishes results on `{prefix}.{job}.result.{round}.{agent}.{action}`.
-/// The signed copy goes to `{prefix}.{job}.audit.{action}`, matching the shape the
-/// orchestrator already uses for its own trail, so one consumer pattern reads both.
-///
-/// `None` for anything that is not a result subject — control-plane traffic has no
-/// audit counterpart, and inventing one would put heartbeats in the trail.
-pub fn audit_subject_for(working: &str) -> Option<String> {
-    let parts: Vec<&str> = working.split('.').collect();
-    // prefix . job . "result" . round . agent . action
-    if parts.len() != 6 || parts[2] != "result" {
-        return None;
-    }
-    let action = parts[5];
-    if action == "event" || action.is_empty() {
-        return None;
-    }
-    Some(format!("{}.{}.audit.{}", parts[0], parts[1], action))
 }
 
 // ---------------------------------------------------------------------------
@@ -181,24 +88,14 @@ pub fn audit_subject_for(working: &str) -> Option<String> {
 /// is passed through unchanged with a warning log.
 #[derive(Debug)]
 pub struct SigningHook {
-    signer: Arc<dyn AuditSigner>,
+    keypair: AgentKeyPair,
     agent_id: String,
 }
 
 impl SigningHook {
     /// Create a new signing hook for the given agent.
     pub fn new(keypair: AgentKeyPair, agent_id: String) -> Self {
-        Self::with_signer(keypair.as_audit_signer(), agent_id)
-    }
-
-    /// Create a hook over any [`AuditSigner`].
-    ///
-    /// The hook needs a thing that signs, not a key it can read. A token, a TPM or
-    /// a secure enclave never surrenders its private key — it signs on request —
-    /// so taking the signer rather than the keypair is what lets those back the
-    /// same hook later without changing anything around it.
-    pub fn with_signer(signer: Arc<dyn AuditSigner>, agent_id: String) -> Self {
-        Self { signer, agent_id }
+        Self { keypair, agent_id }
     }
 
     /// Extract the audit-relevant subject type from a NATS subject.
@@ -209,61 +106,12 @@ impl SigningHook {
     /// - Everything else (heartbeats, manifest ACKs, control messages) → `None`
     ///
     /// Returns `None` for subjects that should pass through unsigned.
-    pub(crate) fn audit_subject_type(subject: &str) -> Option<&'static str> {
+    fn audit_subject_type(subject: &str) -> Option<&'static str> {
         let last = subject.rsplit('.').next().unwrap_or("");
         match last {
             "propose" => Some("proposal"),
             "evaluate" => Some("evaluation"),
             _ => None,
-        }
-    }
-}
-
-/// [`WorkerHook`] that publishes a *signed copy* of each result to an audit
-/// subject, leaving the working payload exactly as the receiver expects it.
-///
-/// The counterpart to [`SigningHook`], and the one to prefer: that hook replaces
-/// the payload with an envelope, which ties signing to delivery — a receiver that
-/// parses the subject into a `Proposal` cannot read an envelope, so the message is
-/// lost. Copying to a parallel subject is the shape the orchestrator's own audit
-/// trail already uses, so signing can be switched on without a reader on the far
-/// side agreeing first.
-#[derive(Debug)]
-pub struct AuditTrailHook {
-    signer: Arc<dyn AuditSigner>,
-    agent_id: String,
-}
-
-impl AuditTrailHook {
-    /// Create a hook that signs a copy of every result under `agent_id`.
-    pub fn new(signer: Arc<dyn AuditSigner>, agent_id: String) -> Self {
-        Self { signer, agent_id }
-    }
-}
-
-#[async_trait::async_trait]
-impl WorkerHook for AuditTrailHook {
-    async fn audit_copies(&self, subject: &str, payload: &[u8]) -> Vec<(String, Vec<u8>)> {
-        let Some(audit_subject) = audit_subject_for(subject) else {
-            return Vec::new();
-        };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
-            tracing::warn!(agent_id = %self.agent_id, "audit trail: payload is not JSON, not recorded");
-            return Vec::new();
-        };
-        let subject_type = SigningHook::audit_subject_type(subject).unwrap_or("result");
-        match AuditEnvelope::signed(value, subject_type, &self.agent_id, &*self.signer).await {
-            Ok(envelope) => match serde_json::to_vec(&envelope) {
-                Ok(bytes) => vec![(audit_subject, bytes)],
-                Err(e) => {
-                    tracing::warn!(agent_id = %self.agent_id, error = %e, "audit trail: envelope did not serialize");
-                    Vec::new()
-                }
-            },
-            Err(e) => {
-                tracing::warn!(agent_id = %self.agent_id, error = %e, "audit trail: signing failed");
-                Vec::new()
-            }
         }
     }
 }
@@ -291,7 +139,7 @@ impl WorkerHook for SigningHook {
         };
 
         // Sign into an AuditEnvelope
-        let signer = self.signer.clone();
+        let signer = self.keypair.as_audit_signer();
         match AuditEnvelope::signed(value, subject_type, &self.agent_id, &*signer).await {
             Ok(envelope) => {
                 // Replace payload with the serialized envelope
@@ -325,296 +173,11 @@ impl WorkerHook for SigningHook {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// The internal fleet's bearer token, derived from the NATS account seed so
-/// the seed is the only secret to manage: the orchestrator provisions this
-/// token and the fleet presents it, so both call this. HMAC-SHA256 of a fixed
-/// domain label keyed by the trimmed seed; one-way, so a leaked token does
-/// not reveal the seed.
-pub fn system_agent_token(account_seed: &str) -> String {
-    use hmac::{Hmac, Mac as _};
-    const DOMAIN: &[u8] = b"nsed-system-agent-v1";
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(account_seed.trim().as_bytes())
-        .expect("HMAC accepts any key length");
-    mac.update(DOMAIN);
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 #[cfg(test)]
 mod tests {
-    /// The orchestrator provisions this token and the fleet presents it, so
-    /// both must derive it identically: pinned to an independent HMAC.
-    #[test]
-    fn the_system_agent_token_is_hmac_sha256_of_the_domain_under_the_seed() {
-        let seed = "SAABC1234567890";
-        assert_eq!(
-            super::system_agent_token(seed),
-            "34778fde3a360d9f9ead0ac361ded638d47a31551119939c9c16cdbc8908381f"
-        );
-        assert_eq!(
-            super::system_agent_token(seed),
-            super::system_agent_token(&format!("  {seed}\n")),
-            "env values often carry a trailing newline"
-        );
-        assert_ne!(
-            super::system_agent_token(seed),
-            super::system_agent_token("SAOTHER")
-        );
-    }
-
-    /// A signing key is configured by reference so the seed lives in an env var or
-    /// a key file, never in the config itself. The derived public key is what other
-    /// parties see, and it must follow the seed rather than be declared beside it.
-    #[test]
-    fn a_signing_key_reference_resolves_to_a_stable_derived_identity() {
-        let seed_hex = "11".repeat(32);
-        unsafe { std::env::set_var("SDK_TEST_SIGNING_SEED", &seed_hex) };
-
-        let from_ref = super::AgentKeyPair::from_config_ref("${SDK_TEST_SIGNING_SEED}")
-            .expect("an env reference resolves");
-        let from_literal =
-            super::AgentKeyPair::from_config_ref(&seed_hex).expect("a literal resolves");
-        assert_eq!(
-            from_ref.public_key_hex(),
-            from_literal.public_key_hex(),
-            "the same seed derives the same identity however it was referenced"
-        );
-        assert_eq!(from_ref.public_key_hex().len(), 64);
-    }
-
-    /// A reference that resolves to nothing, or to something that is not a 32-byte
-    /// seed, must not silently become a different identity — an agent signing with
-    /// a key nobody expects is worse than one that fails to start.
-    #[test]
-    fn an_unusable_signing_key_reference_yields_no_identity() {
-        assert!(super::AgentKeyPair::from_config_ref("${SDK_TEST_SIGNING_SEED_ABSENT}").is_none());
-        assert!(super::AgentKeyPair::from_config_ref("not-hex").is_none());
-        assert!(
-            super::AgentKeyPair::from_config_ref(&"aa".repeat(16)).is_none(),
-            "a 16-byte value is not a seed"
-        );
-    }
-
     use super::*;
 
     // ---- AgentKeyPair ----
-
-    #[test]
-    fn an_audit_subject_mirrors_the_result_it_copies() {
-        assert_eq!(
-            super::audit_subject_for("nsed.job1.result.0.agent-a.propose").as_deref(),
-            Some("nsed.job1.audit.propose")
-        );
-        assert_eq!(
-            super::audit_subject_for("nsed.job1.result.2.agent-b.evaluate").as_deref(),
-            Some("nsed.job1.audit.evaluate")
-        );
-        // Control-plane traffic has no audit counterpart.
-        for not_a_result in [
-            "sphera.agent.heartbeat.agent-a",
-            "nsed.job1.result.event.round_complete",
-            "nsed.job1.task.agent-a.propose",
-            "nsed.job1.result.0.agent-a",
-        ] {
-            assert!(
-                super::audit_subject_for(not_a_result).is_none(),
-                "{not_a_result} must not derive an audit subject"
-            );
-        }
-    }
-
-    /// A signature covers bytes, not meaning. A signer that serializes a typed
-    /// struct writes fields in declaration order; a reader that verifies through
-    /// `serde_json::Value` re-serializes them in sorted order. Same content, other
-    /// bytes — so a record nobody touched can fail to verify.
-    #[tokio::test]
-    async fn a_record_signed_as_a_struct_still_verifies_when_read_as_json() {
-        use quorum_crypto_core::{AuditEnvelope, VerifierRegistry};
-        #[derive(serde::Serialize)]
-        struct Typed {
-            zeta: String,
-            alpha: String,
-        }
-        let signer = super::AgentKeyPair::generate().as_audit_signer();
-        let envelope = AuditEnvelope::signed(
-            Typed {
-                zeta: "z".into(),
-                alpha: "a".into(),
-            },
-            "proposal",
-            "agent-a",
-            &*signer,
-        )
-        .await
-        .unwrap();
-        let bytes = serde_json::to_vec(&envelope).unwrap();
-
-        let registry = VerifierRegistry::with_defaults();
-        assert_eq!(
-            super::read_audit_record(&bytes, &registry).unwrap(),
-            super::AuditRecord::Verified {
-                agent_id: "agent-a".into(),
-                signatures: 1
-            },
-            "a reader must not report an untouched record as tampered"
-        );
-    }
-
-    /// The bar the claim discipline sets: a verifier must reject a tampered
-    /// message. This drives the real path — the hook signs a result, the reader
-    /// verifies it, and the same record with one byte of payload changed is
-    /// reported as tampered rather than passing or being discarded as unparseable.
-    #[tokio::test]
-    async fn a_reader_verifies_a_recorded_result_and_rejects_a_tampered_one() {
-        use crate::agents::Proposal;
-        use crate::workers::WorkerHook;
-        use quorum_crypto_core::VerifierRegistry;
-
-        let hook = super::AuditTrailHook::new(
-            super::AgentKeyPair::generate().as_audit_signer(),
-            "agent-a".into(),
-        );
-        let proposal = serde_json::to_vec(&Proposal {
-            thought_process: "considered".into(),
-            content: "the answer".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        let copies = hook
-            .audit_copies("nsed.job1.result.0.agent-a.propose", &proposal)
-            .await;
-        let record = &copies[0].1;
-        let registry = VerifierRegistry::with_defaults();
-
-        assert_eq!(
-            super::read_audit_record(record, &registry).unwrap(),
-            super::AuditRecord::Verified {
-                agent_id: "agent-a".to_string(),
-                signatures: 1,
-            },
-            "a record straight off the trail verifies"
-        );
-
-        // Alter the payload after signing — the case the trail exists to catch.
-        let mut tampered: serde_json::Value = serde_json::from_slice(record).unwrap();
-        tampered["payload"]["content"] = serde_json::json!("a different answer");
-        let tampered = serde_json::to_vec(&tampered).unwrap();
-        assert_eq!(
-            super::read_audit_record(&tampered, &registry).unwrap(),
-            super::AuditRecord::Tampered {
-                agent_id: "agent-a".to_string(),
-            },
-            "an altered payload does not verify"
-        );
-
-        // Stripping the signatures is not a way to look clean either.
-        let mut stripped: serde_json::Value = serde_json::from_slice(record).unwrap();
-        stripped["signatures"] = serde_json::json!([]);
-        stripped["signature"] = serde_json::json!("");
-        let stripped = serde_json::to_vec(&stripped).unwrap();
-        assert_eq!(
-            super::read_audit_record(&stripped, &registry).unwrap(),
-            super::AuditRecord::Unsigned {
-                agent_id: "agent-a".to_string(),
-            },
-            "a record with its signatures removed reads as unsigned, not as sound"
-        );
-
-        assert!(
-            super::read_audit_record(b"not a record", &registry).is_err(),
-            "bytes that are not a record are an error, not a verdict"
-        );
-    }
-
-    /// The audit hook records a signed copy and leaves the working payload alone,
-    /// so the receiver still parses the `Proposal` it expects. This is the property
-    /// that lets signing be switched on without a reader agreeing first.
-    #[tokio::test]
-    async fn an_audit_copy_is_signed_while_the_working_payload_is_untouched() {
-        use crate::agents::Proposal;
-        use crate::workers::WorkerHook;
-
-        let hook = super::AuditTrailHook::new(
-            super::AgentKeyPair::generate().as_audit_signer(),
-            "agent-a".into(),
-        );
-        let proposal = serde_json::to_vec(&Proposal {
-            thought_process: "considered".into(),
-            content: "the answer".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        let subject = "nsed.job1.result.0.agent-a.propose";
-
-        let mut working = proposal.clone();
-        hook.before_publish(subject, &mut working).await.unwrap();
-        assert_eq!(working, proposal, "the working payload is not rewritten");
-        assert!(
-            serde_json::from_slice::<Proposal>(&working).is_ok(),
-            "the receiver still parses what it expects"
-        );
-
-        let copies = hook.audit_copies(subject, &proposal).await;
-        assert_eq!(copies.len(), 1);
-        assert_eq!(copies[0].0, "nsed.job1.audit.propose");
-        let envelope: serde_json::Value = serde_json::from_slice(&copies[0].1).unwrap();
-        assert_eq!(envelope["agent_id"], "agent-a");
-        assert!(
-            envelope["signatures"]
-                .as_array()
-                .is_some_and(|s| !s.is_empty()),
-            "the copy carries a signature: {envelope}"
-        );
-
-        assert!(
-            hook.audit_copies("sphera.agent.heartbeat.agent-a", &proposal)
-                .await
-                .is_empty(),
-            "control-plane traffic is not recorded"
-        );
-    }
-
-    /// Signing rewrites a proposal into an envelope, and nothing on the receiving
-    /// side unwraps one — the orchestrator parses that subject straight into a
-    /// `Proposal`, which an envelope cannot satisfy. Installing this hook therefore
-    /// changes the wire contract, and must stay an explicit choice rather than
-    /// something a config key switches on. This test is the reason, kept executable.
-    #[tokio::test]
-    async fn signing_a_proposal_replaces_it_with_something_no_reader_parses() {
-        use crate::agents::Proposal;
-        use crate::workers::WorkerHook;
-
-        let hook = super::SigningHook::new(super::AgentKeyPair::generate(), "agent-a".into());
-        let proposal = serde_json::to_vec(&Proposal {
-            thought_process: "considered".into(),
-            content: "the answer".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-        let mut payload = proposal.clone();
-        hook.before_publish("nsed.job1.result.0.agent-a.propose", &mut payload)
-            .await
-            .unwrap();
-        assert_ne!(payload, proposal, "the payload is replaced by an envelope");
-        assert!(
-            serde_json::from_slice::<Proposal>(&payload).is_err(),
-            "an envelope does not parse as the Proposal the receiver expects"
-        );
-
-        // A control-plane subject is left alone, so this is scoped, not universal.
-        let mut heartbeat = proposal.clone();
-        hook.before_publish("sphera.agent.heartbeat.agent-a", &mut heartbeat)
-            .await
-            .unwrap();
-        assert_eq!(heartbeat, proposal, "non-audit subjects pass through");
-    }
 
     #[test]
     fn keypair_generate_produces_unique_keys() {

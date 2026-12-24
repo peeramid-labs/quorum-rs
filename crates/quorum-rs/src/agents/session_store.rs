@@ -18,118 +18,10 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 /// Per-agent session entry in the store.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub uuid: String,
     pub last_used: DateTime<Utc>,
-    /// The running totals a CLI reported for this session after its last run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<UsageTotals>,
-}
-
-/// Running totals a CLI reports for one of its sessions: tokens by kind and
-/// the value it reported, summed over every run of the session so far.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct UsageTotals {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// Of `input_tokens`, those served from the prompt cache.
-    pub cached_tokens: u64,
-    /// Of `input_tokens`, those written into the prompt cache.
-    pub cache_write_tokens: u64,
-    /// The USD value the CLI reported, at API list prices.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
-}
-
-impl From<UsageTotals> for super::TokenUsage {
-    fn from(run: UsageTotals) -> Self {
-        let tokens = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
-        Self {
-            input_tokens: tokens(run.input_tokens),
-            output_tokens: tokens(run.output_tokens),
-            cached_tokens: Some(tokens(run.cached_tokens)),
-            cache_write_tokens: Some(tokens(run.cache_write_tokens)),
-            own_account_cost_usd: run.cost_usd,
-            ..Default::default()
-        }
-    }
-}
-
-impl UsageTotals {
-    /// Add `other` to these totals, as for two runs of one phase.
-    pub fn add(&mut self, other: &UsageTotals) {
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cached_tokens += other.cached_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.cost_usd = match (self.cost_usd, other.cost_usd) {
-            (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-        };
-    }
-
-    /// What the session added since `earlier`. `None` when a total went
-    /// down: the CLI started counting the session anew.
-    pub fn since(&self, earlier: &UsageTotals) -> Option<UsageTotals> {
-        let cost_usd = match (self.cost_usd, earlier.cost_usd) {
-            (Some(now), Some(then)) if now < then => return None,
-            (Some(now), then) => Some(now - then.unwrap_or(0.0)),
-            (None, _) => None,
-        };
-        Some(UsageTotals {
-            input_tokens: self.input_tokens.checked_sub(earlier.input_tokens)?,
-            output_tokens: self.output_tokens.checked_sub(earlier.output_tokens)?,
-            cached_tokens: self.cached_tokens.checked_sub(earlier.cached_tokens)?,
-            cache_write_tokens: self
-                .cache_write_tokens
-                .checked_sub(earlier.cache_write_tokens)?,
-            cost_usd,
-        })
-    }
-}
-
-/// What the CLI runs of a phase used, by phase key, until the phase takes
-/// it; the CLI's running totals per session are kept in `store`.
-#[derive(Debug, Clone)]
-pub(crate) struct RunUsage {
-    runs: std::sync::Arc<std::sync::Mutex<HashMap<String, UsageTotals>>>,
-    store: SessionStore,
-}
-
-impl RunUsage {
-    pub(crate) fn new(store: SessionStore) -> Self {
-        Self {
-            runs: Default::default(),
-            store,
-        }
-    }
-
-    /// Store the running `totals` a CLI reported after a run of `session`
-    /// and add what that run used to the phase under `phase_key`.
-    pub(crate) async fn record(
-        &self,
-        phase_key: &str,
-        session: &str,
-        agent_name: &str,
-        totals: UsageTotals,
-    ) {
-        let store = self.store.clone();
-        let (key, agent) = (session.to_string(), agent_name.to_string());
-        let added = tokio::task::spawn_blocking(move || store.usage_of_run(&key, &agent, totals))
-            .await
-            .ok()
-            .and_then(|stored| stored.ok())
-            .unwrap_or(totals);
-        if let Ok(mut runs) = self.runs.lock() {
-            runs.entry(phase_key.to_string()).or_default().add(&added);
-        }
-    }
-
-    /// Take what the runs of the phase under `phase_key` used.
-    pub(crate) fn take(&self, phase_key: &str) -> Option<super::TokenUsage> {
-        self.runs.lock().ok()?.remove(phase_key).map(Into::into)
-    }
 }
 
 /// Top-level JSON structure: `{ room_id: { agent_name: SessionEntry } }`.
@@ -223,45 +115,14 @@ impl SessionStore {
     pub fn record(&self, room_id: &str, agent_name: &str, uuid: &str) -> anyhow::Result<()> {
         self.with_locked_map(|map| {
             let room = map.entry(room_id.to_string()).or_default();
-            let usage = room
-                .get(agent_name)
-                .filter(|e| e.uuid == uuid)
-                .and_then(|e| e.usage);
             room.insert(
                 agent_name.to_string(),
                 SessionEntry {
                     uuid: uuid.to_string(),
                     last_used: Utc::now(),
-                    usage,
                 },
             );
         })
-    }
-
-    /// Store the running `totals` a CLI reported for `session` and return
-    /// what this run added: the difference to the totals stored before, or
-    /// all of `totals` for a session seen first or counted anew.
-    pub fn usage_of_run(
-        &self,
-        session: &str,
-        agent_name: &str,
-        totals: UsageTotals,
-    ) -> anyhow::Result<UsageTotals> {
-        let mut added = totals;
-        self.with_locked_map(|map| {
-            let entry = map
-                .entry(session.to_string())
-                .or_default()
-                .entry(agent_name.to_string())
-                .or_default();
-            if let Some(earlier) = entry.usage.filter(|_| entry.uuid == session) {
-                added = totals.since(&earlier).unwrap_or(totals);
-            }
-            entry.uuid = session.to_string();
-            entry.last_used = Utc::now();
-            entry.usage = Some(totals);
-        })?;
-        Ok(added)
     }
 
     /// Look up an existing session UUID.
@@ -463,7 +324,6 @@ mod tests {
             SessionEntry {
                 uuid: "old-uuid".to_string(),
                 last_used: Utc::now() - chrono::Duration::days(30),
-                ..Default::default()
             },
         );
         map.entry("new-room".to_string()).or_default().insert(
@@ -471,7 +331,6 @@ mod tests {
             SessionEntry {
                 uuid: "new-uuid".to_string(),
                 last_used: Utc::now(),
-                ..Default::default()
             },
         );
         store.save_map(&map).unwrap();
@@ -495,7 +354,6 @@ mod tests {
             SessionEntry {
                 uuid: "gone".to_string(),
                 last_used: Utc::now() - chrono::Duration::days(100),
-                ..Default::default()
             },
         );
         store.save_map(&map).unwrap();
@@ -633,59 +491,5 @@ mod tests {
 
         assert!(second_ts >= first_ts, "last_used should be updated");
         assert_eq!(second_map["room"]["agent"].uuid, "uuid-2");
-    }
-
-    fn totals(input: u64, output: u64, cost: Option<f64>) -> UsageTotals {
-        UsageTotals {
-            input_tokens: input,
-            output_tokens: output,
-            cached_tokens: input / 2,
-            cache_write_tokens: 1,
-            cost_usd: cost,
-        }
-    }
-
-    #[test]
-    fn a_run_adds_the_difference_to_the_last_totals() {
-        let (store, _dir) = test_store();
-        let first = store
-            .usage_of_run("T-1", "codex:a", totals(100, 10, Some(0.5)))
-            .unwrap();
-        assert_eq!(first, totals(100, 10, Some(0.5)));
-
-        let second = store
-            .usage_of_run("T-1", "codex:a", totals(160, 25, Some(0.75)))
-            .unwrap();
-        assert_eq!(second.input_tokens, 60);
-        assert_eq!(second.output_tokens, 15);
-        assert_eq!(second.cached_tokens, 30);
-        assert_eq!(second.cache_write_tokens, 0);
-        assert_eq!(second.cost_usd, Some(0.25));
-    }
-
-    #[test]
-    fn totals_that_went_down_count_as_a_new_session() {
-        let (store, _dir) = test_store();
-        store
-            .usage_of_run("T-1", "codex:a", totals(100, 10, Some(0.5)))
-            .unwrap();
-        let restarted = store
-            .usage_of_run("T-1", "codex:a", totals(40, 4, Some(0.1)))
-            .unwrap();
-        assert_eq!(restarted, totals(40, 4, Some(0.1)));
-    }
-
-    #[test]
-    fn recording_the_same_session_keeps_its_totals() {
-        let (store, _dir) = test_store();
-        store
-            .usage_of_run("room", "agent", totals(100, 10, None))
-            .unwrap();
-        store.record("room", "agent", "room").unwrap();
-        let next = store
-            .usage_of_run("room", "agent", totals(120, 12, None))
-            .unwrap();
-        assert_eq!(next.input_tokens, 20);
-        assert_eq!(next.cost_usd, None);
     }
 }

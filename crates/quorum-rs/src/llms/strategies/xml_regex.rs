@@ -1,4 +1,3 @@
-use super::apply_sampling_params;
 use super::{ChatStrategy, RequestOverrides};
 use crate::agents::config::AgentConfig;
 use crate::llms::RequestConfig;
@@ -149,9 +148,7 @@ impl ChatStrategy for XmlRegexStrategy {
         overrides: &RequestOverrides,
     ) -> Result<serde_json::Value, LlmError> {
         let max_tokens = overrides.max_tokens.unwrap_or(agent.max_tokens as u32);
-        let presence_penalty = (!agent.omit_sampling_params)
-            .then(|| request.presence_penalty.or(agent.presence_penalty))
-            .flatten();
+        let presence_penalty = request.presence_penalty.or(agent.presence_penalty);
 
         // Clone messages to modify them with XML instructions
         let mut messages = request.messages.clone();
@@ -212,9 +209,11 @@ impl ChatStrategy for XmlRegexStrategy {
         let mut body = json!({
             "model": agent.model_name,
             "messages": messages,
+            "temperature": agent.temperature,
+            "max_tokens": max_tokens,
+            "presence_penalty": presence_penalty,
             "stream": false,
         });
-        apply_sampling_params(&mut body, agent, max_tokens, presence_penalty);
 
         if let Some(regex) = &regex_pattern {
             body["guided_regex"] = json!(regex);
@@ -267,7 +266,13 @@ impl ChatStrategy for XmlRegexStrategy {
         let mut value: serde_json::Value =
             serde_json::from_str(response_body).map_err(|e| LlmError::Parse(e.into()))?;
 
-        crate::llms::drop_unknown_service_tier(&mut value);
+        // vLLM Responses API quirk: sometimes returns "service_tier": "auto" which async-openai rejects
+        if let Some(tier) = value.get("service_tier").and_then(|v| v.as_str())
+            && tier == "auto"
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.remove("service_tier");
+        }
 
         // Patch missing usage fields (vLLM/Cloudflare sometimes returns incomplete usage objects)
         if let Some(usage) = value.get_mut("usage").and_then(|u| u.as_object_mut()) {
@@ -689,7 +694,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides::default();
 
@@ -1166,7 +1170,6 @@ mod tests {
             tools: Some(vec![tool]),
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides::default();
 
@@ -1219,7 +1222,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides::default();
 
@@ -1257,7 +1259,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides::default();
 
@@ -1436,7 +1437,6 @@ mod tests {
             tools: Some(vec![tool]),
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides::default();
 
@@ -1489,7 +1489,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: Some(0.5),
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(999),
@@ -1612,7 +1611,6 @@ mod tests {
             tools: Some(tools),
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),
@@ -1665,7 +1663,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),
@@ -1730,7 +1727,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),

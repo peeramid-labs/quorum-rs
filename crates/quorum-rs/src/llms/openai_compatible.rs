@@ -3,13 +3,12 @@
 
 use crate::agents::config::AgentConfig;
 use crate::llms::strategies::{RequestOverrides, StrategyResolver};
-use crate::llms::{
-    AiModel, ChatCompletionResult, ProviderUsage, RequestConfig, ShrinkInfo, TimingMetadata,
-};
+use crate::llms::{AiModel, ChatCompletionResult, RequestConfig, ShrinkInfo, TimingMetadata};
 use crate::telemetry::LlmError;
 use async_openai::types::{
     ChatChoice, ChatCompletionMessageToolCall, ChatCompletionToolType,
-    CreateChatCompletionResponse, FinishReason, FunctionCall, Role,
+    CreateChatCompletionResponse, CreateChatCompletionStreamResponse, FinishReason, FunctionCall,
+    Role,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -31,44 +30,6 @@ pub struct OpenAICompatibleModel {
     semaphore: Option<Arc<Semaphore>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     engine: Option<String>,
-    /// What each model on this endpoint has refused, learned from its own
-    /// refusals rather than configured.
-    ///
-    /// Keyed by model rather than held per endpoint because a vendor migrates
-    /// its families one at a time: the reasoning models take only the new
-    /// parameter spellings while everything beside them still takes the old.
-    /// Shared across clones — the client is cloned per agent, and what one
-    /// seat learns is true for every other seat on the same model.
-    quirks: Arc<Mutex<HashMap<String, ModelQuirks>>>,
-}
-
-/// The parameter rules one model turned out to have, discovered by asking.
-///
-/// Each is a 400 the SDK can answer by re-sending the same request shaped the
-/// way the provider named, so the seat loses a round trip rather than its
-/// turn. Remembering them means the round trip is spent once per process.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ModelQuirks {
-    /// Send the token ceiling as `max_completion_tokens`, not `max_tokens`.
-    renames_ceiling: bool,
-}
-
-/// Join a configured `base_url` with a strategy's endpoint suffix.
-///
-/// A base that already names an API version is used as-is; one that does not
-/// gets `/v1`, which is the near-universal default. Assuming `/v1`
-/// unconditionally silently breaks every endpoint versioned differently — the
-/// request lands on `/v4/v1/...` and 404s.
-fn chat_endpoint(base_url: &str, suffix: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    let ends_with_version = base.rsplit('/').next().is_some_and(|seg| {
-        seg.len() > 1 && seg.starts_with('v') && seg[1..].chars().all(|c| c.is_ascii_digit())
-    });
-    if ends_with_version {
-        format!("{base}{suffix}")
-    } else {
-        format!("{base}/v1{suffix}")
-    }
 }
 
 impl OpenAICompatibleModel {
@@ -88,7 +49,6 @@ impl OpenAICompatibleModel {
             semaphore: None,
             rate_limiter: None,
             engine,
-            quirks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -100,26 +60,6 @@ impl OpenAICompatibleModel {
     pub fn with_rate_limiter(mut self, rate_limiter: Arc<RateLimiter>) -> Self {
         self.rate_limiter = Some(rate_limiter);
         self
-    }
-
-    /// What this model has refused before.
-    ///
-    /// A poisoned lock answers "nothing": the cost of forgetting is one extra
-    /// round trip, which the retry re-learns, so there is nothing here worth
-    /// failing a request over.
-    fn quirks_of(&self, model_name: &str) -> ModelQuirks {
-        self.quirks
-            .lock()
-            .ok()
-            .and_then(|seen| seen.get(model_name).copied())
-            .unwrap_or_default()
-    }
-
-    /// Remember a rule this model just stated.
-    fn remember_quirk(&self, model_name: &str, apply: impl FnOnce(&mut ModelQuirks)) {
-        if let Ok(mut seen) = self.quirks.lock() {
-            apply(seen.entry(model_name.to_string()).or_default());
-        }
     }
 }
 
@@ -145,9 +85,6 @@ impl AiModel for OpenAICompatibleModel {
         // Reactive retries (vLLM 400 below) overwrite the proactive
         // value: only the shrink that left the SDK is reported.
         let mut shrink_info: Option<ShrinkInfo> = None;
-        // Seeded from what this model has already refused, so a wasted round
-        // trip is paid once per process rather than once per turn.
-        let mut quirks = self.quirks_of(&agent.model_name);
         const SHRINK_FLOOR: u32 = 200;
         let requested_max_tokens = agent.max_tokens as u32;
         let mut final_max_tokens = requested_max_tokens;
@@ -184,7 +121,9 @@ impl AiModel for OpenAICompatibleModel {
         // Resolve Strategy
         let strategy = StrategyResolver::resolve(self.engine.as_deref());
 
-        let endpoint = chat_endpoint(&self.base_url, strategy.endpoint_suffix());
+        let base = self.base_url.trim_end_matches('/');
+        let clean_base = base.strip_suffix("/v1").unwrap_or(base);
+        let endpoint = format!("{}/v1{}", clean_base, strategy.endpoint_suffix());
 
         let mut attempts = 0;
         let loop_start = std::time::Instant::now();
@@ -200,10 +139,9 @@ impl AiModel for OpenAICompatibleModel {
             // `?` so the caller observes the original variant (e.g.
             // `Parse` for serialisation failures inside the strategy)
             // rather than re-wrapping into `Other` and erasing it.
-            let mut request_json = strategy
+            let request_json = strategy
                 .prepare_request(agent, &request_config, &overrides)
                 .await?;
-            apply_quirks(&mut request_json, quirks);
 
             let request_body =
                 serde_json::to_string(&request_json).map_err(|e| LlmError::Parse(Box::new(e)))?;
@@ -267,37 +205,6 @@ impl AiModel for OpenAICompatibleModel {
                     });
                     final_max_tokens = clamped; // Ensure minimal output
                     continue; // Retry with new token limit
-                }
-
-                // The provider refused the ceiling by name. Retry once under
-                // the name it asked for: the request is otherwise good, and
-                // failing here costs the seat its whole turn over a key.
-                if status.as_u16() == 400
-                    && !quirks.renames_ceiling
-                    && wants_max_completion_tokens(&body)
-                {
-                    warn!(
-                        agent = %agent.name,
-                        model = %agent.model_name,
-                        "Reactive Retry: this model takes `max_completion_tokens`, not `max_tokens`."
-                    );
-                    quirks.renames_ceiling = true;
-                    self.remember_quirk(&agent.model_name, |q| q.renames_ceiling = true);
-                    continue;
-                }
-
-                // Nothing to re-send here, so say what would actually fix
-                // it rather than leaving the operator with a bare 400 and a
-                // provider message whose own suggestion this endpoint
-                // rejects.
-                if status.as_u16() == 400 && refuses_tools_on_this_endpoint(&body) {
-                    warn!(
-                        agent = %agent.name,
-                        model = %agent.model_name,
-                        "This model will not take function tools on /v1/chat/completions. \
-                         Set `disable_native_tools: true` on the seat to move the tools into \
-                         the prompt; no retry can shape the request past this."
-                    );
                 }
 
                 // 402 Payment Required — provider billing / credits issue.
@@ -450,14 +357,6 @@ impl AiModel for OpenAICompatibleModel {
             // `parse_response` already returns `LlmError`; propagate
             // via `?` so the caller sees the original variant.
             let chat_response = strategy.parse_response(&body).await?;
-            // `parse_response` hands back the OpenAI-shaped struct, which has
-            // no room for a provider's cost extension — read it off the raw
-            // body before it is discarded.
-            // The strategy owns this: what a provider reports about cost, and
-            // whether it reports anything, is part of its dialect.
-            let provider_usage = serde_json::from_str::<serde_json::Value>(&body)
-                .map(|v| strategy.provider_usage(&v))
-                .unwrap_or_default();
             // Non-streaming has no first-chunk visibility — TTFT and the
             // first-token-to-finish split are unobservable. The span emits
             // the total `latency_ms` separately so dashboards still get
@@ -471,7 +370,6 @@ impl AiModel for OpenAICompatibleModel {
                 },
                 provider_backend: provider_backend.clone(),
                 shrink_info: shrink_info.clone(),
-                provider_usage,
             });
         }
 
@@ -491,7 +389,6 @@ impl AiModel for OpenAICompatibleModel {
         let mut model = agent.model_name.clone();
         let mut system_fingerprint = None;
         let mut usage = None;
-        let mut provider_usage = ProviderUsage::default();
 
         // Simple SSE parser loop
         let mut buffer = String::new();
@@ -527,7 +424,6 @@ impl AiModel for OpenAICompatibleModel {
                             "CreateChatCompletionStreamResponse: Found usage in stream chunk: {:?}",
                             usage_val
                         );
-                        provider_usage = strategy.provider_usage(&json_val);
                         if let Ok(parsed_usage) = serde_json::from_value(usage_val.clone()) {
                             usage = Some(parsed_usage);
                         } else {
@@ -535,7 +431,7 @@ impl AiModel for OpenAICompatibleModel {
                         }
                     }
 
-                    match crate::llms::parse_stream_chunk(data) {
+                    match serde_json::from_str::<CreateChatCompletionStreamResponse>(data) {
                         Err(e) => {
                             warn!("Failed to parse stream chunk: {}. Data: {}", e, data);
                         }
@@ -709,7 +605,6 @@ impl AiModel for OpenAICompatibleModel {
             },
             provider_backend,
             shrink_info,
-            provider_usage,
         })
     }
 }
@@ -757,228 +652,8 @@ fn parse_vllm_context_error(body: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// Whether a 400 is the provider asking for `max_completion_tokens` in place
-/// of `max_tokens`.
-///
-/// OpenAI's reasoning models refuse `max_tokens` outright rather than
-/// accepting it as a synonym, and they are the only backends that do: every
-/// other OpenAI-compatible server in the fleet knows only the old name. So the
-/// SDK cannot pick a spelling up front from the model id — a list of which
-/// families have switched would be wrong by the next release — and asks the
-/// provider instead, by sending the old name and reading the refusal.
-fn wants_max_completion_tokens(body: &str) -> bool {
-    body.contains("max_completion_tokens") && body.contains("max_tokens")
-}
-
-/// Rename the token ceiling in a prepared request body.
-///
-/// Only the key differs between the two spellings, so the retry re-sends the
-/// same request under the name the provider named.
-fn rename_max_tokens_key(request_json: &mut serde_json::Value) {
-    if let Some(obj) = request_json.as_object_mut()
-        && let Some(value) = obj.remove("max_tokens")
-    {
-        obj.insert("max_completion_tokens".to_string(), value);
-    }
-}
-
-/// Whether a 400 is the provider refusing function tools on this endpoint.
-///
-/// There is nothing the SDK can re-send to get past this one. The refusal
-/// names `reasoning_effort` and suggests setting it to `'none'`, but the same
-/// endpoint then rejects `'none'` for the same model, and omitting the
-/// parameter entirely does not help either: the model reasons by default, and
-/// reasoning and function tools cannot both be had on `/v1/chat/completions`.
-/// Only `disable_native_tools`, which moves the tools into the prompt, or the
-/// `/v1/responses` endpoint gets a turn out of it — and both are the
-/// operator's choice, not a retry.
-fn refuses_tools_on_this_endpoint(body: &str) -> bool {
-    body.contains("Function tools") && body.contains("not supported")
-}
-
-/// Shape a prepared request the way this model has said it wants one.
-fn apply_quirks(request_json: &mut serde_json::Value, quirks: ModelQuirks) {
-    if quirks.renames_ceiling {
-        rename_max_tokens_key(request_json);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        refuses_tools_on_this_endpoint, rename_max_tokens_key, wants_max_completion_tokens,
-    };
-
-    /// The verbatim refusal from `gpt-6-astra` on `/v1/chat/completions`.
-    const UNSUPPORTED_PARAM: &str = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}"#;
-
-    #[test]
-    fn the_reasoning_models_refusal_asks_for_the_other_spelling() {
-        assert!(wants_max_completion_tokens(UNSUPPORTED_PARAM));
-    }
-
-    #[test]
-    fn a_context_overflow_is_not_a_request_to_rename_anything() {
-        // This one names both spellings, and renaming would not fix it — the
-        // ceiling is too high under either name. The shrink branch runs first
-        // and `continue`s, so the two never compete for the same 400; the
-        // guard here is that the rename alone would not claim it.
-        let overflow = r#"{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 16000. This model's maximum context length is 21000 tokens and your request has 5395 input tokens","code":400}}"#;
-        assert!(super::parse_vllm_context_error(overflow).is_some());
-    }
-
-    #[test]
-    fn an_unrelated_bad_request_is_left_alone() {
-        let other = r#"{"error":{"message":"Invalid schema for function 'x'","code":"invalid_function_parameters"}}"#;
-        assert!(!wants_max_completion_tokens(other));
-    }
-
-    #[test]
-    fn renaming_moves_the_ceiling_and_touches_nothing_else() {
-        let mut body = serde_json::json!({
-            "model": "gpt-6-astra",
-            "max_tokens": 4096,
-            "temperature": 0.7,
-        });
-        rename_max_tokens_key(&mut body);
-        assert!(body.get("max_tokens").is_none());
-        assert_eq!(body["max_completion_tokens"], 4096);
-        assert_eq!(body["temperature"], 0.7);
-        assert_eq!(body["model"], "gpt-6-astra");
-    }
-
-    /// The verbatim refusal from `gpt-6-astra` when a request carries tools.
-    const REASONING_WITH_TOOLS: &str = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-6-astra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.","type":"invalid_request_error","param":"reasoning_effort","code":null}}"#;
-
-    #[test]
-    fn a_tools_refusal_is_recognised_and_claims_nothing_else() {
-        assert!(refuses_tools_on_this_endpoint(REASONING_WITH_TOOLS));
-        assert!(
-            !wants_max_completion_tokens(REASONING_WITH_TOOLS),
-            "the two 400s must not claim each other"
-        );
-        assert!(!refuses_tools_on_this_endpoint(UNSUPPORTED_PARAM));
-    }
-
-    /// Checked against the live API, because the provider's own advice is
-    /// wrong: `reasoning_effort: "none"` comes back as
-    /// `Unsupported value: 'reasoning_effort' does not support 'none' with
-    /// this model`, and omitting the parameter altogether still refuses. So
-    /// there is deliberately no retry for this one, and this test is what
-    /// stops a future reader adding it back.
-    #[test]
-    fn the_tools_refusal_is_not_something_a_retry_can_shape_away() {
-        let mut body = serde_json::json!({
-            "model": "gpt-6-astra",
-            "reasoning_effort": "medium",
-            "tools": [{"type": "function"}],
-        });
-        let before = body.clone();
-        super::apply_quirks(&mut body, super::ModelQuirks::default());
-        assert_eq!(
-            body, before,
-            "no learned rule rewrites this request; the seat needs \
-             disable_native_tools instead"
-        );
-    }
-
-    #[test]
-    fn the_quirks_are_learned_once_and_only_for_that_model() {
-        let model = super::OpenAICompatibleModel::new(
-            "https://api.openai.test/v1".to_string(),
-            "k".to_string(),
-            None,
-        );
-        assert!(!model.quirks_of("gpt-6-astra").renames_ceiling);
-        model.remember_quirk("gpt-6-astra", |q| q.renames_ceiling = true);
-        assert!(
-            model.quirks_of("gpt-6-astra").renames_ceiling,
-            "a second turn must not re-pay the 400"
-        );
-        assert!(
-            !model.quirks_of("gpt-4o-mini").renames_ceiling,
-            "a vendor migrates its families one at a time"
-        );
-    }
-
-    #[test]
-    fn a_learned_rule_shapes_the_request() {
-        let mut body = serde_json::json!({
-            "model": "gpt-6-astra",
-            "max_tokens": 4096,
-            "reasoning_effort": "medium",
-        });
-        super::apply_quirks(
-            &mut body,
-            super::ModelQuirks {
-                renames_ceiling: true,
-            },
-        );
-        assert_eq!(body["max_completion_tokens"], 4096);
-        assert!(body.get("max_tokens").is_none());
-        assert_eq!(
-            body["reasoning_effort"], "medium",
-            "the ceiling rule touches only the ceiling"
-        );
-    }
-
-    #[test]
-    fn a_model_with_nothing_learned_is_sent_as_prepared() {
-        let mut body = serde_json::json!({ "model": "m", "max_tokens": 10 });
-        let before = body.clone();
-        super::apply_quirks(&mut body, super::ModelQuirks::default());
-        assert_eq!(body, before);
-    }
-
-    #[test]
-    fn what_one_clone_learns_every_clone_knows() {
-        // The client is cloned per agent, and two seats on the same model
-        // should not each discover the rename separately.
-        let model = super::OpenAICompatibleModel::new(
-            "https://api.openai.test/v1".to_string(),
-            "k".to_string(),
-            None,
-        );
-        let other = model.clone();
-        model.remember_quirk("gpt-6-astra", |q| q.renames_ceiling = true);
-        assert!(other.quirks_of("gpt-6-astra").renames_ceiling);
-    }
-
-    #[test]
-    fn renaming_a_body_that_sends_no_ceiling_adds_none() {
-        // A seat on `max_tokens: 0` omits the key entirely, and the rename
-        // must not invent one — an explicit null fails the request.
-        let mut body = serde_json::json!({ "model": "gpt-6-astra" });
-        rename_max_tokens_key(&mut body);
-        assert!(body.get("max_completion_tokens").is_none());
-        assert!(body.get("max_tokens").is_none());
-    }
-
-    #[test]
-    fn endpoint_keeps_a_base_that_already_names_its_version() {
-        assert_eq!(
-            chat_endpoint("https://api.example.test/api/paas/v4", "/chat/completions"),
-            "https://api.example.test/api/paas/v4/chat/completions"
-        );
-        assert_eq!(
-            chat_endpoint("https://api.example.test/api/v1/", "/chat/completions"),
-            "https://api.example.test/api/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn endpoint_defaults_to_v1_when_the_base_names_no_version() {
-        assert_eq!(
-            chat_endpoint("https://api.example.test", "/chat/completions"),
-            "https://api.example.test/v1/chat/completions"
-        );
-        // `paas` is not a version segment, so it must not be mistaken for one.
-        assert_eq!(
-            chat_endpoint("https://api.example.test/paas", "/completions"),
-            "https://api.example.test/paas/v1/completions"
-        );
-    }
-
     use super::*;
 
     #[test]
@@ -1030,7 +705,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         }
     }
 
@@ -1456,14 +1130,12 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let with_tools = RequestConfig {
             messages,
             tools: Some(tools),
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let no_tools_estimate = estimate_input_tokens(&no_tools).unwrap();
@@ -1642,163 +1314,5 @@ mod tests {
         assert_eq!(2u64.pow(3).min(30), 8);
         assert_eq!(2u64.pow(4).min(30), 16);
         assert_eq!(2u64.pow(5).min(30), 30); // capped
-    }
-
-    // ---------------------------------------------------------------
-    // Provider-reported cost: a gateway puts the exact charge for the
-    // call in `usage.cost`, which the OpenAI response schema has no room
-    // for. Drive `chat_completion` end to end and assert it survives the
-    // round trip — and that a backend which reports nothing still
-    // completes, leaving the cost unknown rather than zero.
-    // ---------------------------------------------------------------
-
-    const GATEWAY_BODY_WITH_COST: &str = r#"{
-        "id": "gen-1",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "z-ai/glm-5.2",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
-                     "finish_reason": "stop"}],
-        "usage": {
-            "prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8,
-            "cost": 7.434e-07,
-            "is_byok": false,
-            "cost_details": {"upstream_inference_cost": 7.434e-07},
-            "prompt_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 2},
-            "completion_tokens_details": {"reasoning_tokens": 0}
-        }
-    }"#;
-
-    const SELF_HOSTED_BODY_NO_COST: &str = r#"{
-        "id": "cmpl-1",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "local/qwen3",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
-                     "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8}
-    }"#;
-
-    #[tokio::test]
-    async fn chat_completion_captures_the_cost_a_gateway_reported() {
-        let server = mock_status_body(200, GATEWAY_BODY_WITH_COST).await;
-        let model = OpenAICompatibleModel::new(server.uri(), "test-key".to_string(), None);
-
-        let result = model
-            .chat_completion(&hello_agent("Metered", "z-ai/glm-5.2"), hello_request())
-            .await
-            .expect("mocked 200 must parse");
-
-        assert_eq!(result.provider_usage.cost_usd, Some(7.434e-07));
-        assert_eq!(result.provider_usage.cached_tokens, Some(4));
-        assert_eq!(result.provider_usage.cache_write_tokens, Some(2));
-        // The token counts the OpenAI schema does model are untouched.
-        let usage = result.response.usage.expect("usage present");
-        assert_eq!(usage.prompt_tokens, 6);
-        assert_eq!(usage.completion_tokens, 2);
-    }
-
-    #[tokio::test]
-    async fn a_backend_that_reports_no_cost_still_completes_with_cost_unknown() {
-        let server = mock_status_body(200, SELF_HOSTED_BODY_NO_COST).await;
-        let model = OpenAICompatibleModel::new(server.uri(), "test-key".to_string(), None);
-
-        let result = model
-            .chat_completion(&hello_agent("SelfHosted", "local/qwen3"), hello_request())
-            .await
-            .expect("a cost-free backend must still parse");
-
-        assert!(
-            result.provider_usage.is_empty(),
-            "silence must read as unknown, not as free: {:?}",
-            result.provider_usage
-        );
-        assert_eq!(
-            result.response.usage.expect("usage present").total_tokens,
-            8
-        );
-    }
-
-    #[tokio::test]
-    async fn streaming_captures_the_cost_off_the_final_usage_chunk() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let stream = concat!(
-            "data: {\"id\":\"gen-2\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-            "\"model\":\"z-ai/glm-5.2\",\"choices\":[{\"index\":0,",
-            "\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
-            "data: {\"id\":\"gen-2\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-            "\"model\":\"z-ai/glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{},",
-            "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,",
-            "\"completion_tokens\":2,\"total_tokens\":8,\"cost\":1.5e-06,",
-            "\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(stream),
-            )
-            .mount(&server)
-            .await;
-        let model = OpenAICompatibleModel::new(server.uri(), "test-key".to_string(), None);
-
-        let agent = AgentConfig {
-            use_streaming: true,
-            ..hello_agent("Streamed", "z-ai/glm-5.2")
-        };
-        let result = model
-            .chat_completion(&agent, hello_request())
-            .await
-            .expect("stream must assemble");
-
-        assert_eq!(result.provider_usage.cost_usd, Some(1.5e-06));
-        assert_eq!(result.provider_usage.cached_tokens, Some(3));
-    }
-
-    #[tokio::test]
-    async fn streaming_keeps_a_chunk_whose_service_tier_the_client_does_not_know() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        // Groq tags every chunk "on_demand"; the strict enum used to drop the
-        // chunk, and with it the answer's text.
-        let stream = concat!(
-            "data: {\"id\":\"g-3\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-            "\"model\":\"openai/gpt-oss-20b\",\"service_tier\":\"on_demand\",",
-            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n",
-            "data: {\"id\":\"g-3\",\"object\":\"chat.completion.chunk\",\"created\":0,",
-            "\"model\":\"openai/gpt-oss-20b\",\"service_tier\":\"on_demand\",",
-            "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(stream),
-            )
-            .mount(&server)
-            .await;
-        let model = OpenAICompatibleModel::new(server.uri(), "test-key".to_string(), None);
-        let agent = AgentConfig {
-            use_streaming: true,
-            ..hello_agent("Groq", "openai/gpt-oss-20b")
-        };
-        let result = model
-            .chat_completion(&agent, hello_request())
-            .await
-            .expect("stream must assemble");
-
-        assert_eq!(
-            result.response.choices[0].message.content.as_deref(),
-            Some("hi")
-        );
     }
 }

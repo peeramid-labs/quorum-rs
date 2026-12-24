@@ -1,25 +1,25 @@
 //! `serve_fleet` — bring up multiple agents from a fleet config.
 //!
-//! The SDK's fleet runner (the orchestrator repo's `nsed serve` was the
-//! proprietary one; it is retired): load an [`AgentFleetConfig`], construct one
+//! This is the SDK analog of the proprietary `nsed serve` binary's
+//! agent-fleet half: load an [`AgentFleetConfig`], construct one
 //! [`NatsNsedWorker`] per agent (using `provider.provider_type` to
 //! pick the right [`NsedAgent`] implementation), wire them all into
 //! a [`MultiAgentRunner`], and `run().await` until SIGTERM.
 //!
-//! What's **out of scope**, all three things `nsed serve` did:
+//! What's **out of scope** vs. the proprietary `nsed serve`:
 //!
-//! - **Local orchestrator boot.** `nsed serve` could start an
+//! - **Local orchestrator boot.** `nsed serve` can start an
 //!   in-process `nsed-orchestrator` from a `config_file`; that
 //!   crate is proprietary. `serve_fleet` always talks to a remote
 //!   orchestrator's NATS bus via creds the operator already
 //!   redeemed (typically via `quorum redeem`).
-//! - **JWT challenge-response registration.** `nsed serve` could
+//! - **JWT challenge-response registration.** `nsed serve` can
 //!   register each agent with each orchestrator over HTTP and
 //!   receive per-agent NATS creds back. `serve_fleet` assumes the
 //!   operator has already obtained `.creds` (via `quorum redeem`
 //!   or otherwise) — one set of creds is used for all agents in
 //!   the fleet.
-//! - **Workspace policy push.** `nsed serve` wrote policies to
+//! - **Workspace policy push.** `nsed serve` writes policies to
 //!   the orchestrator's policy registry on startup. `serve_fleet`
 //!   assumes policies are configured server-side already.
 //!
@@ -179,9 +179,9 @@ fn redact_userinfo(url: &str) -> String {
 /// Each grant variant maps to one in-process tool. `ReadFile` /
 /// `Grep` route to the scoped sandbox impls in `crate::tools`;
 /// `PdfQuery` is skipped with a structured warning because the
-/// `ScopedPdfQueryTool` impl lives in the agents repository's BUSL
-/// `nsed-agent` and hasn't been ported yet — operators needing
-/// `pdf_query` run that binary until the port lands.
+/// `ScopedPdfQueryTool` impl lives in the BUSL `nsed-agent` crate
+/// and hasn't been ported yet — operators needing `pdf_query` stay
+/// on `nsed serve` until the port lands.
 ///
 /// Returns `Err(reason)` when a grant cannot be honoured at all
 /// (e.g. `Grep` roots that fail canonicalization). Callers skip the
@@ -198,7 +198,8 @@ pub(crate) fn instantiate_builtin_tools(
                 // ScopedReadFileTool::new is infallible — unresolvable
                 // roots are dropped with a warn, the read path then
                 // denies every call with READ_FILE_OUT_OF_SANDBOX if
-                // all roots were dropped, as the retired nsed-cli did.
+                // all roots were dropped. Matches the BUSL
+                // nsed-cli/serve.rs:931-938 semantic.
                 let root_paths: Vec<std::path::PathBuf> =
                     roots.iter().map(std::path::PathBuf::from).collect();
                 let tool = ScopedReadFileTool::new(agent_config.name.clone(), &root_paths)
@@ -227,8 +228,8 @@ pub(crate) fn instantiate_builtin_tools(
                 // wired guarantees confused LLM behaviour.
                 return Err(format!(
                     "builtin tool variant `{other:?}` is not supported by `quorum serve` yet \
-                     (likely PdfQuery — impl lives in the BUSL nsed-agent, port pending). \
-                     Run the agents repository's `nsed-agent` for this agent until the port lands."
+                     (likely PdfQuery — impl lives in the BUSL nsed-agent crate, port pending). \
+                     Run `nsed serve` for this agent until the port lands."
                 ));
             }
         }
@@ -251,44 +252,6 @@ fn worker_conn<'a>(
     }
 }
 
-/// Build the provider's model-catalog probe and push the agent's
-/// `context_window` to what the catalog states for its pinned model.
-///
-/// Only providers exposing an OpenAI-compatible catalog (they have a
-/// `base_url`) have one; subprocess exec/mcp agents get `None` and rely on
-/// the reactive model-down detector. The refresh runs here, before the model
-/// is built, so the shrink-guard and the `Length`-escalation ceiling work
-/// against the provider's real window rather than a yaml guess. Fail-open: a
-/// catalog that cannot be fetched, or that states no context for the model,
-/// leaves the configured value alone.
-///
-/// Network-only (no NATS) so the wiring is testable without a broker.
-async fn catalog_probe(
-    provider: &crate::config::ProviderEntry,
-    agent_config: &mut AgentConfig,
-) -> Option<Arc<crate::providers::ModelAvailability>> {
-    let base = provider.base_url.trim_end_matches('/');
-    if base.is_empty() {
-        return None;
-    }
-    let probe = crate::providers::ModelAvailability::new(
-        format!("{base}/models"),
-        agent_config.provider_id.clone(),
-        Some(provider.api_key.clone()),
-    );
-    match probe.refresh().await {
-        Ok(_) => {
-            probe.apply_catalog_context(agent_config);
-        }
-        Err(e) => warn!(
-            agent = %agent_config.name,
-            error = %e,
-            "model catalog unreachable at startup — keeping configured context_window"
-        ),
-    }
-    Some(Arc::new(probe))
-}
-
 pub async fn build_worker(
     fleet: &AgentFleetConfig,
     agent_name: &str,
@@ -298,11 +261,9 @@ pub async fn build_worker(
     api_prefix: &str,
     registry: &ProviderRegistry,
 ) -> Result<Option<(NatsNsedWorker, AgentConfig)>> {
-    let (mut agent_config, provider) =
+    let (agent_config, provider) =
         load_agent_from_config_with_registry(fleet, agent_name, registry)
             .with_context(|| format!("failed to load agent '{agent_name}' from fleet config"))?;
-
-    let probe = catalog_probe(&provider, &mut agent_config).await;
 
     let consumer_name = format!("agent_{}", agent_config.name);
     let mut worker_config =
@@ -332,13 +293,19 @@ pub async fn build_worker(
     let mut worker =
         NatsNsedWorker::from_dyn_agent(agent, agent_config.clone(), worker_config, None)
             .await?
-            .with_user_tool_factory(Arc::new(crate::agents::NatsUserToolHandlerFactory))
-            .with_simulated(provider.provider_type == "simulated");
-    // Proactive model-availability self-bench: the same catalog probe polls
-    // periodically so the agent benches itself if its pinned model leaves
-    // the catalog — before a task fails.
-    if let Some(probe) = probe {
-        worker = worker.with_model_availability(probe);
+            .with_user_tool_factory(Arc::new(crate::agents::NatsUserToolHandlerFactory));
+    // Proactive model-availability self-bench: when the provider exposes an
+    // OpenAI-compatible model catalog (it has a base_url), poll it so the agent
+    // benches itself if its pinned model leaves the catalog — before a task
+    // fails. Providers without a base_url (subprocess exec/mcp agents) get no
+    // probe and rely on the reactive detector only.
+    let base = provider.base_url.trim_end_matches('/');
+    if !base.is_empty() {
+        let probe = crate::providers::ModelAvailability::new(
+            format!("{base}/models"),
+            agent_config.provider_id.clone(),
+        );
+        worker = worker.with_model_availability(Arc::new(probe));
     }
     Ok(Some((worker, agent_config)))
 }
@@ -463,7 +430,6 @@ pub async fn serve_fleet(fleet: &AgentFleetConfig, opts: ServeOptions) -> Result
 /// extracted so the CLI command and any user binary that wants
 /// matching log output can share one definition.
 #[doc(hidden)]
-#[cfg(feature = "cli")]
 pub fn install_default_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env()
@@ -604,126 +570,6 @@ agents:
             "exec provider with no exec section must skip cleanly (Ok(None)) before NATS connect; \
              if NATS connection was attempted it would have errored on the unbindable port"
         );
-    }
-
-    /// Build a `ProviderEntry` pointing at a catalog URL, via the fleet
-    /// loader so the test exercises the same parse path `serve` uses.
-    fn provider_and_agent(
-        base_url: &str,
-        model: &str,
-        configured_window: i32,
-    ) -> (crate::config::ProviderEntry, AgentConfig) {
-        let fleet = fleet_yaml(&format!(
-            r#"
-providers:
-  catalog_prov:
-    type: openai
-    base_url: {base_url}
-    api_key: test-key
-agents:
-  - name: probed
-    provider_id: catalog_prov
-    model_name: {model}
-    context_window: {configured_window}
-"#
-        ));
-        let (agent_config, provider) = crate::config::load_agent_from_config_with_registry(
-            &fleet,
-            "probed",
-            &ProviderRegistry::with_builtins(),
-        )
-        .expect("fleet loads");
-        (provider, agent_config)
-    }
-
-    async fn catalog_server(body: &str) -> wiremock::MockServer {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/v1/models"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body.to_string()))
-            .mount(&server)
-            .await;
-        server
-    }
-
-    /// The catalog, not the yaml, is the authority on how much context the
-    /// provider serves: `serve`'s startup probe pushes `context_window` to
-    /// the catalog value before the model is built.
-    #[tokio::test]
-    async fn catalog_probe_sets_context_window_from_the_catalog() {
-        let server =
-            catalog_server(r#"{"data":[{"id":"vendor/big-model","context_length":131072}]}"#).await;
-        let (provider, mut agent_config) =
-            provider_and_agent(&format!("{}/v1", server.uri()), "vendor/big-model", 21_000);
-
-        let probe = catalog_probe(&provider, &mut agent_config).await;
-        assert!(probe.is_some(), "an http provider gets a catalog probe");
-        assert_eq!(
-            agent_config.context_window, 131_072,
-            "yaml said 21000; the catalog serves 131072 — the catalog wins"
-        );
-    }
-
-    /// The push runs in both directions: an overstated yaml would ship
-    /// requests the provider rejects.
-    #[tokio::test]
-    async fn catalog_probe_pulls_an_overstated_window_down() {
-        let server =
-            catalog_server(r#"{"data":[{"id":"vendor/small","max_context_length":32768}]}"#).await;
-        let (provider, mut agent_config) =
-            provider_and_agent(&format!("{}/v1", server.uri()), "vendor/small", 128_000);
-
-        catalog_probe(&provider, &mut agent_config).await;
-        assert_eq!(agent_config.context_window, 32_768);
-    }
-
-    /// A catalog that cannot be reached keeps the configured window — a
-    /// provider outage must not resize the fleet's context.
-    #[tokio::test]
-    async fn catalog_probe_keeps_configured_window_when_catalog_unreachable() {
-        // Port 1 refuses immediately: no wall-clock cost, no network egress.
-        let (provider, mut agent_config) =
-            provider_and_agent("http://127.0.0.1:1/v1", "vendor/some-model", 21_000);
-
-        let probe = catalog_probe(&provider, &mut agent_config).await;
-        assert!(
-            probe.is_some(),
-            "the probe is still wired for the periodic self-bench"
-        );
-        assert_eq!(
-            agent_config.context_window, 21_000,
-            "catalog unreachable — configured value stands (fail-open)"
-        );
-    }
-
-    /// A provider with no `base_url` (subprocess exec/mcp) has no catalog:
-    /// no probe, no context change.
-    #[tokio::test]
-    async fn catalog_probe_is_absent_without_a_base_url() {
-        let fleet = fleet_yaml(
-            r#"
-providers:
-  exec_local:
-    type: exec
-    exec:
-      command: ["/bin/true"]
-agents:
-  - name: probed
-    provider_id: exec_local
-    model_name: custom
-    context_window: 21000
-"#,
-        );
-        let (mut agent_config, provider) = crate::config::load_agent_from_config_with_registry(
-            &fleet,
-            "probed",
-            &ProviderRegistry::with_builtins(),
-        )
-        .expect("fleet loads");
-
-        let probe = catalog_probe(&provider, &mut agent_config).await;
-        assert!(probe.is_none(), "no base_url — no catalog to probe");
-        assert_eq!(agent_config.context_window, 21_000);
     }
 
     /// `redact_userinfo` must scrub `user:pass@` from the
@@ -901,7 +747,7 @@ api_key: "sk-test"
     }
 
     /// Unsupported variant (today: PdfQuery) → Err with a message
-    /// pointing operators at the agents repository's `nsed-agent`. Caller of
+    /// pointing operators at `nsed serve`. Caller of
     /// `instantiate_builtin_tools` will skip the whole agent.
     #[test]
     fn instantiate_builtin_tools_pdf_query_returns_err() {
@@ -916,8 +762,8 @@ api_key: "sk-test"
         let cfg = agent_with_grants("test-agent", grants);
         let err = super::instantiate_builtin_tools(&cfg).unwrap_err();
         assert!(
-            err.contains("PdfQuery") && err.contains("nsed-agent") && !err.contains("nsed serve"),
-            "error must name the variant + redirect to the agents repo's nsed-agent; got: {err}"
+            err.contains("PdfQuery") && err.contains("nsed serve"),
+            "error must name the variant + redirect to nsed serve; got: {err}"
         );
     }
 

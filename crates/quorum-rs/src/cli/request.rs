@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::scheduling::PolicyConfig;
+use crate::cli::workspace::PolicyConfig;
 
 /// Generate a random u64 from OS entropy (no extra deps).
 fn rand_u64() -> u64 {
@@ -8,17 +8,6 @@ fn rand_u64() -> u64 {
     std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish()
-}
-
-/// A fresh, unique room id for one run: `{prefix}_{nonce:016x}`.
-///
-/// The prefix is the stable thread key (or "adhoc"); the nonce makes each
-/// turn's room id distinct so a follow-up turn on the same thread gets a new
-/// job/tenancy identity instead of colliding with the previous turn's
-/// write-once tenancy record. The stable `conversation_id` is what resumes
-/// the session across turns.
-pub fn room_id_with_nonce(prefix: &str) -> String {
-    format!("{prefix}_{:016x}", rand_u64())
 }
 
 /// Deliberation request matching the orchestrator's POST /deliberation JSON contract.
@@ -52,16 +41,6 @@ pub struct DeliberationRequest {
     /// (which the session already holds). `None` for the first turn / non-thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_turn: Option<String>,
-    /// The job id of the turn this one replies to, so the server can build the
-    /// thread lineage (the edge inside a conversation). `None` for a fresh root
-    /// turn. `conversation_id` groups the thread; this links the edge.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_job_id: Option<String>,
-    /// Generic per-job variables, forwarded verbatim to the job manifest and
-    /// on to every seat's context. Interpreted by the deployment's own agent
-    /// code, never by this client.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub variables: std::collections::BTreeMap<String, String>,
 }
 
 /// The `ask_user` HITL tool: an agent asks the operator a clarifying question,
@@ -106,10 +85,10 @@ pub fn ask_user_tool() -> crate::agents::UserToolDefinition {
 /// bypassing local policy lookup. Uses defaults for rounds/effort since
 /// the orchestrator owns the policy config.
 pub fn build_request_raw_policy_id(policy_id: &str, task: &str) -> DeliberationRequest {
-    let room_id = room_id_with_nonce("adhoc");
+    let nonce: u64 = rand_u64();
+    let room_id = format!("adhoc_{nonce:016x}");
 
     DeliberationRequest {
-        variables: Default::default(),
         room_id,
         conversation_id: None,
         user_query: task.to_string(),
@@ -121,7 +100,6 @@ pub fn build_request_raw_policy_id(policy_id: &str, task: &str) -> DeliberationR
         timeout_seconds: None,
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
-        parent_job_id: None,
     }
 }
 
@@ -135,12 +113,12 @@ pub fn build_request(
     policy: &PolicyConfig,
     task: &str,
 ) -> Result<DeliberationRequest, String> {
-    let (agent_names, policy_id) = if let Some(agents) = &policy.council.agents {
+    let (agent_names, policy_id) = if let Some(agents) = &policy.agents {
         if agents.len() < 2 {
             return Err("policy must specify at least two agents for deliberation".to_string());
         }
         (Some(agents.clone()), None)
-    } else if policy.council.roles.is_some() {
+    } else if policy.roles.is_some() {
         let id = policy.policy_id();
         (None, Some(id))
     } else {
@@ -155,7 +133,6 @@ pub fn build_request(
     // itself, not bolted on top. `PolicySla::job_timeout()` also maps the
     // `0` sentinel to `None` so we never forward a fake deadline.
     let timeout_seconds = policy
-        .defaults
         .sla
         .as_ref()
         .and_then(|sla| sla.job_timeout())
@@ -163,7 +140,8 @@ pub fn build_request(
 
     // Generate a unique room_id per run to avoid 409 conflicts.
     // Format: {room_name}_{nonce} — human-readable prefix + random suffix.
-    let room_id = room_id_with_nonce(room_name);
+    let nonce: u64 = rand_u64();
+    let room_id = format!("{room_name}_{nonce:016x}");
 
     Ok(DeliberationRequest {
         room_id,
@@ -171,57 +149,53 @@ pub fn build_request(
         // turn of the thread resumes the same claude session.
         conversation_id: Some(room_name.to_string()),
         user_query: task.to_string(),
-        deliberation_rounds: policy.defaults.max_rounds,
+        deliberation_rounds: policy.max_rounds,
         agent_names,
         policy_id,
-        effort: Some(policy.defaults.effort),
+        effort: Some(policy.effort),
         scope: None,
         timeout_seconds,
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
-        parent_job_id: None,
-        variables: policy.defaults.variables.clone().unwrap_or_default(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduling::PolicyConfig;
+    use crate::cli::workspace::PolicyConfig;
     use crate::scheduling::PolicySla;
 
     fn static_policy() -> PolicyConfig {
         PolicyConfig {
-            council: crate::scheduling::PolicyCouncil {
-                agents: Some(vec!["agent-a".into(), "agent-b".into()]),
-                ..Default::default()
-            },
-            defaults: crate::scheduling::JobDefaults {
-                max_rounds: 3,
-                effort: 0.85,
-                ..Default::default()
-            },
-            ..Default::default()
+            agents: Some(vec!["agent-a".into(), "agent-b".into()]),
+            roles: None,
+            max_rounds: 3,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
         }
     }
 
     fn roles_policy() -> PolicyConfig {
         PolicyConfig {
-            council: crate::scheduling::PolicyCouncil {
-                roles: Some(vec![crate::scheduling::RoleConfig {
-                    role: "reviewer".into(),
-                    count: 2,
-                    capabilities: vec!["lang:rust".into()],
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            },
-            defaults: crate::scheduling::JobDefaults {
-                max_rounds: 3,
-                effort: 0.85,
-                ..Default::default()
-            },
-            ..Default::default()
+            agents: None,
+            roles: Some(vec![crate::cli::workspace::RoleConfig {
+                role: "reviewer".into(),
+                count: 2,
+                capabilities: vec!["lang:rust".into()],
+                context: None,
+                pinned_agents: None,
+                moderator: false,
+            }]),
+            max_rounds: 3,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
         }
     }
 
@@ -264,18 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn room_id_with_nonce_is_unique_per_run() {
-        let a = room_id_with_nonce("thread");
-        let b = room_id_with_nonce("thread");
-        assert!(a.starts_with("thread_"), "{a}");
-        assert!(b.starts_with("thread_"), "{b}");
-        assert_ne!(a, b, "each run must get a fresh room id");
-    }
-
-    #[test]
     fn build_request_single_agent_rejected() {
         let mut policy = static_policy();
-        policy.council.agents = Some(vec!["only-one".into()]);
+        policy.agents = Some(vec!["only-one".into()]);
         let err = build_request("room", &policy, "task").unwrap_err();
         assert!(
             err.contains("at least two"),
@@ -298,7 +263,7 @@ mod tests {
     #[test]
     fn build_request_effort_passthrough() {
         let mut policy = static_policy();
-        policy.defaults.effort = 0.42;
+        policy.effort = 0.42;
         let req = build_request("room", &policy, "task").unwrap();
         assert_eq!(req.effort, Some(0.42));
     }
@@ -306,7 +271,7 @@ mod tests {
     #[test]
     fn build_request_sla_maps_to_timeout() {
         let mut policy = static_policy();
-        policy.defaults.sla = Some(PolicySla {
+        policy.sla = Some(PolicySla {
             job_timeout_secs: 600,
             response_sla_secs: None,
             max_tokens: None,
@@ -329,12 +294,12 @@ mod tests {
         };
 
         let mut policy_1 = static_policy();
-        policy_1.defaults.max_rounds = 1;
-        policy_1.defaults.sla = Some(sla.clone());
+        policy_1.max_rounds = 1;
+        policy_1.sla = Some(sla.clone());
 
         let mut policy_10 = static_policy();
-        policy_10.defaults.max_rounds = 10;
-        policy_10.defaults.sla = Some(sla);
+        policy_10.max_rounds = 10;
+        policy_10.sla = Some(sla);
 
         let req_1 = build_request("r1", &policy_1, "task").unwrap();
         let req_10 = build_request("r10", &policy_10, "task").unwrap();
@@ -352,7 +317,7 @@ mod tests {
         // code paths (raw API payloads) could still hit `build_request`
         // with a zero value, so the conversion must be defensive here.
         let mut policy = static_policy();
-        policy.defaults.sla = Some(PolicySla {
+        policy.sla = Some(PolicySla {
             job_timeout_secs: 0,
             response_sla_secs: None,
             max_tokens: None,
@@ -367,7 +332,7 @@ mod tests {
         // overflow on extreme values. The new implementation forwards the
         // value verbatim, so `u64::MAX` must round-trip unchanged.
         let mut policy = static_policy();
-        policy.defaults.sla = Some(PolicySla {
+        policy.sla = Some(PolicySla {
             job_timeout_secs: u64::MAX,
             response_sla_secs: None,
             max_tokens: None,
@@ -432,19 +397,5 @@ mod tests {
         assert!(req.room_id.starts_with("adhoc_"));
         assert!(req.policy_id.is_some());
         assert_eq!(req.policy_id.unwrap(), policy.policy_id());
-    }
-
-    #[test]
-    fn a_policy_s_variables_reach_the_request_verbatim() {
-        let mut vars = std::collections::BTreeMap::new();
-        vars.insert("deliberation_type".to_string(), "addressed".to_string());
-        vars.insert("anything_else".to_string(), "still carried".to_string());
-        let mut policy = static_policy();
-        policy.defaults.variables = Some(vars.clone());
-        let req = build_request("room", &policy, "task").expect("valid");
-        assert_eq!(req.variables, vars, "carried, never interpreted");
-
-        let unset = build_request("room", &static_policy(), "task").expect("valid");
-        assert!(unset.variables.is_empty());
     }
 }

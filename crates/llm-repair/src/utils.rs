@@ -15,11 +15,7 @@ use serde_json::Value;
 /// caller will try to deserialize against the terminal tool's schema —
 /// that would yield confusing "missing required field" errors and burn
 /// retry budget with no way for the retry prompt to realize the model
-/// intended a different tool. An envelope whose `name` equals
-/// `expected_tool_name` unwraps even when the flag is off.
-///
-/// A signed number outside a string is rewritten into JSON form
-/// (`"score": +95` becomes `"score": 95`, `− 40` becomes `-40`).
+/// intended a different tool.
 pub fn clean_json_string(
     input: &str,
     unwrap_hallucinated_tool_calls: bool,
@@ -53,15 +49,9 @@ pub fn clean_json_string(
         (Some(start), Some(end)) if start <= end => &input[start..=end],
         _ => input,
     };
-    let candidate = normalize_number_signs(candidate);
-    let candidate = candidate.as_str();
 
-    let names_expected = |val: &Value| {
-        expected_tool_name
-            .is_some_and(|expected| val.get("name").and_then(Value::as_str) == Some(expected))
-    };
-    if let Ok(val) = serde_json::from_str::<Value>(candidate)
-        && (unwrap_hallucinated_tool_calls || names_expected(&val))
+    if unwrap_hallucinated_tool_calls
+        && let Ok(val) = serde_json::from_str::<Value>(candidate)
         && let Some(args) = val.get("arguments")
         && args.is_object()
     {
@@ -91,69 +81,6 @@ pub fn clean_json_string(
     }
 
     candidate.to_string()
-}
-
-/// Rewrites the sign of each number that starts a value outside a string into
-/// JSON form: `+95` becomes `95`, `−40` (a Unicode minus or dash) becomes
-/// `-40`, and `- 40` becomes `-40`.
-fn normalize_number_signs(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_string = false;
-    let mut escape = false;
-    let mut last_significant = None;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if matches!(c, '+' | '-' | '\u{2212}' | '\u{2013}' | '\u{2014}')
-            && matches!(last_significant, Some(':' | ',' | '['))
-            && chars
-                .clone()
-                .find(|n| !n.is_whitespace())
-                .is_some_and(|n| n.is_ascii_digit())
-        {
-            while chars.next_if(|n| n.is_whitespace()).is_some() {}
-            if c != '+' {
-                out.push('-');
-            }
-            continue;
-        }
-        if !c.is_whitespace() {
-            last_significant = Some(c);
-        }
-        out.push(c);
-    }
-    out
-}
-
-const PARSE_ERROR_CONTEXT_BYTES: usize = 60;
-
-/// Returns the text around `error`'s position on its line in `text`, with
-/// `⟪HERE⟫` marking the position.
-pub fn parse_error_fragment(text: &str, error: &serde_json::Error) -> String {
-    let line = text
-        .lines()
-        .nth(error.line().saturating_sub(1))
-        .unwrap_or(text);
-    let boundary_at_or_before = |mut i: usize| {
-        i = i.min(line.len());
-        while !line.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
-    let at = boundary_at_or_before(error.column().saturating_sub(1));
-    let start = boundary_at_or_before(at.saturating_sub(PARSE_ERROR_CONTEXT_BYTES));
-    let end = boundary_at_or_before(at + PARSE_ERROR_CONTEXT_BYTES);
-    format!("{}⟪HERE⟫{}", &line[start..at], &line[at..end])
 }
 
 /// Helper to split arguments while respecting nested brackets/quotes.
@@ -300,79 +227,6 @@ mod tests {
         // Envelope should be gone.
         assert!(parsed.get("name").is_none());
         assert!(parsed.get("arguments").is_none());
-    }
-
-    #[test]
-    fn normalize_number_signs_drops_a_plus_sign() {
-        assert_eq!(
-            normalize_number_signs(r#"{"weight": +95, "list": [+1, +0.5]}"#),
-            r#"{"weight": 95, "list": [1, 0.5]}"#
-        );
-    }
-
-    #[test]
-    fn normalize_number_signs_turns_a_unicode_minus_or_dash_into_a_minus() {
-        assert_eq!(
-            normalize_number_signs("{\"weight\": \u{2212}40, \"list\": [\u{2013}1, \u{2014}2.5]}"),
-            r#"{"weight": -40, "list": [-1, -2.5]}"#
-        );
-    }
-
-    #[test]
-    fn normalize_number_signs_joins_a_sign_to_its_digits() {
-        assert_eq!(
-            normalize_number_signs("{\"weight\": - 40, \"score\": + 95, \"list\": [\u{2212}\t3]}"),
-            r#"{"weight": -40, "score": 95, "list": [-3]}"#
-        );
-    }
-
-    #[test]
-    fn normalize_number_signs_leaves_valid_json_byte_identical() {
-        let valid = r#"{"weight": -40, "list": [-1, 2, -0.5], "exponent": 1e+5, "low": 2E-3}"#;
-        assert_eq!(normalize_number_signs(valid), valid);
-    }
-
-    #[test]
-    fn normalize_number_signs_leaves_strings_untouched() {
-        let in_strings = "{\"note\": \"keep +5, \u{2212}4, - 3 and \\\" +2 here\", \"weight\": +1}";
-        assert_eq!(
-            normalize_number_signs(in_strings),
-            "{\"note\": \"keep +5, \u{2212}4, - 3 and \\\" +2 here\", \"weight\": 1}"
-        );
-    }
-
-    #[test]
-    fn clean_json_string_reads_signed_numbers_as_numbers() {
-        let signed_numbers = "{\"weight\": +95, \"penalty\": \u{2212}40, \"list\": [- 2, +0.5], \
-                              \"note\": \"keep +5 here\", \"exponent\": 1e+5}";
-        let parsed: serde_json::Value =
-            serde_json::from_str(&clean_json_string(signed_numbers, false, None)).unwrap();
-        assert_eq!(parsed["weight"], 95);
-        assert_eq!(parsed["penalty"], -40);
-        assert_eq!(parsed["list"], serde_json::json!([-2, 0.5]));
-        assert_eq!(parsed["note"], "keep +5 here");
-        assert_eq!(parsed["exponent"], 1e5);
-    }
-
-    #[test]
-    fn a_text_envelope_naming_the_expected_tool_unwraps_without_the_flag() {
-        let text_call = "<tool_call>\n{\"name\": \"submit_proposal\", \"arguments\": \
-                     {\"thought_process\": \"plan\", \"score\": +95}}\n</tool_call>";
-        let parsed: serde_json::Value = serde_json::from_str(&clean_json_string(
-            text_call,
-            false,
-            Some("submit_proposal"),
-        ))
-        .unwrap();
-        assert_eq!(parsed["thought_process"], "plan");
-        assert_eq!(parsed["score"], 95);
-    }
-
-    #[test]
-    fn an_unnamed_envelope_stays_wrapped_without_the_flag() {
-        let unnamed_envelope = r#"{"arguments": {"thought_process": "plan"}}"#;
-        let cleaned = clean_json_string(unnamed_envelope, false, Some("submit_proposal"));
-        assert!(cleaned.contains("\"arguments\""), "{cleaned}");
     }
 
     #[test]
@@ -566,16 +420,5 @@ mod tests {
         // Unmatched close bracket: depth should not go negative
         let result = split_args_respecting_brackets("a], b");
         assert_eq!(result, vec!["a]", "b"]);
-    }
-
-    /// The fragment comes from the error's own line and never splits a
-    /// multi-byte character.
-    #[test]
-    fn a_parse_error_fragment_is_cut_from_the_error_line_on_char_boundaries() {
-        let text = format!("{{\n  \"note\": \"{}\", \"w\": oops\n}}", "é".repeat(80));
-        let error = serde_json::from_str::<serde_json::Value>(&text).expect_err("unparseable");
-        let fragment = parse_error_fragment(&text, &error);
-        assert!(fragment.contains("\"w\": ⟪HERE⟫oops"), "{fragment}");
-        assert!(!fragment.contains('{'), "only the error line: {fragment}");
     }
 }

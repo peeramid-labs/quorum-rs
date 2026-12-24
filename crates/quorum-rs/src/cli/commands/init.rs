@@ -3,7 +3,7 @@
 //! Writes a minimal `nsed.yaml` pointing at a remote orchestrator,
 //! room, and bearer-token env var. Designed for one-shot setups
 //! (demos, CI fixtures, new-machine onboarding) where the interactive
-//! wizard in `quorum init` would be too heavy.
+//! wizard in `nsed init` would be too heavy.
 //!
 //! The output is identical in shape to what `WorkspaceConfig`
 //! deserializes — `quorum status` / `quorum run` work against the
@@ -238,14 +238,6 @@ providers:
   # agent runtime. No api_key here — Claude CLI handles its own auth.
   # claude_cli:
   #   type: claude
-
-  # ── Codex CLI ────────────────────────────────────────────────────────
-  # Uncomment if you have `codex` on $PATH (npm install -g @openai/codex)
-  # and signed in with `codex login` — your ChatGPT plan or an API key.
-  # No api_key here — Codex handles its own sign-in. Agent options go
-  # under the agent's `provider_config:`.
-  # codex_cli:
-  #   type: codex
 
   # ── Subprocess agent (any language) via the exec protocol ────────────
   # Uncomment to drive an agent from Python/TypeScript/etc. via
@@ -806,10 +798,6 @@ mod tests {
         assert!(
             yaml.contains("# claude_cli:"),
             "claude provider must ship commented"
-        );
-        assert!(
-            yaml.contains("# codex_cli:") && yaml.contains("#   type: codex"),
-            "codex provider must ship commented"
         );
         assert!(
             yaml.contains("# exec_local:"),

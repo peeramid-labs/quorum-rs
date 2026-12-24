@@ -53,9 +53,6 @@ const STAGGER_MS: u64 = 350;
 /// With 5 agents per ensemble (max): 5 propose + 5 evaluate = 10 calls per round.
 const STAGGER_WINDOW: u64 = 10;
 
-/// Characters of the task a generic proposal quotes.
-const TASK_SNIPPET_CHARS: usize = 120;
-
 #[derive(Clone, Debug)]
 pub struct SimulatedModel {
     model_name: String,
@@ -269,9 +266,8 @@ impl SimulatedModel {
     fn generic_proposal(agent_name: &str, round: usize, task: Option<&str>) -> (String, String) {
         let task_snippet = task
             .map(|t| {
-                if t.chars().count() > TASK_SNIPPET_CHARS {
-                    let cut: String = t.chars().take(TASK_SNIPPET_CHARS).collect();
-                    format!("{cut}...")
+                if t.len() > 120 {
+                    format!("{}...", &t[..120])
                 } else {
                     t.to_string()
                 }
@@ -1912,7 +1908,6 @@ impl AiModel for SimulatedModel {
                 },
                 provider_backend: None,
                 shrink_info: None,
-                provider_usage: Default::default(),
             });
         }
 
@@ -2007,7 +2002,6 @@ impl AiModel for SimulatedModel {
             },
             provider_backend: None,
             shrink_info: None,
-            provider_usage: Default::default(),
         })
     }
 }
@@ -2048,7 +2042,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2079,7 +2072,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2116,7 +2108,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2143,7 +2134,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let start = std::time::Instant::now();
@@ -2173,7 +2163,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2198,7 +2187,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2231,7 +2219,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let _ = model_a
@@ -2431,7 +2418,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
 
         let result = model.chat_completion(&agent, request).await.unwrap();
@@ -2468,7 +2454,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         }
         };
 
@@ -2702,17 +2687,6 @@ mod tests {
     }
 
     // ── proposal function tests ────────────────────────────────────────
-
-    #[test]
-    fn test_generic_proposal_cuts_a_long_task_at_a_character_boundary() {
-        let task = format!("{}é and the rest of the sentence", "x".repeat(119));
-        let (thought, _) = SimulatedModel::generic_proposal("Agent_A", 1, Some(&task));
-        let cut: String = task.chars().take(TASK_SNIPPET_CHARS).collect();
-        assert!(thought.contains(&format!("\"{cut}...\"")), "{thought}");
-        let short = "ä".repeat(TASK_SNIPPET_CHARS);
-        let (thought, _) = SimulatedModel::generic_proposal("Agent_A", 1, Some(&short));
-        assert!(thought.contains(&format!("\"{short}\"")), "{thought}");
-    }
 
     #[test]
     fn test_generic_proposal_round_1() {

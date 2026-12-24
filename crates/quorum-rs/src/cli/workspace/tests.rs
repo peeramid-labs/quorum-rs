@@ -203,13 +203,10 @@ default_room: review-q1
         assert_eq!(config.rooms.len(), 1);
 
         let policy = &config.policies["quick"];
-        assert_eq!(
-            policy.council.agents.as_ref().unwrap(),
-            &["agent_a", "agent_b"]
-        );
-        assert_eq!(policy.defaults.max_rounds, 2);
-        assert!((policy.defaults.effort - 0.85).abs() < f32::EPSILON);
-        assert!(policy.council.roles.is_none());
+        assert_eq!(policy.agents.as_ref().unwrap(), &["agent_a", "agent_b"]);
+        assert_eq!(policy.max_rounds, 2);
+        assert!((policy.effort - 0.85).abs() < f32::EPSILON);
+        assert!(policy.roles.is_none());
 
         let room = &config.rooms["audit"];
         assert_eq!(room.policy, "quick");
@@ -232,9 +229,9 @@ default_room: review-q1
         );
 
         let policy = &config.policies["security-audit"];
-        assert!(policy.council.agents.is_none());
+        assert!(policy.agents.is_none());
 
-        let roles = policy.council.roles.as_ref().unwrap();
+        let roles = policy.roles.as_ref().unwrap();
         assert_eq!(roles.len(), 2);
         assert_eq!(roles[0].role, "coder");
         assert_eq!(roles[0].count, 1);
@@ -245,13 +242,10 @@ default_room: review-q1
         assert_eq!(roles[1].role, "security");
         assert_eq!(roles[1].capabilities, vec!["security:*"]);
 
-        assert_eq!(policy.defaults.sla.as_ref().unwrap().job_timeout_secs, 600);
-        assert_eq!(
-            policy.council.capabilities.as_ref().unwrap(),
-            &["rust", "security"]
-        );
+        assert_eq!(policy.sla.as_ref().unwrap().job_timeout_secs, 600);
+        assert_eq!(policy.capabilities.as_ref().unwrap(), &["rust", "security"]);
 
-        let tags = policy.listing.tags.as_ref().unwrap();
+        let tags = policy.tags.as_ref().unwrap();
         assert_eq!(tags, &["domain:security", "public"]);
 
         // Rooms reference the same policy
@@ -343,10 +337,10 @@ rooms:
 
         let policy = &config.policies["legacy"];
         assert_eq!(
-            policy.defaults.max_rounds, 4,
+            policy.max_rounds, 4,
             "legacy `rounds` alias should populate `max_rounds`"
         );
-        let sla = policy.defaults.sla.as_ref().expect("sla present");
+        let sla = policy.sla.as_ref().expect("sla present");
         assert_eq!(
             sla.job_timeout_secs, 450,
             "legacy `phase_timeout_secs` alias should populate `job_timeout_secs`"
@@ -392,7 +386,7 @@ rooms:
     policy: p
 "#;
         let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!((config.policies["p"].defaults.effort - 0.6).abs() < f32::EPSILON);
+        assert!((config.policies["p"].effort - 0.6).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -409,7 +403,7 @@ rooms:
     policy: p
 "#;
         let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(config.policies["p"].defaults.max_rounds, 3);
+        assert_eq!(config.policies["p"].max_rounds, 3);
     }
 
     #[test]
@@ -428,14 +422,14 @@ rooms:
     policy: p
 "#;
         let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
-        let roles = config.policies["p"].council.roles.as_ref().unwrap();
+        let roles = config.policies["p"].roles.as_ref().unwrap();
         assert_eq!(roles[0].count, 1);
     }
 
     #[test]
     fn sla_optional() {
         let config: WorkspaceConfig = serde_yaml::from_str(minimal_static_yaml()).unwrap();
-        assert!(config.policies["quick"].defaults.sla.is_none());
+        assert!(config.policies["quick"].sla.is_none());
     }
 
     #[test]
@@ -565,8 +559,8 @@ rooms:
     fn policy_neither_agents_nor_roles() {
         let mut config = valid_static_config();
         let policy = config.policies.get_mut("quick").unwrap();
-        policy.council.agents = None;
-        policy.council.roles = None;
+        policy.agents = None;
+        policy.roles = None;
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("agents") || err.to_string().contains("roles"),
@@ -578,7 +572,7 @@ rooms:
     fn policy_both_agents_and_roles() {
         let mut config = valid_role_config();
         let policy = config.policies.get_mut("review").unwrap();
-        policy.council.agents = Some(vec!["agent_a".to_string()]);
+        policy.agents = Some(vec!["agent_a".to_string()]);
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("mutually exclusive"),
@@ -589,8 +583,7 @@ rooms:
     #[test]
     fn policy_static_needs_at_least_two_agents() {
         let mut config = valid_static_config();
-        config.policies.get_mut("quick").unwrap().council.agents =
-            Some(vec!["only_one".to_string()]);
+        config.policies.get_mut("quick").unwrap().agents = Some(vec!["only_one".to_string()]);
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("2"),
@@ -601,7 +594,7 @@ rooms:
     #[test]
     fn policy_static_empty_agents_rejected() {
         let mut config = valid_static_config();
-        config.policies.get_mut("quick").unwrap().council.agents = Some(vec![]);
+        config.policies.get_mut("quick").unwrap().agents = Some(vec![]);
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("2"),
@@ -616,7 +609,6 @@ rooms:
             .policies
             .get_mut("review")
             .unwrap()
-            .council
             .roles
             .as_mut()
             .unwrap();
@@ -635,7 +627,6 @@ rooms:
             .policies
             .get_mut("review")
             .unwrap()
-            .council
             .roles
             .as_mut()
             .unwrap();
@@ -654,7 +645,6 @@ rooms:
             .policies
             .get_mut("review")
             .unwrap()
-            .council
             .roles
             .as_mut()
             .unwrap();
@@ -669,7 +659,7 @@ rooms:
     #[test]
     fn policy_effort_below_zero() {
         let mut config = valid_static_config();
-        config.policies.get_mut("quick").unwrap().defaults.effort = -0.1;
+        config.policies.get_mut("quick").unwrap().effort = -0.1;
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("effort"),
@@ -680,7 +670,7 @@ rooms:
     #[test]
     fn policy_effort_above_one() {
         let mut config = valid_static_config();
-        config.policies.get_mut("quick").unwrap().defaults.effort = 1.1;
+        config.policies.get_mut("quick").unwrap().effort = 1.1;
         let err = config.validate().unwrap_err();
         assert!(
             err.to_string().contains("effort"),
@@ -691,12 +681,7 @@ rooms:
     #[test]
     fn policy_rounds_zero_rejected() {
         let mut config = valid_static_config();
-        config
-            .policies
-            .get_mut("quick")
-            .unwrap()
-            .defaults
-            .max_rounds = 0;
+        config.policies.get_mut("quick").unwrap().max_rounds = 0;
         let err = config.validate().unwrap_err();
         let msg = err.to_string();
         // Error message must reference the renamed field so operators know
@@ -714,7 +699,7 @@ rooms:
     #[test]
     fn policy_sla_timeout_zero_rejected() {
         let mut config = valid_static_config();
-        config.policies.get_mut("quick").unwrap().defaults.sla = Some(PolicySla {
+        config.policies.get_mut("quick").unwrap().sla = Some(PolicySla {
             job_timeout_secs: 0,
             response_sla_secs: None,
             max_tokens: None,
@@ -786,7 +771,6 @@ rooms:
             .policies
             .get_mut("review")
             .unwrap()
-            .council
             .roles
             .as_mut()
             .unwrap();
@@ -805,7 +789,6 @@ rooms:
             .policies
             .get_mut("review")
             .unwrap()
-            .council
             .roles
             .as_mut()
             .unwrap();
@@ -897,7 +880,7 @@ rooms:
     policy: tagged
 "#;
         let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
-        let tags = config.policies["tagged"].listing.tags.as_ref().unwrap();
+        let tags = config.policies["tagged"].tags.as_ref().unwrap();
         assert_eq!(tags.len(), 3);
         assert!(tags.contains(&"public".to_string()));
         assert!(tags.contains(&"domain:security".to_string()));
@@ -906,7 +889,7 @@ rooms:
     #[test]
     fn policy_tags_default_none() {
         let config = valid_static_config();
-        assert!(config.policies["quick"].listing.tags.is_none());
+        assert!(config.policies["quick"].tags.is_none());
         assert!(config.validate().is_ok());
     }
 
@@ -1523,7 +1506,7 @@ rooms:
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         tmp.write_all(yaml.as_bytes()).unwrap();
         let config = WorkspaceConfig::load(tmp.path()).unwrap();
-        let roles = config.policies["mixed"].council.roles.as_ref().unwrap();
+        let roles = config.policies["mixed"].roles.as_ref().unwrap();
         assert_eq!(roles[0].pinned_agents, Some(vec!["alice".to_string()]));
         assert!(roles[1].pinned_agents.is_none());
     }
@@ -1666,138 +1649,97 @@ rooms:
             "expected TooManyAgents, got: {err}"
         );
     }
-}
 
-#[cfg(test)]
-mod role_context {
-    use crate::cli::workspace::*;
-    use crate::scheduling::MAX_ROLE_CONTEXT_BYTES;
-    use std::io::Write;
-
-    const YAML: &str = r#"
-policies:
-  review:
-    roles:
-      - role: security
-        count: 3
-        min: 2
-        capabilities: ["security:*"]
-        context:
-          - name: rules
-            path: rules.md
-          - name: prepass
-            path: notes/prepass.md
-      - role: coder
-        capabilities: ["lang:rust"]
-    max_rounds: 3
-    variables:
-      repo: quorum-rs
-orchestrators:
-  local:
-    mode: embedded
-rooms:
-  r:
-    policy: review
-    orchestrator: local
-"#;
-
-    fn workspace(dir: &std::path::Path) -> WorkspaceConfig {
-        std::fs::write(dir.join("rules.md"), "No unsafe.\n").unwrap();
-        std::fs::create_dir(dir.join("notes")).unwrap();
-        std::fs::write(dir.join("notes/prepass.md"), "Auth is in src/auth.rs.").unwrap();
-        let path = dir.join("nsed.yaml");
-        std::fs::File::create(&path)
-            .unwrap()
-            .write_all(YAML.as_bytes())
-            .unwrap();
-        WorkspaceConfig::load(&path).unwrap()
+    #[test]
+    fn policy_id_static_agents() {
+        let policy = PolicyConfig {
+            agents: Some(vec!["a".into(), "b".into()]),
+            roles: None,
+            max_rounds: 2,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
+        };
+        let id = policy.policy_id();
+        assert!(!id.is_empty());
+        assert_eq!(id.len(), 64, "SHA-256 hex should be 64 chars");
+        // Deterministic: same input → same hash
+        assert_eq!(id, policy.policy_id());
     }
 
     #[test]
-    fn resolve_reads_role_files_into_the_wire_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = workspace(dir.path());
-        let wire = ws.policies["review"].resolve("review", dir.path()).unwrap();
-        let roles = wire.council.roles.as_ref().unwrap();
+    fn policy_id_canonical_json_uses_max_rounds_key() {
+        // Guard: HashablePolicy's canonical JSON (the input to SHA-256)
+        // must serialize the rounds count as "max_rounds". If this key
+        // drifts from the orchestrator's PolicyConfig, CLI-computed
+        // policy_ids no longer match server-computed ones and hash-based
+        // lookup silently breaks.
+        //
+        // We exercise the same codepath policy_id() uses by building a
+        // HashablePolicy-equivalent struct locally is impractical because
+        // it's private to policy_id(), so we compute two policy_ids that
+        // differ *only* in max_rounds and assert the hash changes —
+        // proving the field is included in canonical JSON — then, if a
+        // future refactor ever inlines the canonical JSON, this test
+        // still catches the regression.
+        let policy_3 = PolicyConfig {
+            agents: Some(vec!["a".into(), "b".into()]),
+            roles: None,
+            max_rounds: 3,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
+        };
+        let mut policy_4 = policy_3.clone();
+        policy_4.max_rounds = 4;
+        assert_ne!(
+            policy_3.policy_id(),
+            policy_4.policy_id(),
+            "max_rounds must be part of the canonical JSON used for policy_id"
+        );
+    }
+
+    #[test]
+    fn policy_id_role_based() {
+        let policy = PolicyConfig {
+            agents: None,
+            roles: Some(vec![RoleConfig {
+                role: "reviewer".into(),
+                count: 2,
+                capabilities: vec!["lang:rust".into()],
+                context: Some(vec![ContextRef {
+                    name: "code".into(),
+                    path: "./src".into(),
+                }]),
+                pinned_agents: None,
+                moderator: false,
+            }]),
+            max_rounds: 3,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
+        };
+        let id = policy.policy_id();
+        assert_eq!(id.len(), 64);
+
+        // Context should NOT affect the hash (stripped for orchestrator compat)
+        let policy_no_ctx = PolicyConfig {
+            roles: Some(vec![RoleConfig {
+                context: None,
+                ..policy.roles.as_ref().unwrap()[0].clone()
+            }]),
+            ..policy.clone()
+        };
         assert_eq!(
-            roles[0].context.as_deref(),
-            Some("## rules\n\nNo unsafe.\n\n\n## prepass\n\nAuth is in src/auth.rs.")
-        );
-        assert_eq!(roles[0].min, Some(2));
-        assert_eq!(roles[1].context, None);
-        assert_eq!(
-            wire.defaults.variables.as_ref().unwrap()["repo"],
-            "quorum-rs"
-        );
-    }
-
-    #[test]
-    fn the_cli_id_is_the_id_of_the_resolved_wire_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = workspace(dir.path());
-        let wire = ws.policies["review"].resolve("review", dir.path()).unwrap();
-        let server_side: crate::scheduling::PolicyConfig =
-            serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
-        assert_eq!(wire.policy_id(), server_side.policy_id());
-        let mut edited = wire.clone();
-        edited.council.roles.as_mut().unwrap()[0].context = Some("other".into());
-        assert_ne!(wire.policy_id(), edited.policy_id());
-    }
-
-    #[test]
-    fn an_empty_context_list_is_no_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ws = workspace(dir.path());
-        let policy = ws.policies.get_mut("review").unwrap();
-        policy.council.roles.as_mut().unwrap()[0].context = Some(vec![]);
-        let wire = policy.resolve("review", dir.path()).unwrap();
-        assert_eq!(wire.council.roles.unwrap()[0].context, None);
-    }
-
-    #[test]
-    fn a_missing_context_file_names_policy_role_and_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = workspace(dir.path());
-        std::fs::remove_file(dir.path().join("rules.md")).unwrap();
-        let err = ws.policies["review"]
-            .resolve("review", dir.path())
-            .unwrap_err();
-        assert!(
-            matches!(&err, ConfigError::RoleContext { policy, role, path, .. }
-                if policy == "review" && role == "security" && path == "rules.md"),
-            "got {err}"
-        );
-    }
-
-    #[test]
-    fn resolve_applies_the_orchestrator_s_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = workspace(dir.path());
-        std::fs::write(
-            dir.path().join("rules.md"),
-            "x".repeat(MAX_ROLE_CONTEXT_BYTES),
-        )
-        .unwrap();
-        let err = ws.policies["review"]
-            .resolve("review", dir.path())
-            .unwrap_err();
-        assert!(
-            matches!(&err, ConfigError::InvalidPolicy { policy, reason }
-                if policy == "review" && reason.contains("context is")),
-            "got {err}"
-        );
-    }
-
-    #[test]
-    fn load_rejects_min_above_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nsed.yaml");
-        std::fs::write(&path, YAML.replace("min: 2", "min: 4")).unwrap();
-        let err = WorkspaceConfig::load(&path).unwrap_err();
-        assert!(
-            matches!(&err, ConfigError::RoleMinAboveCount { role, min: 4, count: 3, .. }
-                if role == "security"),
-            "got {err}"
+            id,
+            policy_no_ctx.policy_id(),
+            "context field should not affect policy_id"
         );
     }
 }

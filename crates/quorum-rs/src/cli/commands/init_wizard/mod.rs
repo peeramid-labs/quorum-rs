@@ -1,9 +1,9 @@
-//! `quorum init` — interactive workspace setup wizard.
+//! `nsed init` — interactive workspace setup wizard.
 //!
 //! Generates `nsed.yaml` (and optionally `config/agent.yml`) by guiding the
 //! user through:
 //! 1. Orchestrator configuration (one or more, remote or embedded)
-//! 2. Agent setup (provider discovery + agent presets from `crate::init`)
+//! 2. Agent setup (provider discovery + agent presets via nsed-cli-common)
 //! 3. Policy creation (deliberation rules: rounds, convergence, SLA, mode)
 //! 4. Agent → policy assignment (for static-agent policies)
 //! 5. Room + default_room wiring
@@ -624,7 +624,7 @@ pub async fn run(output_path: &Path) -> ExitCode {
             };
 
             if let Some(policy) = policies.get_mut(policy_name) {
-                policy.council.agents = Some(agents);
+                policy.agents = Some(agents);
             }
         }
     }
@@ -1050,9 +1050,8 @@ async fn wizard_remote_orchestrator()
     // order of friction:
     //   - existing token from `~/.nsed/operator.token` (returning
     //     operator) — surfaced only when the file exists
-    //   - an API token the operator issued themselves (`sig1.…`, from
-    //     the node's `/api/operators/tokens`) or a bearer given to them
-    //   - single-use invite code redeemed here-and-now (legacy onboarding)
+    //   - bearer token they've been given out-of-band
+    //   - single-use invite code redeemed here-and-now
     let existing_token_path = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| {
@@ -1066,7 +1065,7 @@ async fn wizard_remote_orchestrator()
     if let Some(ref path) = existing_token_path {
         auth_opts.push(format!("Use existing token ({})", path.display()));
     }
-    auth_opts.push("API token (sig1.…, or another bearer you were given)".to_string());
+    auth_opts.push("Bearer token (long-lived, pre-issued)".to_string());
     auth_opts.push("Invite code (single-use, redeem now)".to_string());
 
     let auth_method = match ask(Select::new("How do you want to authenticate?", auth_opts).prompt())
@@ -1104,7 +1103,7 @@ async fn wizard_remote_orchestrator()
                 None => return Ok(None),
             }
         } else {
-            let token = match ask(Text::new("API token (or ${ENV_VAR}):")
+            let token = match ask(Text::new("Bearer token (or ${ENV_VAR}):")
                 .with_default("${NSED_BEARER_TOKEN}")
                 .prompt())
             .map_err(|e| e.to_string())?
@@ -1240,7 +1239,7 @@ fn wizard_embedded_orchestrator() -> Result<Option<OrchestratorConfig>, String> 
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
-            // The full orchestrator template, with no provider block yet.
+            // Use the full template from nsed-cli-common (same as `nsed-orchestrator init`)
             let content = crate::init::render_default_orchestrator_config(app_port, nats_port);
             write_orchestrator_config_file(config_path, &content)
                 .map_err(|e| format!("failed to write {}: {e}", config_file))?;
@@ -1365,21 +1364,14 @@ fn wizard_policy() -> Result<Option<(PolicyConfig, bool)>, String> {
         // Placeholder — agents assigned in step 4.
         Ok(Some((
             PolicyConfig {
-                council: crate::scheduling::PolicyCouncil {
-                    agents: Some(vec!["__placeholder__".into(), "__placeholder__".into()]),
-                    capabilities,
-                    ..Default::default()
-                },
-                defaults: crate::scheduling::JobDefaults {
-                    max_rounds: rounds,
-                    effort,
-                    sla,
-                    ..Default::default()
-                },
-                listing: crate::scheduling::PolicyListing {
-                    tags,
-                    ..Default::default()
-                },
+                agents: Some(vec!["__placeholder__".into(), "__placeholder__".into()]),
+                roles: None,
+                max_rounds: rounds,
+                effort,
+                sla,
+                capabilities,
+                tags,
+                mode: Default::default(),
             },
             true,
         )))
@@ -1395,21 +1387,14 @@ fn wizard_policy() -> Result<Option<(PolicyConfig, bool)>, String> {
 
         Ok(Some((
             PolicyConfig {
-                council: crate::scheduling::PolicyCouncil {
-                    roles: Some(roles),
-                    capabilities,
-                    ..Default::default()
-                },
-                defaults: crate::scheduling::JobDefaults {
-                    max_rounds: rounds,
-                    effort,
-                    sla,
-                    ..Default::default()
-                },
-                listing: crate::scheduling::PolicyListing {
-                    tags,
-                    ..Default::default()
-                },
+                agents: None,
+                roles: Some(roles),
+                max_rounds: rounds,
+                effort,
+                sla,
+                capabilities,
+                tags,
+                mode: Default::default(),
             },
             false,
         )))
@@ -1466,7 +1451,7 @@ async fn redeem_operator_invite_in_wizard(
         orchestrator_url,
         &code,
         Some(&pub_key),
-        Some("quorum init wizard"),
+        Some("nsed init wizard"),
     )
     .await
     {
@@ -1929,7 +1914,8 @@ fn wizard_roles() -> Result<Option<Vec<RoleConfig>>, String> {
             count,
             capabilities,
             context,
-            ..Default::default()
+            pinned_agents: None,
+            moderator: false,
         });
     }
 

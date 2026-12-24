@@ -8,7 +8,6 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 
 use super::common::{ListState, render_error, render_key_hints, render_loading, truncate};
 use super::{ConfigMutation, FetchRequest, View, ViewAction};
-use crate::cli::remote::EligibleAgent;
 use crate::cli::tui::event::{self, AppEvent, DataEvent, PolicyInfo};
 use crate::cli::tui::views::agents::LoadState;
 use crate::cli::workspace::PolicyConfig;
@@ -25,10 +24,6 @@ pub struct PoliciesView {
     filter_text: String,
     /// When true, shows a detail panel for the selected policy.
     detail_visible: bool,
-    /// Each opened policy's eligible agents, by policy id.
-    eligible: HashMap<String, LoadState<Vec<EligibleAgent>>>,
-    /// The policy whose agents were asked for last, for a failed fetch.
-    eligible_pending: Option<String>,
 }
 
 impl PoliciesView {
@@ -45,23 +40,7 @@ impl PoliciesView {
             filter_active: false,
             filter_text: String::new(),
             detail_visible: false,
-            eligible: HashMap::new(),
-            eligible_pending: None,
         }
-    }
-
-    /// Ask for the selected policy's eligible agents, unless already asked.
-    fn fetch_eligible(&mut self) -> Option<ViewAction> {
-        let id = self.selected_policy()?.policy_id.clone();
-        if self.eligible.contains_key(&id) {
-            return None;
-        }
-        self.eligible.insert(id.clone(), LoadState::Loading);
-        self.eligible_pending = Some(id.clone());
-        Some(ViewAction::Fetch(FetchRequest::PolicyAgents {
-            orchestrator: self.orchestrator.clone(),
-            policy_id: id,
-        }))
     }
 
     fn filtered_policies(&self) -> Vec<&PolicyInfo> {
@@ -118,13 +97,11 @@ impl View for PoliciesView {
                         self.detail_visible = false;
                         return None;
                     }
-                    if event::is_up(event) || event::is_down(event) {
-                        if event::is_up(event) {
-                            self.list_state.up();
-                        } else {
-                            self.list_state.down();
-                        }
-                        return self.fetch_eligible();
+                    if event::is_up(event) {
+                        self.list_state.up();
+                    }
+                    if event::is_down(event) {
+                        self.list_state.down();
                     }
                     // Enter = create room from detail mode
                     if event::is_enter(event)
@@ -167,7 +144,7 @@ impl View for PoliciesView {
                 // d = detail panel
                 if event::is_key(event, 'd') && self.selected_policy().is_some() {
                     self.detail_visible = true;
-                    return self.fetch_eligible();
+                    return None;
                 }
                 if event::is_key(event, 'r') {
                     self.policies = LoadState::Loading;
@@ -185,19 +162,6 @@ impl View for PoliciesView {
             }) if *orchestrator == self.orchestrator => {
                 self.list_state.set_count(policies.len());
                 self.policies = LoadState::Loaded(policies.clone());
-                None
-            }
-            AppEvent::Data(DataEvent::PolicyAgentsLoaded { policy_id, agents }) => {
-                self.eligible
-                    .insert(policy_id.clone(), LoadState::Loaded(agents.clone()));
-                None
-            }
-            AppEvent::Data(DataEvent::FetchError { context, error })
-                if context == "policy_agents" =>
-            {
-                if let Some(id) = self.eligible_pending.take() {
-                    self.eligible.insert(id, LoadState::Error(error.clone()));
-                }
                 None
             }
             AppEvent::Data(DataEvent::FetchError { context, error })
@@ -264,13 +228,7 @@ impl View for PoliciesView {
                     .split(remote_area);
                     self.draw_table(frame, h_chunks[0], &filtered);
                     if let Some(policy) = self.selected_policy() {
-                        draw_policy_detail(
-                            frame,
-                            h_chunks[1],
-                            policy,
-                            self.eligible.get(&policy.policy_id),
-                            "Press Enter to create a room from this policy",
-                        );
+                        draw_policy_detail(frame, h_chunks[1], policy);
                     }
                 } else {
                     self.draw_table(frame, remote_area, &filtered);
@@ -405,15 +363,15 @@ impl PoliciesView {
             .iter()
             .take(visible.max(1))
             .map(|(name, cfg)| {
-                let kind = if cfg.council.roles.is_some() {
+                let kind = if cfg.roles.is_some() {
                     "role-based"
                 } else {
                     "static"
                 };
                 Row::new(vec![
                     Cell::from(truncate(name, 25)),
-                    Cell::from(cfg.defaults.max_rounds.to_string()),
-                    Cell::from(format!("{:.2}", cfg.defaults.effort)),
+                    Cell::from(cfg.max_rounds.to_string()),
+                    Cell::from(format!("{:.2}", cfg.effort)),
                     Cell::from(kind),
                 ])
                 .style(Style::default().fg(Color::DarkGray))
@@ -437,83 +395,8 @@ impl PoliciesView {
     }
 }
 
-/// The "Eligible agents" section: a model summary, then each agent with the
-/// model it declares, online ones first.
-fn eligible_lines(eligible: Option<&LoadState<Vec<EligibleAgent>>>) -> Vec<Line<'static>> {
-    let heading = |text: String| {
-        Line::from(Span::styled(
-            text,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-    };
-    let dim = |text: String| Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)));
-    let agents = match eligible {
-        Some(LoadState::Loaded(a)) => a,
-        Some(LoadState::Error(e)) => {
-            return vec![heading("Eligible agents".into()), dim(format!("  {e}"))];
-        }
-        _ => return vec![heading("Eligible agents".into()), dim("  loading…".into())],
-    };
-    let online = agents.iter().filter(|a| a.online).count();
-    let mut lines = vec![heading(format!(
-        "Eligible agents ({}, {online} online)",
-        agents.len()
-    ))];
-    if agents.is_empty() {
-        lines.push(dim(
-            "  none — no agent's capabilities satisfy this policy".into()
-        ));
-        return lines;
-    }
-    let mut models: Vec<(String, usize)> = Vec::new();
-    for a in agents.iter().filter(|a| a.online) {
-        match models.iter_mut().find(|(m, _)| *m == a.model) {
-            Some((_, n)) => *n += 1,
-            None => models.push((a.model.clone(), 1)),
-        }
-    }
-    if !models.is_empty() {
-        let summary = models
-            .iter()
-            .map(|(m, n)| {
-                if *n > 1 {
-                    format!("{m} ×{n}")
-                } else {
-                    m.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(Line::from(vec![
-            Span::styled("  Models online: ", Style::default().fg(Color::Cyan)),
-            Span::raw(summary),
-        ]));
-    }
-    for a in agents {
-        let (dot, color) = if a.online {
-            ("●", Color::Green)
-        } else {
-            ("○", Color::DarkGray)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {dot} "), Style::default().fg(color)),
-            Span::raw(format!("{:<18}", a.agent_id)),
-            Span::styled(a.model.clone(), Style::default().fg(Color::Cyan)),
-        ]));
-    }
-    lines
-}
-
 /// Render a detail panel for a single policy.
-pub(crate) fn draw_policy_detail(
-    frame: &mut Frame,
-    area: Rect,
-    policy: &PolicyInfo,
-    eligible: Option<&LoadState<Vec<EligibleAgent>>>,
-    hint: &str,
-) {
+fn draw_policy_detail(frame: &mut Frame, area: Rect, policy: &PolicyInfo) {
     let policy_type = if policy.is_role_based {
         "Role-based"
     } else {
@@ -556,11 +439,8 @@ pub(crate) fn draw_policy_detail(
     }
 
     lines.push(Line::from(""));
-    lines.extend(eligible_lines(eligible));
-
-    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        hint.to_string(),
+        "Press Enter to create a room from this policy",
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -687,72 +567,8 @@ mod tests {
         view.list_state.set_count(2);
 
         let action = view.update(&make_key(KeyCode::Char('d')));
-        assert!(matches!(
-            action,
-            Some(ViewAction::Fetch(FetchRequest::PolicyAgents { .. }))
-        ));
+        assert!(action.is_none());
         assert!(view.detail_visible);
-    }
-
-    #[test]
-    fn detail_asks_for_eligible_agents_once_per_policy() {
-        let mut view = PoliciesView::new("orch".into(), HashMap::new());
-        view.update(&AppEvent::Data(DataEvent::PoliciesLoaded {
-            orchestrator: "orch".into(),
-            policies: sample_policies(),
-        }));
-        let first = sample_policies()[0].policy_id.clone();
-        let action = view.update(&make_key(KeyCode::Char('d')));
-        assert!(matches!(
-            action,
-            Some(ViewAction::Fetch(FetchRequest::PolicyAgents { ref policy_id, .. })) if *policy_id == first
-        ));
-        view.update(&AppEvent::Data(DataEvent::PolicyAgentsLoaded {
-            policy_id: first.clone(),
-            agents: vec![EligibleAgent {
-                agent_id: "a".into(),
-                model: "m".into(),
-                online: true,
-            }],
-        }));
-        assert!(matches!(view.eligible.get(&first), Some(LoadState::Loaded(a)) if a.len() == 1));
-        // Moving to the next policy asks for its agents; coming back does not.
-        assert!(matches!(
-            view.update(&make_key(KeyCode::Down)),
-            Some(ViewAction::Fetch(FetchRequest::PolicyAgents { .. }))
-        ));
-        assert_eq!(view.update(&make_key(KeyCode::Up)), None);
-    }
-
-    #[test]
-    fn eligible_section_summarises_online_models() {
-        let agents = vec![
-            EligibleAgent {
-                agent_id: "a".into(),
-                model: "gpt".into(),
-                online: true,
-            },
-            EligibleAgent {
-                agent_id: "b".into(),
-                model: "gpt".into(),
-                online: true,
-            },
-            EligibleAgent {
-                agent_id: "c".into(),
-                model: "ds".into(),
-                online: false,
-            },
-        ];
-        let text: Vec<String> = eligible_lines(Some(&LoadState::Loaded(agents)))
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert_eq!(text[0], "Eligible agents (3, 2 online)");
-        assert_eq!(text[1], "  Models online: gpt ×2");
-        assert!(
-            text[4].contains("○ c") && text[4].ends_with("ds"),
-            "{text:?}"
-        );
     }
 
     #[test]
@@ -822,16 +638,14 @@ mod tests {
 
     fn local_policy() -> PolicyConfig {
         PolicyConfig {
-            council: crate::scheduling::PolicyCouncil {
-                agents: Some(vec!["a".into(), "b".into()]),
-                ..Default::default()
-            },
-            defaults: crate::scheduling::JobDefaults {
-                max_rounds: 3,
-                effort: 0.7,
-                ..Default::default()
-            },
-            ..Default::default()
+            agents: Some(vec!["a".into(), "b".into()]),
+            roles: None,
+            max_rounds: 3,
+            effort: 0.7,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
         }
     }
 

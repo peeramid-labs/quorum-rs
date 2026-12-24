@@ -232,8 +232,6 @@ fn sample_events() -> Vec<TelemetryEvent> {
             reasoning_tokens: 120,
             cached_tokens: 0,
             cost_usd: 0.0041,
-            reported_cost_usd: Some(0.0039),
-            cache_write_tokens: None,
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),
@@ -307,7 +305,6 @@ fn sample_events() -> Vec<TelemetryEvent> {
             tool_call_count: Some(3),
             failure_class: TaskFailureClass::Timeout,
             pending_publish_depth: Some(0),
-            reason: None,
         }),
         // Connection-state events are process-level — no task scope —
         // so the envelope's task fields are `None`. The `trace_id`

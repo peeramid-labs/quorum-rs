@@ -102,16 +102,6 @@ pub trait WorkerHook: Send + Sync + Debug {
     async fn before_publish(&self, _subject: &str, _payload: &mut Vec<u8>) -> Result<()> {
         Ok(())
     }
-
-    /// Extra messages to publish alongside the working payload, left untouched.
-    ///
-    /// This is how a signed copy reaches an audit subject without altering what the
-    /// receiver parses. Rewriting the working payload instead makes signing and
-    /// delivery the same decision, and a reader that cannot unwrap the wrapper loses
-    /// the message entirely. Default: none.
-    async fn audit_copies(&self, _subject: &str, _payload: &[u8]) -> Vec<(String, Vec<u8>)> {
-        Vec::new()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,7 +445,6 @@ pub struct NatsNsedWorker {
     /// the future so the scheduler stops assigning doomed tasks, and it clears
     /// automatically on expiry so a transient outage doesn't bench forever.
     model_down_until_ms: Arc<AtomicU64>,
-    simulated: bool,
     /// Count of consecutive model-down task failures. Drives escalating bench
     /// backoff via [`escalated_cooldown_ms`] so a chronically-dead model is
     /// quiesced (progressively longer benches, capped) instead of re-entering
@@ -596,8 +585,6 @@ impl NatsNsedWorker {
                 .map_err(|e| anyhow::anyhow!(e))?,
         );
 
-        let audit_hook = audit_hook_from(agent_config.signing_key.as_deref(), &agent_id);
-
         Ok(Self {
             agent,
             agent_config,
@@ -610,17 +597,12 @@ impl NatsNsedWorker {
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
             start_time: Instant::now(),
             status: None,
-            // A configured key records a signed COPY on the audit subject and
-            // leaves the working payload alone, so switching this on cannot cost a
-            // delivery. `SigningHook`, which rewrites the payload, stays an explicit
-            // `with_signing` — that one needs a reader on the far side first.
-            hook: audit_hook,
+            hook: None,
             user_tool_factory: None,
             chat_agent: None,
             response_buffer: None,
             paused: Arc::new(AtomicBool::new(false)),
             model_down_until_ms: Arc::new(AtomicU64::new(0)),
-            simulated: false,
             model_down_strikes: Arc::new(AtomicU64::new(0)),
             model_down_detector: Arc::new(HeuristicModelDownDetector),
             model_availability: None,
@@ -641,14 +623,6 @@ impl NatsNsedWorker {
     /// Sets a [`WorkerHook`] for intercepting NATS publishes.
     pub fn with_hook(mut self, hook: Arc<dyn WorkerHook>) -> Self {
         self.hook = Some(hook);
-        self
-    }
-
-    /// Marks the agent as running on the simulated provider; its heartbeat
-    /// then carries `simulated: true`, so the orchestrator keeps its scripted
-    /// answers out of what it learns about agents.
-    pub fn with_simulated(mut self, simulated: bool) -> Self {
-        self.simulated = simulated;
         self
     }
 
@@ -698,12 +672,11 @@ impl NatsNsedWorker {
             warn!(agent_id = %self.agent_id, error = %e, "model-availability probe refresh failed — keeping agent up");
             return false;
         }
-        let listed = probe.is_available(
+        if probe.is_available(
             &self.agent_config.provider_id,
             &self.agent_config.model_name,
-        );
-        if listed == Availability::Unavailable {
-            let reason = "absent from the provider catalog";
+        ) == Availability::Unavailable
+        {
             let strikes = self.model_down_strikes.fetch_add(1, Ordering::Relaxed) + 1;
             let cooldown = escalated_cooldown_ms(strikes);
             let until = now + cooldown;
@@ -712,8 +685,7 @@ impl NatsNsedWorker {
                 agent_id = %self.agent_id,
                 model = %self.agent_config.model_name,
                 cooldown_secs = cooldown / 1000,
-                reason,
-                "Model unusable — self-benching (proactive) until cooldown expires"
+                "Model absent from provider catalog — self-benching (proactive) until cooldown expires"
             );
             return true;
         }
@@ -853,14 +825,6 @@ impl NatsNsedWorker {
     /// Returns whether the worker is currently paused.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
-    }
-
-    /// The agent's own JetStream context.
-    ///
-    /// Handed out so a caller that already owns this worker can open buckets
-    /// on the same connection rather than dialling a second one.
-    pub fn jetstream(&self) -> &jetstream::Context {
-        &self.js
     }
 
     /// A handle to this agent's own event log (24h JetStream history). Public so
@@ -1364,18 +1328,17 @@ impl NatsNsedWorker {
             // in the verdict content — republish it as the "epic advanced, pull now"
             // notification so clients holding the project sync.
             Ok(Some(verdict_content)) => {
-                let (_verdict_content, hook_state) = verdict_content;
-                // Tell the caller where its answer is, on the subject it already
-                // watches. The project-advanced notification below carries the same
-                // coordinates but is keyed on a project id a first-time caller has
-                // no way to know, so on its own it reaches only existing holders.
-                if let Some((subject, payload)) = crate::project_registry::consensus_located_event(
-                    &hook_state,
+                if let Some((subject, payload)) = crate::project_registry::advanced_notification(
+                    &verdict_content,
                     &self.config.subject_prefix,
-                    &session_id,
                 ) {
-                    if let Err(e) = self.nats.publish(subject.clone(), payload.into()).await {
-                        warn!(agent_id = %self.agent_id, subject = %subject, error = %e, "failed to publish consensus location");
+                    match self.nats.publish(subject.clone(), payload.into()).await {
+                        Ok(()) => {
+                            tracing::debug!(agent_id = %self.agent_id, subject = %subject, "published project_advanced")
+                        }
+                        Err(e) => {
+                            warn!(agent_id = %self.agent_id, subject = %subject, error = %e, "failed to publish project_advanced")
+                        }
                     }
                 }
             }
@@ -1584,12 +1547,7 @@ impl NatsNsedWorker {
         stage: crate::middleware::MiddlewareStage,
         content: serde_json::Value,
         metadata: serde_json::Value,
-    ) -> Result<
-        Option<(
-            serde_json::Value,
-            std::collections::HashMap<String, serde_json::Value>,
-        )>,
-    > {
+    ) -> Result<Option<serde_json::Value>> {
         match pipeline {
             Some(p) => run_stage_pipeline(
                 p,
@@ -1852,7 +1810,6 @@ impl NatsNsedWorker {
                 )
                 .await?
             {
-                let (new, _hook_state) = new;
                 if let Some(td) = new.get("task_description").and_then(|v| v.as_str()) {
                     context.task_description = td.to_string();
                 } else {
@@ -1913,64 +1870,6 @@ impl NatsNsedWorker {
             context.round_number,
         );
 
-        // Implementation-owned SKIP: pipe the decision upstream and stop —
-        // an explicit answer the orchestrator can act on, never silence.
-        // See docs/reference/skip.md.
-        if self.agent.task_disposition(&context, action) == crate::agents::TaskDisposition::Skip {
-            info!(
-                agent_id = %self.agent_id,
-                round = context.round_number,
-                action,
-                "Task answered with SKIP by the agent's strategy"
-            );
-            let payload = match action {
-                "propose" => serde_json::to_vec(&crate::agents::Proposal {
-                    skipped: true,
-                    published_at_ms: chrono::Utc::now().timestamp_millis(),
-                    ..Default::default()
-                })?,
-                _ => Vec::new(),
-            };
-            let subject = if action == "propose" {
-                // A skipped proposal rides the normal result subject: the
-                // payload itself carries the flag.
-                format!(
-                    "{}.{}.result.{}.{}.{}",
-                    self.config.subject_prefix,
-                    session_id,
-                    context.round_number,
-                    self.agent_id,
-                    action
-                )
-            } else {
-                // Evaluations have no flagged payload — an empty batch is
-                // ambiguous with an LLM that produced nothing — so the skip
-                // is its own subject, mirroring the `.failed` marker.
-                skipped_result_subject(
-                    &self.config.subject_prefix,
-                    &session_id,
-                    context.round_number,
-                    &self.agent_id,
-                    action,
-                )
-            };
-            self.nats.publish(subject, payload.into()).await?;
-            msg.ack().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            // A skipped task is answered, not abandoned: without this the
-            // start event never pairs and the task reads as in-flight forever.
-            {
-                let mut event = self.new_event(AgentEventKind::TaskCompleted);
-                event.job_id = Some(session_id.clone());
-                event.round = Some(context.round_number);
-                event.phase = Some(action.to_string());
-                event.status = Some("skipped".to_string());
-                event.detail = format!("{action} skipped by the agent's strategy");
-                self.record_event(event).await;
-            }
-
-            return Ok(());
-        }
-
         let task_start = Instant::now();
         // Retry loop for transient transport errors (broken pipe, connection reset, etc.).
         // Wraps the full propose/evaluate call because the SDK cannot pinpoint where inside
@@ -2004,7 +1903,7 @@ impl NatsNsedWorker {
                                     )
                                     .await?
                                 {
-                                    if let Some(c) = new.0.as_str() {
+                                    if let Some(c) = new.as_str() {
                                         proposal.content = c.to_string();
                                     }
                                 }
@@ -2163,23 +2062,9 @@ impl NatsNsedWorker {
                         hook.before_publish(&reply_subject, &mut response_payload)
                             .await?;
                     }
-                    let audit_copies = match self.hook {
-                        Some(ref hook) => {
-                            hook.audit_copies(&reply_subject, &response_payload).await
-                        }
-                        None => Vec::new(),
-                    };
                     self.nats
                         .publish(reply_subject, response_payload.into())
                         .await?;
-                    // After the result, and never instead of it: a trail that cannot
-                    // be written is worth less than the answer it describes, so a
-                    // failure here is logged rather than failing the task.
-                    for (subject, payload) in audit_copies {
-                        if let Err(e) = self.nats.publish(subject.clone(), payload.into()).await {
-                            warn!(agent_id = %self.agent_id, subject = %subject, error = %e, "failed to publish audit copy");
-                        }
-                    }
                     self.mark_processed(&msg_id).await?;
                     msg.ack().await.map_err(|e| anyhow::anyhow!(e))?;
                     info!("✅ Task Complete: {}", msg_id);
@@ -2251,29 +2136,14 @@ impl NatsNsedWorker {
                 );
             }
             Err(e) => {
-                // The whole chain, not just the outermost message: a parse
-                // failure's Display is the single word "parse" and everything
-                // that identifies it — finish reason, the excerpt of what the
-                // model actually returned — hangs off the source.
-                let llm_err = e.downcast_ref::<crate::llms::LlmError>();
-                // A 400's real reason is the provider's response body, which
-                // `Display` deliberately withholds and no `source` carries — so
-                // the chain alone reports "bad request (status 400)" and the
-                // operator surfaces show a status code where the provider sent
-                // an explanation.
-                let err_str = match llm_err.and_then(crate::llms::LlmError::detail) {
-                    Some(detail) => format!("{e:#}: {detail}"),
-                    None => format!("{e:#}"),
-                };
+                let err_str = e.to_string();
                 error!("❌ Task Execution Failed: {:?}", e);
 
                 // Detect 402 Payment Required — auto-pause agent instead of
-                // continuing to hammer a provider with no credits left. Matched
-                // on the typed variant: its `Display` is the lowercase phrase
-                // "payment required", so no substring of the rendered string
-                // ever matched and the pause could not fire.
-                let is_payment_error =
-                    matches!(llm_err, Some(crate::llms::LlmError::PaymentRequired { .. }));
+                // continuing to hammer a provider with no credits left.
+                let is_payment_error = err_str.contains("402 Payment Required")
+                    || err_str.contains("insufficient_quota")
+                    || err_str.contains("billing");
 
                 // Remove failed job from active set
                 {
@@ -2322,14 +2192,15 @@ impl NatsNsedWorker {
                     // missing vote — the orchestrator advances the round on
                     // this event the same way it would on a phase-timeout
                     // for this agent.
-                    let mut error_payload = serde_json::json!({
+                    let reason = classify_abstention_reason(&err_str);
+                    let error_payload = serde_json::json!({
                         "agent_id": self.agent_id,
                         "round": context.round_number,
                         "action": action,
                         "error": err_str,
+                        "reason": reason,
                         "status": "Failed"
                     });
-                    add_failure_reason(&mut error_payload, &e, &err_str);
                     let error_bytes = serde_json::to_vec(&error_payload)?;
 
                     // TODO(removal): legacy session-wide event. Kept so
@@ -2419,16 +2290,8 @@ impl NatsNsedWorker {
                     (context.phase_budget_remaining_secs * 1000.0) as i64;
                 // Payment errors get a distinct class so the orchestrator
                 // can auto-resume when credits return.
-                // Classified from the chain, since the classes exist to be
-                // told apart: everything reported as a timeout for months was
-                // three different provider behaviours wearing one label.
-                let lowered = err_str.to_lowercase();
                 let failure_class = if is_payment_error {
                     TaskFailureClass::ToolError
-                } else if lowered.contains("parse") {
-                    TaskFailureClass::ParseRetryExhausted
-                } else if lowered.contains("empty") {
-                    TaskFailureClass::EmptyContentAfterRetries
                 } else {
                     TaskFailureClass::Timeout
                 };
@@ -2443,22 +2306,11 @@ impl NatsNsedWorker {
                         tool_call_count: None,
                         failure_class,
                         pending_publish_depth: None,
-                        reason: Some(err_str.chars().take(400).collect()),
                     }
                 );
             }
         }
         Ok(())
-    }
-
-    /// The public half of this agent's configured signing key, hex-encoded.
-    ///
-    /// Derived on demand from the key reference rather than cached, so an agent
-    /// whose reference resolves to nothing reports no key instead of a stale one.
-    /// `None` when no `signing_key` is configured, or when its reference does not
-    /// resolve to a usable seed.
-    fn signing_pubkey(&self) -> Option<String> {
-        signing_pubkey_from(self.agent_config.signing_key.as_deref())
     }
 
     /// Publishes an agent heartbeat via core NATS pub/sub.
@@ -2500,16 +2352,6 @@ impl NatsNsedWorker {
             status: hb_status,
             model_name: self.agent_config.model_name.clone(),
             provider_id: self.agent_config.provider_id.clone(),
-            pinned_endpoints: self
-                .agent_config
-                .openrouter
-                .as_ref()
-                .map(|o| o.only.clone())
-                .unwrap_or_default(),
-            // Derived from the configured signing key, never declared: what a peer
-            // needs is the key that actually signs, and a separately-stated one
-            // could disagree with it silently.
-            agent_pubkey: self.signing_pubkey(),
             current_job: active_job.clone(),
             uptime_secs: uptime,
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -2534,7 +2376,6 @@ impl NatsNsedWorker {
             signing_schemes: self.agent_config.signing_schemes.clone(),
             model_down,
             health,
-            simulated: self.simulated.then_some(true),
         };
         let subject = format!(
             "{}.agent.heartbeat.{}",
@@ -2881,7 +2722,6 @@ impl Clone for NatsNsedWorker {
             response_buffer: self.response_buffer.clone(),
             paused: self.paused.clone(),
             model_down_until_ms: self.model_down_until_ms.clone(),
-            simulated: self.simulated,
             model_down_strikes: self.model_down_strikes.clone(),
             model_down_detector: self.model_down_detector.clone(),
             model_availability: self.model_availability.clone(),
@@ -2926,10 +2766,7 @@ async fn run_stage_pipeline(
     stage: crate::middleware::MiddlewareStage,
     content: serde_json::Value,
     metadata: serde_json::Value,
-) -> Result<(
-    serde_json::Value,
-    std::collections::HashMap<String, serde_json::Value>,
-)> {
+) -> Result<serde_json::Value> {
     let mut ctx = crate::middleware::MiddlewareContext {
         content,
         action: action.to_string(),
@@ -2944,77 +2781,8 @@ async fn run_stage_pipeline(
         crate::middleware::pipeline::PipelineResult::Blocked {
             category, reason, ..
         } => Err(anyhow::Error::new(MiddlewareBlocked { category, reason })),
-        // `hook_state` travels with the content: a middleware writes there what does
-        // not belong in the answer itself — where the consensus can be fetched, for
-        // one — and returning only the content leaves the caller holding a result
-        // whose location the pipeline had already worked out and discarded.
-        _ => Ok((ctx.content, ctx.hook_state)),
+        _ => Ok(ctx.content),
     }
-}
-
-/// Build the audit-trail hook a configured `signing_key` names, if any.
-///
-/// Safe to install from configuration: it records a signed copy on the audit
-/// subject and never alters the payload a receiver parses.
-#[cfg(feature = "audit")]
-fn audit_hook_from(signing_key: Option<&str>, agent_id: &str) -> Option<Arc<dyn WorkerHook>> {
-    let signer = crate::crypto::signer_from_config_ref(signing_key?)?;
-    Some(Arc::new(crate::crypto::AuditTrailHook::new(
-        signer,
-        agent_id.to_string(),
-    )))
-}
-
-/// Without the signing machinery a configured key names no hook.
-#[cfg(not(feature = "audit"))]
-fn audit_hook_from(_signing_key: Option<&str>, _agent_id: &str) -> Option<Arc<dyn WorkerHook>> {
-    None
-}
-
-/// Build the signing hook a configured `signing_key` names, if any.
-///
-/// **Opt-in.** This is not installed from config, because [`crate::crypto::SigningHook`]
-/// replaces a proposal payload with an `AuditEnvelope` and the receiving side parses
-/// that subject straight into a `Proposal` — switching signing on by configuration
-/// would drop every proposal the agent sends. Pass the result to
-/// [`NatsNsedWorker::with_hook`] once something on the far side unwraps an envelope.
-///
-/// ```ignore
-/// if let Some(hook) = signing_hook_from(cfg.signing_key.as_deref(), &agent_id) {
-///     worker = worker.with_hook(hook);
-/// }
-/// ```
-#[cfg(feature = "audit")]
-pub fn signing_hook_from(signing_key: Option<&str>, agent_id: &str) -> Option<Arc<dyn WorkerHook>> {
-    let signer = crate::crypto::signer_from_config_ref(signing_key?)?;
-    Some(Arc::new(crate::crypto::SigningHook::with_signer(
-        signer,
-        agent_id.to_string(),
-    )))
-}
-
-/// Without the signing machinery a configured key names no hook.
-#[cfg(not(feature = "audit"))]
-pub fn signing_hook_from(
-    _signing_key: Option<&str>,
-    _agent_id: &str,
-) -> Option<Arc<dyn WorkerHook>> {
-    None
-}
-
-/// Derive the public half of a configured signing-key reference, hex-encoded.
-///
-/// `None` when no key is configured, or when the reference does not resolve to a
-/// usable seed — an agent then reports no key rather than a stale or invented one.
-#[cfg(feature = "audit")]
-fn signing_pubkey_from(signing_key: Option<&str>) -> Option<String> {
-    crate::crypto::signer_from_config_ref(signing_key?).map(|s| hex::encode(s.public_key_bytes()))
-}
-
-/// Without the signing machinery there is no key to derive one from.
-#[cfg(not(feature = "audit"))]
-fn signing_pubkey_from(_signing_key: Option<&str>) -> Option<String> {
-    None
 }
 
 /// Adapts the `provider_response` middleware into a [`SubmissionValidator`] the
@@ -3396,21 +3164,6 @@ fn availability_probe_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
     last_ms == 0 || now_ms.saturating_sub(last_ms) >= interval_ms
 }
 
-/// Adds `reason` to a failure payload and, when a usage limit's reset time
-/// is known, `resets`. A model the agent found unavailable gives
-/// `limit_reached` or `model_unavailable`; any other failure is classified
-/// from its text.
-fn add_failure_reason(payload: &mut serde_json::Value, err: &anyhow::Error, err_str: &str) {
-    let unavailable = err.downcast_ref::<crate::agents::limits::Unavailable>();
-    payload["reason"] = match unavailable {
-        Some(u) => u.reason().into(),
-        None => classify_abstention_reason(err_str).into(),
-    };
-    if let Some(at) = unavailable.and_then(|u| u.resets()) {
-        payload["resets"] = at.into();
-    }
-}
-
 fn classify_abstention_reason(err: &str) -> String {
     let lower = err.to_lowercase();
     if lower.contains("failed to parse structured output") || lower.contains("missing field") {
@@ -3434,20 +3187,6 @@ fn classify_abstention_reason(err: &str) -> String {
 /// with a `.failed` tail. Pure-format so the exact wire shape is
 /// pinned by unit test and the orchestrator can derive matching
 /// `filter_subjects` from the same constants.
-/// Subject for an explicit task SKIP — same hierarchy as `.failed`, so a
-/// `filter_subjects=[verdict, verdict.failed, verdict.skipped]` consumer
-/// distinguishes work, failure and deliberate abstention without payload
-/// snooping.
-fn skipped_result_subject(
-    prefix: &str,
-    session_id: &str,
-    round: u32,
-    agent_id: &str,
-    action: &str,
-) -> String {
-    format!("{prefix}.{session_id}.result.{round}.{agent_id}.{action}.skipped")
-}
-
 fn failed_result_subject(
     prefix: &str,
     session_id: &str,
@@ -3476,7 +3215,6 @@ fn should_publish_failure_marker(action: &str, is_payment_error: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
     use crate::middleware::pipeline::MiddlewarePipeline;
     use crate::middleware::{
@@ -3573,7 +3311,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out.0, serde_json::json!("changed"));
+        assert_eq!(out, serde_json::json!("changed"));
     }
 
     #[tokio::test]
@@ -3608,7 +3346,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let out = out.0;
         assert_eq!(out["agent"], "AgentA");
         assert_eq!(out["job"], "sess9");
         assert_eq!(out["round"], 3);
@@ -3691,14 +3428,6 @@ mod tests {
             v.validate("ok").await,
             None,
             "a passing pipeline accepts the submission (None)"
-        );
-    }
-
-    #[test]
-    fn skipped_subject_mirrors_the_failed_hierarchy() {
-        assert_eq!(
-            super::skipped_result_subject("nsed", "sess-abc", 3, "Condenser", "evaluate"),
-            "nsed.sess-abc.result.3.Condenser.evaluate.skipped"
         );
     }
 
@@ -4124,7 +3853,6 @@ mod tests {
             comment: "Fixed wording".into(),
             timestamp: "2026-03-04T00:00:00Z".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, true, vec![annotation]);
 
@@ -4167,7 +3895,6 @@ mod tests {
             comment: "Adjusted scores".into(),
             timestamp: "2026-03-04T00:00:00Z".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, true, vec![annotation]);
 
@@ -4209,7 +3936,6 @@ mod tests {
             comment: "Reviewed".into(),
             timestamp: "2026-03-04T00:00:00Z".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, false, vec![annotation]);
 
@@ -4878,7 +4604,6 @@ mod tests {
             comment: "Fixed".into(),
             timestamp: "t".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, true, vec![annotation]);
 
@@ -5426,7 +5151,6 @@ mod tests {
             comment: "Reviewed".into(),
             timestamp: "t".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, false, vec![annotation]);
 
@@ -5452,21 +5176,18 @@ mod tests {
                 comment: "First comment".into(),
                 timestamp: "t1".into(),
                 original_content_hash: None,
-                signatures: Vec::new(),
             },
             OperatorAnnotation {
                 annotation_type: AnnotationType::Edit,
                 comment: "Edited".into(),
                 timestamp: "t2".into(),
                 original_content_hash: Some("hash123".into()),
-                signatures: Vec::new(),
             },
             OperatorAnnotation {
                 annotation_type: AnnotationType::Comment,
                 comment: "Final LGTM".into(),
                 timestamp: "t3".into(),
                 original_content_hash: None,
-                signatures: Vec::new(),
             },
         ];
         let entry = make_entry(payload, true, annotations);
@@ -5515,7 +5236,6 @@ mod tests {
             comment: "test".into(),
             timestamp: "t".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, true, vec![annotation]);
 
@@ -5537,167 +5257,73 @@ mod tests {
     // Payment error detection logic (pure string matching)
     // ===================================================================
 
-    /// Classify exactly as `handle_message` does — by the typed variant.
-    ///
-    /// The previous helper duplicated a substring match on the rendered error
-    /// and fed it strings the typed path cannot produce: `PaymentRequired`
-    /// renders as the lowercase phrase "payment required", carries no body and
-    /// no "402", so every one of those assertions passed against a function
-    /// production had stopped resembling.
-    fn is_payment_error(e: &anyhow::Error) -> bool {
-        matches!(
-            e.downcast_ref::<crate::llms::LlmError>(),
-            Some(crate::llms::LlmError::PaymentRequired { .. })
-        )
+    /// Extracts the payment error detection logic into a testable form.
+    /// This mirrors the inline logic at lines ~1157-1170 of handle_message.
+    fn is_payment_error(err_str: &str) -> bool {
+        err_str.contains("402 Payment Required")
+            || err_str.contains("insufficient_quota")
+            || err_str.contains("billing")
     }
 
-    fn should_suppress_error_event(e: &anyhow::Error, propagate_payment_error: bool) -> bool {
-        is_payment_error(e) && !propagate_payment_error
-    }
-
-    /// The provider's explanation must survive to the operator surfaces. A 400
-    /// carries its reason in the response body, which `Display` withholds and
-    /// no `source` exposes — so the chain alone renders "bad request (status
-    /// 400)" and an operator debugging a dead agent sees a status code where
-    /// the provider sent a sentence.
-    #[test]
-    fn a_bad_request_reports_the_providers_reason_not_just_its_status() {
-        let body = r#"{"error":{"message":"Multiple tools are supported only when they are all search tools."}}"#;
-        let e = anyhow::Error::new(crate::llms::LlmError::BadRequest {
-            status: 400,
-            body: body.to_string(),
-        });
-
-        let chain_only = format!("{e:#}");
-        assert!(
-            !chain_only.contains("search tools"),
-            "the chain cannot reach the body — that is the bug"
-        );
-
-        let reported = match e
-            .downcast_ref::<crate::llms::LlmError>()
-            .and_then(crate::llms::LlmError::detail)
-        {
-            Some(detail) => format!("{e:#}: {detail}"),
-            None => chain_only,
-        };
-        assert!(reported.contains("bad request (status 400)"));
-        assert!(
-            reported.contains("Multiple tools are supported"),
-            "got {reported}"
-        );
+    fn should_suppress_error_event(err_str: &str, propagate_payment_error: bool) -> bool {
+        is_payment_error(err_str) && !propagate_payment_error
     }
 
     #[test]
-    fn a_payment_required_is_recognised_from_the_typed_error() {
-        let e = anyhow::Error::new(crate::llms::LlmError::PaymentRequired { status: 402 });
-        assert!(is_payment_error(&e));
-        // And the rendered string it produces contains none of the substrings
-        // the old matcher looked for — which is why it never fired.
-        let rendered = format!("{e:#}");
-        assert!(!rendered.contains("402"));
-        assert!(!rendered.contains("insufficient_quota"));
-        assert!(!rendered.contains("billing"));
+    fn test_payment_error_402() {
+        assert!(is_payment_error("HTTP error: 402 Payment Required"));
+        assert!(is_payment_error("402 Payment Required: no credits"));
     }
 
     #[test]
-    fn other_provider_failures_are_not_payment_errors() {
-        for e in [
-            anyhow::Error::new(crate::llms::LlmError::ServerError { status: 500 }),
-            anyhow::Error::new(crate::llms::LlmError::BadRequest {
-                status: 400,
-                body: "billing information required".to_string(),
-            }),
-            anyhow::anyhow!("Connection timeout"),
-        ] {
-            assert!(
-                !is_payment_error(&e),
-                "only a PaymentRequired pauses the agent, got {e:#}"
-            );
-        }
+    fn test_payment_error_insufficient_quota() {
+        assert!(is_payment_error("OpenAI error: insufficient_quota"));
+        assert!(is_payment_error("insufficient_quota for this model"));
     }
 
     #[test]
-    fn suppression_follows_the_agent_s_propagate_setting() {
-        let e = anyhow::Error::new(crate::llms::LlmError::PaymentRequired { status: 402 });
-        assert!(should_suppress_error_event(&e, false));
-        assert!(!should_suppress_error_event(&e, true));
+    fn test_payment_error_billing() {
+        assert!(is_payment_error("Your billing account has been suspended"));
+        assert!(is_payment_error("billing information required"));
+    }
 
-        let other = anyhow::Error::new(crate::llms::LlmError::ServerError { status: 500 });
-        assert!(!should_suppress_error_event(&other, false));
-        assert!(!should_suppress_error_event(&other, true));
+    #[test]
+    fn test_non_payment_errors_not_detected() {
+        assert!(!is_payment_error("500 Internal Server Error"));
+        assert!(!is_payment_error("Connection timeout"));
+        assert!(!is_payment_error("rate limit exceeded"));
+        assert!(!is_payment_error("model not found"));
+        assert!(!is_payment_error(""));
+    }
+
+    #[test]
+    fn test_suppress_error_when_payment_and_not_propagate() {
+        // propagate_payment_error = false → should suppress
+        assert!(should_suppress_error_event("402 Payment Required", false));
+        assert!(should_suppress_error_event("insufficient_quota", false));
+        assert!(should_suppress_error_event("billing issue", false));
+    }
+
+    #[test]
+    fn test_no_suppress_when_payment_and_propagate() {
+        // propagate_payment_error = true → should NOT suppress
+        assert!(!should_suppress_error_event("402 Payment Required", true));
+        assert!(!should_suppress_error_event("insufficient_quota", true));
+    }
+
+    #[test]
+    fn test_no_suppress_when_not_payment_error() {
+        // Non-payment errors → never suppress regardless of propagate flag
+        assert!(!should_suppress_error_event(
+            "500 Internal Server Error",
+            false
+        ));
+        assert!(!should_suppress_error_event("Connection refused", true));
     }
 
     // ===================================================================
     // Heartbeat status determination (pure logic)
     // ===================================================================
-
-    /// A configured key installs the hook that records the trail — the safe one,
-    /// which copies rather than rewrites. An unresolvable reference installs
-    /// nothing rather than falling back to a generated identity.
-    #[test]
-    fn a_configured_signing_key_installs_the_audit_hook() {
-        let seed_hex = "44".repeat(32);
-        unsafe { std::env::set_var("SDK_TEST_AUDIT_SEED", &seed_hex) };
-
-        assert!(
-            super::audit_hook_from(Some("${SDK_TEST_AUDIT_SEED}"), "agent-a").is_some(),
-            "a resolvable key records a trail"
-        );
-        assert!(super::audit_hook_from(None, "agent-a").is_none());
-        assert!(
-            super::audit_hook_from(Some("${SDK_TEST_AUDIT_SEED_ABSENT}"), "agent-a").is_none(),
-            "an unresolvable reference installs nothing"
-        );
-    }
-
-    /// A configured key must actually sign. Announcing a derived identity while
-    /// leaving the payloads unsigned is the worse failure of the two: a reader sees
-    /// a key and reasonably infers something stands behind it.
-    #[test]
-    fn a_configured_signing_key_installs_the_hook_that_uses_it() {
-        let seed_hex = "33".repeat(32);
-        unsafe { std::env::set_var("SDK_TEST_HOOK_SEED", &seed_hex) };
-
-        assert!(
-            super::signing_hook_from(Some("${SDK_TEST_HOOK_SEED}"), "agent-a").is_some(),
-            "a resolvable key installs a signing hook"
-        );
-        assert!(
-            super::signing_hook_from(None, "agent-a").is_none(),
-            "no key configured installs nothing"
-        );
-        assert!(
-            super::signing_hook_from(Some("${SDK_TEST_HOOK_SEED_ABSENT}"), "agent-a").is_none(),
-            "an unresolvable reference installs nothing rather than a random identity"
-        );
-    }
-
-    /// The key a heartbeat announces is derived from the configured reference, so
-    /// what peers see follows the key that actually signs. An agent with no usable
-    /// reference announces nothing rather than an identity nobody can check.
-    #[test]
-    #[cfg(feature = "audit")]
-    fn the_announced_key_is_derived_from_the_configured_reference() {
-        let seed_hex = "22".repeat(32);
-        unsafe { std::env::set_var("SDK_TEST_HB_SEED", &seed_hex) };
-
-        let announced = super::signing_pubkey_from(Some("${SDK_TEST_HB_SEED}"))
-            .expect("a resolvable reference yields a key");
-        let expected = crate::crypto::AgentKeyPair::from_config_ref(&seed_hex)
-            .unwrap()
-            .public_key_hex();
-        assert_eq!(announced, expected, "announced key follows the seed");
-
-        assert!(
-            super::signing_pubkey_from(None).is_none(),
-            "no key configured"
-        );
-        assert!(
-            super::signing_pubkey_from(Some("${SDK_TEST_HB_SEED_ABSENT}")).is_none(),
-            "an unresolvable reference announces nothing"
-        );
-    }
 
     #[test]
     fn test_heartbeat_status_idle_when_no_active_jobs() {
@@ -7505,7 +7131,6 @@ mod tests {
             comment: "test".into(),
             timestamp: "t".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let entry = make_entry(payload, true, vec![annotation]);
 
@@ -7766,7 +7391,6 @@ mod tests {
             comment: "edit".into(),
             timestamp: "t".into(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
 
         let result = buf
@@ -8157,32 +7781,6 @@ mod tests {
             assert!(escalated_cooldown_ms(s) <= escalated_cooldown_ms(s + 1));
             assert!(escalated_cooldown_ms(s) <= 1_800_000);
         }
-    }
-
-    #[test]
-    fn a_failure_payload_carries_why_the_model_was_unavailable() {
-        use crate::agents::limits::Unavailable;
-        let reason = |err: anyhow::Error| {
-            let mut payload = serde_json::json!({ "error": format!("{err:#}") });
-            add_failure_reason(&mut payload, &err, &format!("{err:#}"));
-            payload
-        };
-        let limited = anyhow::anyhow!("process exited with code 1")
-            .context("gave up after 0 retries")
-            .context(Unavailable::LimitReached {
-                resets: Some("7am (Europe/Madrid)".into()),
-            });
-        let payload = reason(limited);
-        assert_eq!(payload["reason"], "limit_reached");
-        assert_eq!(payload["resets"], "7am (Europe/Madrid)");
-
-        let down = reason(anyhow::anyhow!("overloaded").context(Unavailable::NotAnswering));
-        assert_eq!(down["reason"], "model_unavailable");
-        assert!(down.get("resets").is_none());
-
-        let other = reason(anyhow::anyhow!("request timed out"));
-        assert_eq!(other["reason"], "timeout");
-        assert!(other.get("resets").is_none());
     }
 
     #[test]

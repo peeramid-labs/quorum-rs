@@ -1,7 +1,7 @@
 ---
 title: Register a provider
 order: 8
-tagline: Teach quorum serve a new provider.type via a ProviderFactory that lists its models and builds agents — no fork required.
+tagline: Teach quorum serve a new provider.type via a ProviderFactory — no fork required.
 ---
 # Register a provider
 
@@ -87,76 +87,6 @@ let mut child = cli_base::spawn_child(
 )?;
 // drive child.stdin/stdout however your CLI's protocol works.
 ```
-
-### List the models your provider offers
-
-`ProviderFactory::models` returns the models the provider offers, one `ModelOffer` each: the model name sent in requests, plus the context window, prices, retirement date, region and availability your provider knows (`None` for the ones it does not). Without an override it lists the entries of the provider's `models:` block with `Availability::Unknown`. A CLI that fronts several models lists them all:
-
-```rust
-use quorum_rs::providers::{Availability, ModelOffer};
-
-#[async_trait::async_trait]
-impl ProviderFactory for CodexFactory {
-    // provider_type, requires_api_key and build_agent as above
-
-    async fn models(&self, _provider: &ProviderEntry) -> anyhow::Result<Vec<ModelOffer>> {
-        Ok(["codex-mini", "codex-max"]
-            .into_iter()
-            .map(|id| ModelOffer {
-                id: id.to_string(),
-                availability: Availability::Available,
-                ..Default::default()
-            })
-            .collect())
-    }
-}
-```
-
-The `#[async_trait::async_trait]` attribute is needed only on an impl that overrides `models`.
-
-### Give `quorum smoke` a model to call
-
-`quorum smoke` runs a chat and a tool-calling check against the model itself before it runs the agent. It gets that model from `ProviderFactory::direct_model`. The default returns `None`, and smoke skips those two checks, which fits a subprocess provider. An HTTP provider returns its `AiModel`:
-
-```rust
-fn direct_model(
-    &self,
-    _agent_config: &AgentConfig,
-    provider: &ProviderEntry,
-) -> Option<Box<dyn AiModel>> {
-    Some(Box::new(OpenAICompatibleModel::new(
-        provider.base_url.clone(),
-        provider.api_key.clone(),
-        provider.engine.clone(),
-    )))
-}
-```
-
-### Recognise your provider's usage limits and outages
-
-Return a `LimitSignal` from `ProviderFactory::limit_signal` for an error that reports a usage limit, an overloaded provider or an outage. The registry then runs that phase again under the agent's `limits:` policy and, when the retries run out, fails it with an `Unavailable` notice the worker reports as `limit_reached` or `model_unavailable`. Without an override, every error reaches the worker as your agent returned it.
-
-```rust
-use std::time::Duration;
-use quorum_rs::agents::limits::{LimitKind, LimitSignal};
-
-impl ProviderFactory for CodexFactory {
-    // provider_type and build_agent as above
-
-    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal> {
-        let text = format!("{error:#}");
-        if text.contains("plan limit reached") {
-            return Some(LimitSignal::new(LimitKind::UsageLimit).with_resets("in 2 hours"));
-        }
-        if text.contains("status 429") {
-            return Some(LimitSignal::new(LimitKind::Overloaded).with_retry_after(Duration::from_secs(20)));
-        }
-        None
-    }
-}
-```
-
-Your agent returns the error and keeps no retry loop of its own.
 
 ## 3. Register it and serve
 

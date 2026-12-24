@@ -94,16 +94,14 @@ mod tests {
             policies: HashMap::from([(
                 "p".into(),
                 PolicyConfig {
-                    council: crate::scheduling::PolicyCouncil {
-                        agents: Some(vec!["a".into(), "b".into()]),
-                        ..Default::default()
-                    },
-                    defaults: crate::scheduling::JobDefaults {
-                        max_rounds: 2,
-                        effort: 0.85,
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                    agents: Some(vec!["a".into(), "b".into()]),
+                    roles: None,
+                    max_rounds: 2,
+                    effort: 0.85,
+                    sla: None,
+                    capabilities: None,
+                    tags: None,
+                    mode: Default::default(),
                 },
             )]),
             orchestrators: orch_map,

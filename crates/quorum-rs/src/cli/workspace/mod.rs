@@ -8,16 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
 
-pub use crate::scheduling::{ContextRef, JobDefaults, PolicyListing, PolicyMode, PolicySla};
-
-/// The council part of an `nsed.yaml` policy, whose roles name context files.
-pub type PolicyCouncil = crate::scheduling::PolicyCouncil<Vec<ContextRef>>;
-
-/// A policy as `nsed.yaml` writes it: each role names its context files.
-/// [`PolicyConfig::resolve`] turns it into the wire policy.
-pub type PolicyConfig = crate::scheduling::PolicyConfig<Vec<ContextRef>>;
-/// A role as `nsed.yaml` writes it, with its context given as files.
-pub type RoleConfig = crate::scheduling::RoleConfig<Vec<ContextRef>>;
+// Re-export shared SLA type from SDK — single source of truth.
+pub use crate::scheduling::PolicySla;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
@@ -31,7 +23,7 @@ pub struct WorkspaceConfig {
     pub shared: Option<Vec<ContextRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_room: Option<String>,
-    /// Agent fleet configuration reference (for `quorum serve`).
+    /// Agent fleet configuration reference (for `nsed serve`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<AgentsConfig>,
 }
@@ -156,6 +148,115 @@ impl QuorumConfig {
     }
 }
 
+/// Execution mode for a policy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyMode {
+    Passthrough,
+    Moderator,
+    #[default]
+    Deliberation,
+}
+
+/// Content-addressable deliberation policy.
+/// Defines SLA, rounds, convergence, roles/agents, capabilities, and discovery tags.
+/// `policy_id = sha256(canonical JSON)` — same config produces the same hash.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PolicyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<RoleConfig>>,
+    #[serde(default = "default_rounds", alias = "rounds")]
+    pub max_rounds: u32,
+    #[serde(alias = "convergence_threshold", default = "default_effort")]
+    pub effort: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sla: Option<PolicySla>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// Execution mode — controls which orchestration path handles this policy.
+    #[serde(default, skip_serializing_if = "is_deliberation")]
+    pub mode: PolicyMode,
+}
+
+fn is_deliberation(mode: &PolicyMode) -> bool {
+    *mode == PolicyMode::Deliberation
+}
+
+impl PolicyConfig {
+    /// Compute the content-addressable policy ID (SHA-256 hash of canonical JSON).
+    ///
+    /// Strips CLI-only fields (e.g. `context` on roles) to match the
+    /// orchestrator's `PolicyConfig` serialization.
+    pub fn policy_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        /// Minimal role struct matching orchestrator's `PolicyRole` serialization.
+        #[derive(serde::Serialize)]
+        struct HashableRole {
+            role: String,
+            count: u8,
+            capabilities: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pinned_agents: Option<Vec<String>>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            moderator: bool,
+        }
+
+        // Mirror the orchestrator's PolicyConfig serialization so both sides
+        // canonicalize on the same JSON and compute identical content hashes.
+        // The field name here MUST match the server-side field (`max_rounds`)
+        // — renaming it to `rounds` would produce different policy_ids for
+        // the same logical policy, breaking hash-based lookup.
+        #[derive(serde::Serialize)]
+        struct HashablePolicy {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            agents: Option<Vec<String>>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            roles: Option<Vec<HashableRole>>,
+            max_rounds: u32,
+            effort: f32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sla: Option<PolicySla>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            capabilities: Option<Vec<String>>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            tags: Option<Vec<String>>,
+            #[serde(default, skip_serializing_if = "is_deliberation")]
+            mode: PolicyMode,
+        }
+
+        let hashable = HashablePolicy {
+            agents: self.agents.clone(),
+            roles: self.roles.as_ref().map(|roles| {
+                roles
+                    .iter()
+                    .map(|r| HashableRole {
+                        role: r.role.clone(),
+                        count: r.count,
+                        capabilities: r.capabilities.clone(),
+                        pinned_agents: r.pinned_agents.clone(),
+                        moderator: r.moderator,
+                    })
+                    .collect()
+            }),
+            max_rounds: self.max_rounds,
+            effort: self.effort,
+            sla: self.sla.clone(),
+            capabilities: self.capabilities.clone(),
+            tags: self.tags.clone(),
+            mode: self.mode,
+        };
+
+        let canonical = serde_json::to_string(&hashable).expect("PolicyConfig must serialize");
+        let hash = Sha256::digest(canonical.as_bytes());
+        format!("{hash:x}")
+    }
+}
+
 /// Client-owned room — references a policy and optionally pins an orchestrator.
 /// History is a property of the room (client-side), not the orchestrator.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -183,8 +284,7 @@ pub struct OrchestratorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nats_url: Option<String>,
     /// Path to orchestrator settings YAML (relative to nsed.yaml parent).
-    /// Only the retired `nsed serve` acted on it (as an embedded orchestrator);
-    /// `quorum serve` ignores it.
+    /// If present, `nsed serve` starts this orchestrator as a subprocess.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_file: Option<String>,
 }
@@ -196,6 +296,42 @@ pub enum OrchestratorMode {
     Embedded,
     /// Orchestrator running elsewhere, agents register via JWT
     Remote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RoleConfig {
+    pub role: String,
+    #[serde(default = "default_role_count")]
+    pub count: u8,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub context: Option<Vec<ContextRef>>,
+    /// Pre-assigned agent IDs for this role. Must be ≤ `count`.
+    /// Remaining slots are filled at runtime by capability matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agents: Option<Vec<String>>,
+    /// If true, this role receives moderator-routed traffic.
+    /// At most one role per policy may set this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moderator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ContextRef {
+    pub name: String,
+    pub path: String,
+}
+
+fn default_rounds() -> u32 {
+    3
+}
+
+fn default_effort() -> f32 {
+    0.6
+}
+
+fn default_role_count() -> u8 {
+    1
 }
 
 #[derive(Debug, Error)]
@@ -258,25 +394,6 @@ pub enum ConfigError {
         pinned: usize,
         count: u8,
     },
-
-    #[error("policy '{policy}', role '{role}': min ({min}) is greater than count ({count})")]
-    RoleMinAboveCount {
-        policy: String,
-        role: String,
-        min: u8,
-        count: u8,
-    },
-
-    #[error("policy '{policy}', role '{role}': cannot read context file '{path}': {source}")]
-    RoleContext {
-        policy: String,
-        role: String,
-        path: String,
-        source: std::io::Error,
-    },
-
-    #[error("policy '{policy}': {reason}")]
-    InvalidPolicy { policy: String, reason: String },
 
     #[error("policy '{policy}', role '{role}': duplicate pinned agent '{agent}'")]
     DuplicatePinnedAgent {
@@ -586,7 +703,7 @@ impl WorkspaceConfig {
     }
 
     fn validate_policy(name: &str, policy: &PolicyConfig) -> Result<(), ConfigError> {
-        match (&policy.council.agents, &policy.council.roles) {
+        match (&policy.agents, &policy.roles) {
             (Some(_), Some(_)) => {
                 return Err(ConfigError::AgentsAndRolesExclusive {
                     policy: name.to_string(),
@@ -598,12 +715,12 @@ impl WorkspaceConfig {
                 });
             }
             (Some(agents), None) => {
-                if policy.council.mode == PolicyMode::Moderator {
+                if policy.mode == PolicyMode::Moderator {
                     return Err(ConfigError::ModeratorRequiresRoles {
                         policy: name.to_string(),
                     });
                 }
-                let min_agents = match policy.council.mode {
+                let min_agents = match policy.mode {
                     PolicyMode::Deliberation => 2,
                     PolicyMode::Passthrough | PolicyMode::Moderator => 1,
                 };
@@ -612,7 +729,7 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                         count: agents.len(),
                         min: min_agents,
-                        mode: policy_mode_name(&policy.council.mode),
+                        mode: policy_mode_name(&policy.mode),
                     });
                 }
                 if agents.len() > 255 {
@@ -657,16 +774,6 @@ impl WorkspaceConfig {
                             }
                         })?;
                     }
-                    if let Some(min) = role.min
-                        && min > role.count
-                    {
-                        return Err(ConfigError::RoleMinAboveCount {
-                            policy: name.to_string(),
-                            role: role.role.clone(),
-                            min,
-                            count: role.count,
-                        });
-                    }
                     if let Some(ref pinned) = role.pinned_agents {
                         if pinned.len() > role.count as usize {
                             return Err(ConfigError::TooManyPinnedAgents {
@@ -697,13 +804,13 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                     });
                 }
-                if policy.council.mode == PolicyMode::Moderator && moderator_count == 0 {
+                if policy.mode == PolicyMode::Moderator && moderator_count == 0 {
                     return Err(ConfigError::ModeratorRoleMissing {
                         policy: name.to_string(),
                     });
                 }
 
-                let min_total: u32 = match policy.council.mode {
+                let min_total: u32 = match policy.mode {
                     PolicyMode::Deliberation => 2,
                     PolicyMode::Passthrough | PolicyMode::Moderator => 1,
                 };
@@ -712,19 +819,19 @@ impl WorkspaceConfig {
                         policy: name.to_string(),
                         count: total_count,
                         min: min_total,
-                        mode: policy_mode_name(&policy.council.mode),
+                        mode: policy_mode_name(&policy.mode),
                     });
                 }
             }
         }
 
-        if policy.defaults.max_rounds == 0 {
+        if policy.max_rounds == 0 {
             return Err(ConfigError::ZeroRounds {
                 policy: name.to_string(),
             });
         }
 
-        if let Some(caps) = &policy.council.capabilities {
+        if let Some(caps) = &policy.capabilities {
             for tag in caps {
                 validate_capability_tag(tag).map_err(|reason| {
                     ConfigError::InvalidPolicyCapability {
@@ -736,7 +843,7 @@ impl WorkspaceConfig {
             }
         }
 
-        if let Some(tags) = &policy.listing.tags {
+        if let Some(tags) = &policy.tags {
             for tag in tags {
                 validate_capability_tag(tag).map_err(|reason| ConfigError::InvalidPolicyTag {
                     policy: name.to_string(),
@@ -746,14 +853,14 @@ impl WorkspaceConfig {
             }
         }
 
-        if !(0.0..=1.0).contains(&policy.defaults.effort) {
+        if !(0.0..=1.0).contains(&policy.effort) {
             return Err(ConfigError::InvalidConvergence {
                 policy: name.to_string(),
-                value: policy.defaults.effort,
+                value: policy.effort,
             });
         }
 
-        if let Some(sla) = &policy.defaults.sla
+        if let Some(sla) = &policy.sla
             && sla.job_timeout_secs == 0
         {
             return Err(ConfigError::ZeroTimeout {
@@ -763,83 +870,4 @@ impl WorkspaceConfig {
 
         Ok(())
     }
-}
-
-impl PolicyConfig {
-    /// The wire policy: each role's context files, read relative to
-    /// `base_dir`, become its context text, one `## <name>` section per file.
-    /// The result passes [`crate::scheduling::PolicyConfig::validate`].
-    pub fn resolve(
-        &self,
-        name: &str,
-        base_dir: &Path,
-    ) -> Result<crate::scheduling::PolicyConfig, ConfigError> {
-        let Self {
-            council,
-            defaults,
-            listing,
-        } = self.clone();
-        let roles = council
-            .roles
-            .map(|roles| {
-                roles
-                    .into_iter()
-                    .map(|role| resolve_role(name, role, base_dir))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        let wire = crate::scheduling::PolicyConfig {
-            council: crate::scheduling::PolicyCouncil {
-                agents: council.agents,
-                roles,
-                capabilities: council.capabilities,
-                mode: council.mode,
-            },
-            defaults,
-            listing,
-        };
-        wire.validate()
-            .map_err(|reason| ConfigError::InvalidPolicy {
-                policy: name.to_string(),
-                reason,
-            })?;
-        Ok(wire)
-    }
-}
-
-fn resolve_role(
-    policy: &str,
-    role: RoleConfig,
-    base_dir: &Path,
-) -> Result<crate::scheduling::RoleConfig, ConfigError> {
-    let RoleConfig {
-        role,
-        count,
-        min,
-        capabilities,
-        pinned_agents,
-        moderator,
-        context,
-    } = role;
-    let mut sections = Vec::new();
-    for file in context.unwrap_or_default() {
-        let text = std::fs::read_to_string(base_dir.join(&file.path)).map_err(|source| {
-            ConfigError::RoleContext {
-                policy: policy.to_string(),
-                role: role.clone(),
-                path: file.path.clone(),
-                source,
-            }
-        })?;
-        sections.push(format!("## {}\n\n{text}", file.name));
-    }
-    Ok(crate::scheduling::RoleConfig {
-        context: (!sections.is_empty()).then(|| sections.join("\n\n")),
-        role,
-        count,
-        min,
-        capabilities,
-        pinned_agents,
-        moderator,
-    })
 }

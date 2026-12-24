@@ -74,72 +74,6 @@ fn should_auto_compact(
     pct >= 90.0
 }
 
-/// Property schema for one item of `submit_batch_evaluation`.
-///
-/// Lifted out of the call site so the advertised shape can be asserted: the
-/// object closes with `additionalProperties: false`, so an axis missing here
-/// is one an evaluator is forbidden to send, however well the prompt
-/// describes it.
-fn eval_item_properties_schema() -> serde_json::Value {
-    json!({
-        "agent_id": { "type": "string" },
-        "endorsement_weight": { "type": "number" },
-        "justification": { "type": "string" },
-        "is_final_solution": { "type": "boolean" },
-        "stance": {
-            "type": ["string", "null"],
-            "enum": ["strong_agree", "agree", "neutral", "disagree", "strong_disagree", null]
-        },
-        "claim_assessments": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "claim_id": {
-                        "type": ["string", "null"],
-                        "description": "Stable 6-char hex id for cross-round tracking. Echo back the id of a claim flagged in an earlier round; otherwise null."
-                    },
-                    "claim": {
-                        "type": "string",
-                        "description": "The claim, quoted VERBATIM from the proposal — an exact, character-for-character substring. Copy-paste the span; do NOT paraphrase, summarize, shorten or reword. Common quote wrappers (\"…\", > …, `…`) are tolerated and stripped, and the quote is replaced with the exact proposal substring so the client can locate it. A quote matching no span of the proposal cannot be highlighted and is dropped from claim convergence. WRONG (paraphrase): \"the sort is efficient\". RIGHT (verbatim): \"sorts in O(n log n) time\"."
-                    },
-                    "verdict": { "type": "string", "enum": ["verified", "contested", "unverified", "wrong"] },
-                    "reason": { "type": ["string", "null"] }
-                },
-                "required": ["claim_id", "claim", "verdict", "reason"],
-                "additionalProperties": false
-            }
-        },
-        "disagreements": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "claim_id": { "type": ["string", "null"] },
-                    "proposal_claims": { "type": "string" },
-                    "evaluator_position": { "type": "string" },
-                    "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
-                },
-                "required": ["claim_id", "proposal_claims", "evaluator_position", "confidence"],
-                "additionalProperties": false
-            }
-        },
-        "category_scores": {
-            "type": ["object", "null"],
-            "properties": {
-                "correctness": { "type": "number" },
-                "completeness": { "type": "number" },
-                "novelty": { "type": "number" },
-                "feasibility": { "type": "number" },
-                "evidence_quality": { "type": "number" },
-                "conciseness": { "type": "number" }
-            },
-            "required": ["correctness", "completeness", "novelty", "feasibility", "evidence_quality", "conciseness"],
-            "additionalProperties": false
-        }
-    })
-}
-
 /// Outcome of a `compact_history` call.
 pub struct CompactionResult {
     /// New message history with older tool calls folded into a
@@ -309,7 +243,6 @@ pub async fn compact_message_history(
         tools: None,
         tool_choice: None,
         presence_penalty: None,
-        service_tier: None,
     };
 
     let result = llm_client
@@ -482,7 +415,6 @@ pub async fn squeeze_scratchpad_if_full(
         tools: None,
         tool_choice: None,
         presence_penalty: None,
-        service_tier: None,
     };
     let result = llm_client
         .chat_completion(agent_config, request_config)
@@ -833,13 +765,6 @@ pub struct AgentResponse {
     pub request_body: Option<String>,
     pub history: Vec<ChatCompletionRequestMessage>,
     pub final_scratchpad: Option<String>,
-    /// Provider-reported cost and cache figures, summed over every LLM call
-    /// the ReAct loop made to produce this response.
-    pub provider_usage: crate::llms::ProviderUsage,
-    /// Which backend actually served the last call of this response, when the
-    /// provider reports one. Recorded so a completed deliberation can answer
-    /// where it ran, rather than only which endpoints it was allowed to use.
-    pub served_by: Option<String>,
 }
 
 /// Emit a [`DeliberationContextAssembled`](crate::telemetry::DeliberationContextAssembled)
@@ -883,7 +808,7 @@ pub(crate) struct BatchEvaluationItem {
     #[serde(default)]
     pub(crate) claim_assessments: Vec<ClaimAssessment>,
     #[serde(default)]
-    pub(crate) disagreements: Vec<DisagreementPoint>,
+    disagreements: Vec<DisagreementPoint>,
     #[serde(default)]
     category_scores: Option<CategoryScores>,
 }
@@ -1008,49 +933,6 @@ impl ProposerEvaluatorAgent {
     /// Clones extra_context_tools and sandbox_tools, then conditionally injects
     /// NSED protocol tools (read_proposal, read_critiques, read_own_proposal) and
     /// user-defined tools when their prerequisites (store, handler) are available.
-    /// Refuse to start when two of the agent's own tools answer to one name.
-    ///
-    /// A provider is entitled to reject a request that declares the same
-    /// function twice — Gemini answers 400 "Duplicate function declaration
-    /// found" and every round fails. Deduplicating here would mean choosing
-    /// which of two tools the operator meant, and the wrong choice is silent:
-    /// the agent would run, offer a name, and call something else behind it.
-    ///
-    /// Checked over what the agent carries itself. A room's user tools arrive
-    /// per task and cannot be seen from here.
-    pub fn validate_tool_names(&self) -> anyhow::Result<()> {
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for tool in self
-            .extra_context_tools
-            .iter()
-            .chain(self.sandbox_tools.iter())
-        {
-            *seen.entry(tool.name()).or_default() += 1;
-        }
-        if self.config.delegated_search.is_some() {
-            *seen
-                .entry(crate::tools::delegated_search::LOCAL_TOOL_NAME.to_string())
-                .or_default() += 1;
-        }
-
-        let mut clashing: Vec<String> = seen
-            .into_iter()
-            .filter(|(_, count)| *count > 1)
-            .map(|(name, count)| format!("{name} ({count} tools)"))
-            .collect();
-        if clashing.is_empty() {
-            return Ok(());
-        }
-        clashing.sort();
-        anyhow::bail!(
-            "agent {:?} declares {} more than once; a provider refuses a request that names \
-             one function twice, and which tool was meant cannot be guessed from here — give \
-             them distinct names, or drop `delegated_search` if another tool already serves it",
-            self.config.name,
-            clashing.join(", ")
-        )
-    }
-
     fn aggregate_tools(&self, context: &AgentContext) -> Vec<Box<dyn Tool>> {
         let mut all_tools: Vec<Box<dyn Tool>> = self
             .extra_context_tools
@@ -1062,19 +944,6 @@ impl ProposerEvaluatorAgent {
                 .iter()
                 .map(|t| dyn_clone::clone_box(t.as_ref())),
         );
-
-        // Web search, where the backend refuses to take its search tool
-        // alongside ours. The tool is ordinary here; calling it issues a
-        // separate, search-only completion. Without this the setting parses and
-        // does nothing, which reads as "search configured" while the agent has
-        // no way to search at all.
-        if let Some(provider_tool) = self.config.delegated_search.as_deref() {
-            all_tools.push(Box::new(crate::tools::DelegatedSearchTool::new(
-                dyn_clone::clone_box(self.llm.as_ref()),
-                &self.config,
-                provider_tool,
-            )));
-        }
 
         // Automatically inject Context Tools if store is available.
         //
@@ -1249,7 +1118,6 @@ impl ProposerEvaluatorAgent {
             tools: None,
             tool_choice: None,
             presence_penalty: self.config.presence_penalty,
-            service_tier: None,
         };
 
         let result = self
@@ -1285,8 +1153,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // Dynamic round + phase go in the user message; the system message is static
         // for prompt-cache reuse.
         let prompt = format!(
-            "{}{}{prompt}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
+            "{}{prompt}",
             self.prompt_set.get_turn_header(
                 context.round_number as usize,
                 context.total_rounds as usize,
@@ -1329,7 +1196,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 &*self.prompt_set,
                 context,
                 prompt,
-                None,
                 &all_tools,
                 submit_tool_schema,
                 "submit_proposal",
@@ -1391,11 +1257,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
             token_usage_stats: Some(TokenUsage {
                 input_tokens: agent_response.input_tokens.unwrap_or(0),
                 output_tokens: agent_response.output_tokens.unwrap_or(0),
-                reported_cost_usd: agent_response.provider_usage.cost_usd,
-                estimated_cost_usd: agent_response.provider_usage.estimated_cost_usd,
-                cached_tokens: agent_response.provider_usage.cached_tokens,
-                cache_write_tokens: agent_response.provider_usage.cache_write_tokens,
-                ..Default::default()
             }),
             // Propagate terminal signal ("max_iterations" partial
             // fallback, otherwise LLM-driven stop/tool_calls). Lets
@@ -1405,7 +1266,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 .finish_reason
                 .as_deref()
                 .map(normalize_finish_reason),
-            served_by: agent_response.served_by.clone(),
             ..Default::default()
         })
     }
@@ -1414,7 +1274,62 @@ impl NsedAgent for ProposerEvaluatorAgent {
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
         info!("🕵️ Agent is starting the batch proposal evaluation process.");
 
-        let eval_item_properties = eval_item_properties_schema();
+        let eval_item_properties = json!({
+            "agent_id": { "type": "string" },
+            "endorsement_weight": { "type": "number" },
+            "justification": { "type": "string" },
+            "is_final_solution": { "type": "boolean" },
+            "stance": {
+                "type": ["string", "null"],
+                "enum": ["strong_agree", "agree", "neutral", "disagree", "strong_disagree", null]
+            },
+            "claim_assessments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "claim_id": {
+                            "type": ["string", "null"],
+                            "description": "Stable 6-char hex id for cross-round tracking. Echo back the id of a claim flagged in an earlier round; otherwise null."
+                        },
+                        "claim": {
+                            "type": "string",
+                            "description": "The claim, quoted VERBATIM from the proposal — an exact, character-for-character substring. Copy-paste the span; do NOT paraphrase, summarize, shorten or reword. Common quote wrappers (\"…\", > …, `…`) are tolerated and stripped, and the quote is replaced with the exact proposal substring so the client can locate it. A quote matching no span of the proposal cannot be highlighted and is dropped from claim convergence. WRONG (paraphrase): \"the sort is efficient\". RIGHT (verbatim): \"sorts in O(n log n) time\"."
+                        },
+                        "verdict": { "type": "string", "enum": ["verified", "contested", "unverified", "wrong"] },
+                        "reason": { "type": ["string", "null"] }
+                    },
+                    "required": ["claim_id", "claim", "verdict", "reason"],
+                    "additionalProperties": false
+                }
+            },
+            "disagreements": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "claim_id": { "type": ["string", "null"] },
+                        "proposal_claims": { "type": "string" },
+                        "evaluator_position": { "type": "string" },
+                        "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+                    },
+                    "required": ["claim_id", "proposal_claims", "evaluator_position", "confidence"],
+                    "additionalProperties": false
+                }
+            },
+            "category_scores": {
+                "type": ["object", "null"],
+                "properties": {
+                    "correctness": { "type": "number" },
+                    "completeness": { "type": "number" },
+                    "novelty": { "type": "number" },
+                    "feasibility": { "type": "number" },
+                    "evidence_quality": { "type": "number" }
+                },
+                "required": ["correctness", "completeness", "novelty", "feasibility", "evidence_quality"],
+                "additionalProperties": false
+            }
+        });
 
         let batch_evaluation_tool = ChatCompletionTool {
             r#type: ChatCompletionToolType::Function,
@@ -1453,8 +1368,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         );
         // Dynamic round + phase → user message (static system prompt for cache reuse).
         let prompt = format!(
-            "{}{}{prompt}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
+            "{}{prompt}",
             self.prompt_set.get_turn_header(
                 context.round_number as usize,
                 context.total_rounds as usize,
@@ -1467,7 +1381,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // Generate, then ground the batch's claim citations. An unresolvable
         // cite goes back to the model as an error it can act on — the same
         // re-quote signal the tool-calling runtime sends — and the model gets
-        // another turn, in the same conversation, to produce a verbatim quote.
+        // another turn to produce a verbatim quote.
         //
         // The budget is counted HERE, separately from the parse-failure retries
         // inside `generate_structured_output`. Sharing one budget would let a
@@ -1475,12 +1389,11 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // genuinely malformed batch needs to recover, turning a cosmetic fault
         // into a lost evaluation.
         let mut cite_attempts: u32 = 0;
-        let mut requote_history: Option<Vec<ChatCompletionRequestMessage>> = None;
+        let mut attempt_prompt = prompt.clone();
         // Retries re-run generation, so tokens must accumulate across attempts
         // or the discarded attempts bill as free.
         let mut requote_input_tokens: u32 = 0;
         let mut requote_output_tokens: u32 = 0;
-        let mut requote_provider_usage = crate::llms::ProviderUsage::default();
 
         let (structured_response, agent_response): (
             StructuredBatchEvaluationResponse,
@@ -1492,8 +1405,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     &self.config,
                     &*self.prompt_set,
                     context,
-                    prompt.clone(),
-                    requote_history.take(),
+                    attempt_prompt.clone(),
                     &all_tools,
                     batch_evaluation_tool.clone(),
                     "submit_batch_evaluation",
@@ -1527,25 +1439,16 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 requote_input_tokens.saturating_add(resp_meta.input_tokens.take().unwrap_or(0));
             requote_output_tokens =
                 requote_output_tokens.saturating_add(resp_meta.output_tokens.take().unwrap_or(0));
-            requote_provider_usage.accumulate(&resp_meta.provider_usage);
             warn!(
                 agent_name = %self.config.name,
                 attempt = cite_attempts,
                 count = unresolved.len(),
                 "evaluation cites match no span of their target — asking for a verbatim re-quote"
             );
-            requote_history = Some(continue_with_requote(
-                std::mem::take(&mut resp_meta.history),
-                requote_feedback(&unresolved),
-            ));
+            attempt_prompt = format!("{prompt}\n\n{}", requote_feedback(&unresolved));
         };
 
         // Token usage for this entire evaluation batch (one LLM call produces all evals)
-        let batch_provider_usage = {
-            let mut total = requote_provider_usage;
-            total.accumulate(&agent_response.provider_usage);
-            total
-        };
         let batch_token_usage = Some(TokenUsage {
             input_tokens: agent_response
                 .input_tokens
@@ -1555,11 +1458,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 .output_tokens
                 .unwrap_or(0)
                 .saturating_add(requote_output_tokens),
-            reported_cost_usd: batch_provider_usage.cost_usd,
-            estimated_cost_usd: batch_provider_usage.estimated_cost_usd,
-            cached_tokens: batch_provider_usage.cached_tokens,
-            cache_write_tokens: batch_provider_usage.cache_write_tokens,
-            ..Default::default()
         });
 
         emit_context_assembled(
@@ -1676,49 +1574,8 @@ fn requote_feedback(unresolved: &[super::cite::UnresolvedCite]) -> String {
     format!(
         "These claim citations do not match any span of the proposal they target. \
          Quote each claim VERBATIM — copy-paste the exact text from the proposal \
-         (no paraphrase) — then resubmit submit_batch_evaluation:\n{detail}\n\
-         Resubmit the evaluations you just gave with only these quotes replaced; \
-         no new search is needed. Keep each endorsement_weight, stance and verdict \
-         unless you change one on purpose and say why in its justification."
+         (no paraphrase) — then resubmit submit_batch_evaluation:\n{detail}"
     )
-}
-
-/// The conversation that produced an evaluation, continued with the re-quote
-/// request: a tool result answering the `submit_batch_evaluation` call when
-/// the model made one natively, a user message otherwise.
-fn continue_with_requote(
-    mut history: Vec<ChatCompletionRequestMessage>,
-    feedback: String,
-) -> Vec<ChatCompletionRequestMessage> {
-    let call_id = match history.last() {
-        Some(ChatCompletionRequestMessage::Assistant(turn)) => turn
-            .tool_calls
-            .iter()
-            .flatten()
-            .find(|call| call.function.name == "submit_batch_evaluation")
-            .map(|call| call.id.clone()),
-        _ => None,
-    };
-    match call_id {
-        Some(tool_call_id) => {
-            history.push(
-                ChatCompletionRequestToolMessage {
-                    tool_call_id,
-                    content: ChatCompletionRequestToolMessageContent::Text(feedback),
-                }
-                .into(),
-            );
-            llm_repair::pair_orphan_tool_calls(&mut history);
-        }
-        None => history.push(
-            ChatCompletionRequestUserMessage {
-                content: feedback.into(),
-                ..Default::default()
-            }
-            .into(),
-        ),
-    }
-    history
 }
 
 /// Implement [`ChatCapable`] so `ProposerEvaluatorAgent` can be used with the
@@ -1750,112 +1607,6 @@ fn force_tool_choice(
         // enforcement at all. Add a non-native forcing path or document the gap.
         None
     }
-}
-
-/// The same request with the tool choice left to the model, or `None` when we
-/// never forced one — there is then nothing to relax and no retry to make.
-fn relaxed_without_forced_choice(config: &RequestConfig) -> Option<RequestConfig> {
-    config.tool_choice.as_ref()?;
-    let mut relaxed = config.clone();
-    relaxed.tool_choice = None;
-    Some(relaxed)
-}
-
-/// The tool choice for a request: forced when the schema needs it, unless this
-/// model is already known to refuse a forced choice.
-///
-/// The whole decision lives here so it can be tested as one. Split across the
-/// call site, a test can wire the pieces itself and pass while the wiring is
-/// gone.
-fn tool_choice_for(
-    model: &str,
-    schema_declared: bool,
-    has_tools: bool,
-    disable_native_tools: bool,
-) -> Option<async_openai::types::ChatCompletionToolChoiceOption> {
-    force_tool_choice(
-        schema_declared,
-        has_tools,
-        disable_native_tools || refuses_forced_choice_already(model),
-    )
-}
-
-/// Models already seen refusing a forced tool choice, so the next request skips
-/// the choice instead of paying a refusal to rediscover it.
-///
-/// Measured live: the refusal costs a full round trip, and with reasoning models
-/// the round it happens in used 922 of its 930-second budget. The refusal is a
-/// property of the model, not of the request, so learning it once is enough.
-/// Process-local and never evicted — the set is bounded by the roster.
-fn refuses_forced_choice_already(model: &str) -> bool {
-    known_refusers().lock().is_ok_and(|s| s.contains(model))
-}
-
-fn remember_refusal(model: &str) {
-    if let Ok(mut s) = known_refusers().lock() {
-        s.insert(model.to_string());
-    }
-}
-
-fn known_refusers() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-/// Whether a tool call is refused by the active-set gate. Provider-executed
-/// names never appear in the active set (it holds only locally-run schemas),
-/// so they are exempt: refusing them answered a backend-run search call with
-/// "does not exist", and the model concluded the tool was unavailable.
-fn refused_by_active_set(
-    active: &std::collections::HashSet<&str>,
-    provider_executed: &[String],
-    tool_name: &str,
-) -> bool {
-    !active.contains(tool_name) && !provider_executed.iter().any(|t| t == tool_name)
-}
-
-/// The text to judge a refusal on: the provider's response body when the error
-/// carries one, else the error itself.
-///
-/// `Display` on an HTTP error is deliberately terse — the body can echo a
-/// fragment of the prompt, so it is kept out of logs and dumps and reached only
-/// through `detail`. That makes the formatted error `"bad request (status 400)"`
-/// with the reason stripped, so matching on it can never recognise a refusal.
-/// Measured live: two seats hit exactly this and their round was lost while the
-/// retry sat inert.
-fn refusal_text(error: &crate::llms::LlmError) -> String {
-    match error.detail() {
-        Some(body) => body.to_string(),
-        None => format!("{error:#}"),
-    }
-}
-
-/// Whether a request failed because the backend refuses a forced tool choice.
-///
-/// Several backends reject `tool_choice: required` outright — most when the model
-/// is in a thinking/reasoning mode — each wording it differently, and some wrap
-/// the refusal in a generic gateway error with the original nested inside. Most
-/// name the parameter; one describes the behaviour instead, without naming it.
-/// Either way the request was refused for the choice we forced, not for anything
-/// in the prompt.
-fn rejects_forced_tool_choice(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    error.contains("tool_choice") || error.contains("forced function calling")
-}
-
-/// Whether a request failed because the backend refuses our function tools declared
-/// beside a provider-executed one.
-///
-/// A seat carrying `provider_executed_tools` sends both in a single array, which
-/// several backends reject outright — and the rejection takes down EVERY tool call
-/// that seat makes, so it reads as an agent that simply never proposes. Recognising
-/// it is what turns that silence into a cause a reader can act on: move the tool to
-/// the nested search-only call instead of declaring it alongside.
-fn rejects_mixed_tool_array(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    error.contains("all search tools")
-        || (error.contains("multiple tools") && error.contains("supported"))
 }
 
 /// Run the injected [`SubmissionValidator`](crate::agents::SubmissionValidator) on
@@ -1890,8 +1641,6 @@ async fn generate_structured_output<T>(
     prompt_set: &dyn PromptSet,
     context: &AgentContext,
     initial_prompt: String,
-    // A conversation to continue instead of starting from `initial_prompt`.
-    initial_history: Option<Vec<ChatCompletionRequestMessage>>,
     tools: &[Box<dyn Tool>],
     terminal_tool_schema: ChatCompletionTool,
     terminal_tool_name: &str,
@@ -1907,13 +1656,11 @@ where
 {
     let max_retries = agent_config.max_retries.filter(|&v| v > 0).unwrap_or(3) as usize;
     let mut attempts = 0;
-    let mut current_prompt = initial_history.is_none().then_some(initial_prompt);
-    let mut current_history = initial_history;
+    let mut current_prompt = Some(initial_prompt);
+    let mut current_history: Option<Vec<ChatCompletionRequestMessage>> = None;
     // Accumulate tokens across retry attempts so failed-attempt tokens aren't lost
     let mut cumulative_input_tokens: u32 = 0;
     let mut cumulative_output_tokens: u32 = 0;
-    // And their cost, so a retried answer bills every attempt, not the last.
-    let mut cumulative_provider_usage = crate::llms::ProviderUsage::default();
     // Owned here so schema retries inherit prior tool-output bloat.
     let mut running_tool_output_bytes: u64 = 0;
 
@@ -1977,7 +1724,6 @@ where
         // Accumulate tokens from this attempt (including any failed attempts)
         cumulative_input_tokens += agent_response.input_tokens.unwrap_or(0);
         cumulative_output_tokens += agent_response.output_tokens.unwrap_or(0);
-        cumulative_provider_usage.accumulate(&agent_response.provider_usage);
 
         let mut cleaned_json = clean_json_string(
             &agent_response.content,
@@ -2078,47 +1824,60 @@ where
         // 5d. For proposals: split merged thought_process/solution_content.
         // gpt-oss and MiniMax frequently put everything into `thought_process`
         // with a `**Solution Content**` marker, leaving `solution_content` absent.
-        if parse_result.is_err()
-            && terminal_tool_name == "submit_proposal"
-            && let Ok(obj) = serde_json::from_str::<serde_json::Value>(&cleaned_json)
-            && let Some(repaired) = split_merged_solution(&obj)
-            && let Ok(repaired_obj) = serde_json::from_value::<T>(repaired)
-        {
-            warn!(
-                agent_name = %agent_config.name,
-                "Successfully split merged thought_process/solution_content."
-            );
-            parse_result = Ok(repaired_obj);
-        }
-
-        // 5f. A submit_proposal that parses cleanly but carries an empty
-        // solution is not a submission: the same merged shape as 5d with the
-        // field present-but-blank. Recover by the split; failing that, a
-        // schema error names the blank field so the retry asks again.
-        if terminal_tool_name == "submit_proposal"
-            && parse_result.is_ok()
-            && let Ok(obj) = serde_json::from_str::<serde_json::Value>(&cleaned_json)
-            && obj
-                .get("solution_content")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .is_none_or(str::is_empty)
-        {
-            match split_merged_solution(&obj)
-                .and_then(|repaired| serde_json::from_value::<T>(repaired).ok())
-            {
-                Some(repaired_obj) => {
-                    warn!(
-                        agent_name = %agent_config.name,
-                        "Recovered an empty solution_content from its thought_process."
-                    );
-                    parse_result = Ok(repaired_obj);
-                }
-                None => {
-                    parse_result = Err(<serde_json::Error as serde::de::Error>::custom(
-                        "solution_content is empty — the answer belongs in \
-                         solution_content, not thought_process",
-                    ));
+        if parse_result.is_err() && terminal_tool_name == "submit_proposal" {
+            if let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(&cleaned_json) {
+                let needs_split = obj.get("solution_content").is_none()
+                    && obj
+                        .get("thought_process")
+                        .and_then(|v| v.as_str())
+                        .is_some();
+                if needs_split {
+                    let tp = obj["thought_process"].as_str().unwrap_or_default();
+                    // Look for well-known section markers
+                    let markers = [
+                        "\n**Solution Content**\n",
+                        "\n**Solution Content:**\n",
+                        "\n**Solution Content**:",
+                        "\n## Solution Content\n",
+                        "\n### 1. ",
+                        "\n## 1. ",
+                    ];
+                    let mut split_pos = None;
+                    for marker in &markers {
+                        if let Some(pos) = tp.find(marker) {
+                            split_pos = Some((pos, marker.len()));
+                            break;
+                        }
+                    }
+                    if let Some((pos, _marker_len)) = split_pos {
+                        let thought = tp[..pos].trim().to_string();
+                        // For "### 1." style markers, include the marker in solution_content
+                        let solution = if markers.iter().take(4).any(|m| tp[pos..].starts_with(m)) {
+                            // Strip the "**Solution Content**" header itself
+                            tp[pos..]
+                                .trim_start_matches(|c: char| {
+                                    c.is_whitespace() || c == '*' || c == '#'
+                                })
+                                .trim_start_matches("Solution Content")
+                                .trim_start_matches(|c: char| {
+                                    c == ':' || c == '*' || c == '#' || c.is_whitespace()
+                                })
+                                .trim()
+                                .to_string()
+                        } else {
+                            // Keep the numbered section header
+                            tp[pos..].trim().to_string()
+                        };
+                        obj["thought_process"] = serde_json::Value::String(thought);
+                        obj["solution_content"] = serde_json::Value::String(solution);
+                        if let Ok(repaired_obj) = serde_json::from_value::<T>(obj) {
+                            warn!(
+                                agent_name = %agent_config.name,
+                                "Successfully split merged thought_process/solution_content."
+                            );
+                            parse_result = Ok(repaired_obj);
+                        }
+                    }
                 }
             }
         }
@@ -2188,9 +1947,6 @@ where
         //
         // Gated by `agent_config.prompt_exposure_guard` so existing
         // deployments are unaffected until they opt in.
-        // Set when a check below rejects a parsed answer, so the retry names
-        // the rejection rather than a parse failure.
-        let mut rejected_by_check = false;
         let guard_block = if agent_config.prompt_exposure_guard
             && let Ok(ref parsed) = parse_result
             && let Some(detector) = output_guard
@@ -2271,7 +2027,6 @@ where
                     "prompt_exposure guard blocked output (redaction did not clear it): {}",
                     block_result.reason
                 );
-                rejected_by_check = true;
                 let synth_err: serde_json::Error =
                     serde_json::from_str::<serde_json::Value>("not-json-prompt-exposure-block")
                         .expect_err("invalid JSON always errors");
@@ -2302,7 +2057,6 @@ where
                 "submission validator rejected the proposal; triggering retry."
             );
             cleaned_json = format!("proposal rejected by reviewer: {reason}");
-            rejected_by_check = true;
             let synth_err: serde_json::Error =
                 serde_json::from_str::<serde_json::Value>("not-json-reviewer-block")
                     .expect_err("invalid JSON always errors");
@@ -2315,7 +2069,6 @@ where
                 let mut final_response = agent_response;
                 final_response.input_tokens = Some(cumulative_input_tokens);
                 final_response.output_tokens = Some(cumulative_output_tokens);
-                final_response.provider_usage = cumulative_provider_usage;
                 return Ok((response, final_response));
             }
             Err(e) => {
@@ -2343,7 +2096,6 @@ where
                 if attempts > max_retries {
                     anyhow::bail!(describe_parse_failure(ParseFailure {
                         attempts,
-                        model: &agent_config.model_name,
                         last_error: &e.to_string(),
                         finish_reason,
                         raw: &agent_response.content,
@@ -2431,13 +2183,9 @@ where
                     // Common with reasoning/thinking models where tokens go to
                     // internal chain-of-thought that doesn't appear in the response.
                     "Your response was EMPTY — no content was returned. You MUST call the tool with a JSON argument. Do NOT just think about the answer — you must actually output the tool call with the required fields.".to_string()
-                } else if rejected_by_check {
-                    format!("{cleaned_json}.")
                 } else if !cleaned_json.trim().starts_with('{') {
                     format!(
-                        "Your reply was plain text, not a `{terminal_tool_name}` call, so nothing \
-                         was submitted (parse error: {e}). Put this answer into the \
-                         `{terminal_tool_name}` arguments. Your reply began: '{truncated_raw}'."
+                        "Agent failed to use structured output tool. Returned conversational text instead. Raw: '{truncated_raw}'."
                     )
                 } else {
                     let hint = if e.is_eof() && finish_reason == "Length" {
@@ -2448,10 +2196,7 @@ where
                         ""
                     };
                     format!(
-                        "Failed to parse structured output JSON. Error: {e} {hint}. \
-                         The error is at ⟪HERE⟫ in: '{}'. Fix that spot and send the whole \
-                         answer again as the `{terminal_tool_name}` call.",
-                        llm_repair::parse_error_fragment(&cleaned_json, &e)
+                        "Failed to parse structured output JSON. Error: {e} {hint}. Raw: '{truncated_raw}'."
                     )
                 };
 
@@ -2530,8 +2275,13 @@ where
                     } else {
                         RetryReason::SchemaError
                     };
-                    let cumulative_cost_usd =
-                        cumulative_provider_usage.resolved_cost_usd().unwrap_or(0.0);
+                    let cumulative_cost_usd = estimate_llm_cost_usd(
+                        &agent_config.model_name,
+                        cumulative_input_tokens,
+                        cumulative_output_tokens,
+                        0,
+                        0,
+                    );
 
                     emit_for!(
                         context,
@@ -2788,34 +2538,6 @@ where
 }
 
 /// content is re-merged with a fresh scratchpad injection.
-/// Delimits the user request inside a merged prompt, so the mutable
-/// scratchpad can sit after it and still be separable on a retry.
-const USER_REQUEST_OPEN: &str = "<user_request>";
-const USER_REQUEST_CLOSE: &str = "</user_request>";
-
-/// Recover the user request from a prompt this loop previously assembled.
-///
-/// The scratchpad is rewritten every iteration, so it is appended AFTER the
-/// request: everything a provider's prefix cache can reuse then precedes the
-/// first byte that changes. `merged` also carries the regenerated system
-/// message ahead of the request, which must not be re-merged into it.
-fn extract_user_request(raw: &str, merged: bool) -> String {
-    if let Some(start) = raw.find(USER_REQUEST_OPEN) {
-        let body = &raw[start + USER_REQUEST_OPEN.len()..];
-        if let Some(end) = body.find(USER_REQUEST_CLOSE) {
-            return body[..end].trim().to_string();
-        }
-    }
-    // Histories written before the request was delimited: the scratchpad led,
-    // so the request is whatever followed it.
-    if merged {
-        if let Some(end) = raw.find("</scratchpad>") {
-            return raw[end + "</scratchpad>".len()..].trim_start().to_string();
-        }
-    }
-    strip_scratchpad(raw)
-}
-
 fn strip_scratchpad(text: &str) -> String {
     if let Some(start) = text.find("<scratchpad>") {
         if let Some(end_tag) = text[start..].find("</scratchpad>") {
@@ -2893,54 +2615,43 @@ fn extract_evaluation_sections(text: &str) -> String {
     }
 }
 
-/// What a call would cost at the seat's configured rates, for a call the
-/// provider did not price. Cached prompt tokens are counted at the full input
-/// rate: the seat's config has no cache rate, and a fallback that guesses low
-/// would give work away. `None` when the seat has no price at all.
-fn configured_cost_usd(
-    agent_config: &AgentConfig,
+/// Rough cost estimate for an LLM call in USD.
+/// Uses approximate per-model pricing; falls back to generic rates.
+fn estimate_llm_cost_usd(
+    model: &str,
     input_tokens: u32,
     output_tokens: u32,
-) -> Option<f64> {
-    if agent_config.input_price_per_mtok.is_none() && agent_config.output_price_per_mtok.is_none() {
-        return None;
-    }
-    let input_micro_usd =
-        agent_config.input_price_per_mtok.unwrap_or(0.0) * f64::from(input_tokens);
-    let output_micro_usd =
-        agent_config.output_price_per_mtok.unwrap_or(0.0) * f64::from(output_tokens);
-    Some((input_micro_usd + output_micro_usd) / 1_000_000.0)
-}
+    _reasoning_tokens: u32,
+    cached_tokens: u32,
+) -> f64 {
+    // Pricing per 1M tokens (approximate, as of 2024-2025)
+    let (input_per_m, output_per_m, cached_discount) =
+        if model.contains("gpt-4") && model.contains("o") {
+            // GPT-4o: $2.50/$10 per 1M
+            (2.50, 10.0, 0.5)
+        } else if model.contains("gpt-4") {
+            // GPT-4: $10/$30 per 1M
+            (10.0, 30.0, 0.5)
+        } else if model.contains("gpt-3.5") {
+            // GPT-3.5-turbo: $0.50/$1.50 per 1M
+            (0.50, 1.50, 0.5)
+        } else if model.contains("claude") {
+            // Claude Sonnet: $3/$15 per 1M
+            (3.0, 15.0, 0.9)
+        } else if model.contains("gemini") {
+            // Gemini Flash: $0.075/$0.30 per 1M (very cheap)
+            (0.075, 0.30, 0.75)
+        } else {
+            // Generic fallback: $1/$3 per 1M
+            (1.0, 3.0, 0.5)
+        };
 
-/// Splits a `submit_proposal` whose whole answer sits in `thought_process`
-/// behind a `**Solution Content**`-style marker, the field itself absent or
-/// blank. `None` when no marker is found.
-fn split_merged_solution(obj: &serde_json::Value) -> Option<serde_json::Value> {
-    let tp = obj.get("thought_process")?.as_str()?;
-    let markers = [
-        "\n**Solution Content**\n",
-        "\n**Solution Content:**\n",
-        "\n**Solution Content**:",
-        "\n## Solution Content\n",
-        "\n### 1. ",
-        "\n## 1. ",
-    ];
-    let pos = markers.iter().find_map(|m| tp.find(m))?;
-    let thought = tp[..pos].trim().to_string();
-    let solution = if markers.iter().take(4).any(|m| tp[pos..].starts_with(m)) {
-        tp[pos..]
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '*' || c == '#')
-            .trim_start_matches("Solution Content")
-            .trim_start_matches(|c: char| c == ':' || c == '*' || c == '#' || c.is_whitespace())
-            .trim()
-            .to_string()
-    } else {
-        tp[pos..].trim().to_string()
-    };
-    let mut repaired = obj.clone();
-    repaired["thought_process"] = serde_json::Value::String(thought);
-    repaired["solution_content"] = serde_json::Value::String(solution);
-    Some(repaired)
+    let non_cached_input = (input_tokens as u64).saturating_sub(cached_tokens as u64);
+    let cached_cost = (cached_tokens as f64 / 1_000_000.0) * input_per_m * cached_discount;
+    let non_cached_cost = (non_cached_input as f64 / 1_000_000.0) * input_per_m;
+    let output_cost = (output_tokens as f64 / 1_000_000.0) * output_per_m;
+
+    cached_cost + non_cached_cost + output_cost
 }
 
 fn empty_terminal_tool_content(terminal_tool_name: Option<&str>) -> String {
@@ -2986,10 +2697,6 @@ async fn react_loop(
     let mut last_request_body: Option<String> = None;
     let mut total_input_tokens = 0;
     let mut total_output_tokens = 0;
-    let mut total_provider_usage = crate::llms::ProviderUsage::default();
-    // Last backend to answer wins: a retry may land elsewhere, and where the
-    // returned content came from is the one worth recording.
-    let mut served_by: Option<String> = None;
     let mut scratchpad_content = if let Some(store) = &context.store {
         if let Ok(Some(content)) = store.get(&agent_config.name).await {
             info!(agent=%agent_config.name, "Loaded persistent scratchpad from Sovereign Store.");
@@ -3116,7 +2823,21 @@ async fn react_loop(
                 None
             })
             .unwrap_or_default();
-        extract_user_request(&raw, agent_config.merge_system_prompt)
+        if agent_config.merge_system_prompt {
+            // When merge_system_prompt is active, the scratchpad sits between the system
+            // prompt and the user content. Extract only what follows </scratchpad>.
+            if let Some(end_idx) = raw.find("</scratchpad>") {
+                raw[end_idx + "</scratchpad>".len()..]
+                    .trim_start()
+                    .to_string()
+            } else {
+                // No scratchpad found — fresh start or first iteration. strip_scratchpad is
+                // a no-op anyway, but keeps the fallback safe.
+                strip_scratchpad(&raw)
+            }
+        } else {
+            strip_scratchpad(&raw)
+        }
     };
 
     let mut tool_schemas: Vec<ChatCompletionTool> = tools.iter().map(|t| t.schema()).collect();
@@ -3265,9 +2986,8 @@ async fn react_loop(
         // Update the message with system prompt content and scratchpad
         if agent_config.merge_system_prompt {
             if let Some(ChatCompletionRequestMessage::User(user_msg)) = messages.first_mut() {
-                let merged = format!(
-                    "{system_message}\n\n{USER_REQUEST_OPEN}\n{original_user_content}\n{USER_REQUEST_CLOSE}{scratchpad_text}"
-                );
+                let merged =
+                    format!("{system_message}\n\n{scratchpad_text}\n\n{original_user_content}");
                 user_msg.content =
                     async_openai::types::ChatCompletionRequestUserMessageContent::Text(merged);
             }
@@ -3278,9 +2998,7 @@ async fn react_loop(
             // Inject scratchpad into the first User message (which contains the prompt)
             for msg in messages.iter_mut() {
                 if let ChatCompletionRequestMessage::User(user_msg) = msg {
-                    let merged = format!(
-                        "{USER_REQUEST_OPEN}\n{original_user_content}\n{USER_REQUEST_CLOSE}{scratchpad_text}"
-                    );
+                    let merged = format!("{scratchpad_text}\n\n{original_user_content}");
                     user_msg.content =
                         async_openai::types::ChatCompletionRequestUserMessageContent::Text(merged);
                     break;
@@ -3418,8 +3136,7 @@ async fn react_loop(
             // turn (`required`) so the model can't end with prose instead of the
             // structured submission. The terminal tool's schema enforces the
             // shape; `required` guarantees the call happens.
-            tool_choice: tool_choice_for(
-                &agent_config.model_name,
+            tool_choice: force_tool_choice(
                 context.forced_proposal_schema.is_some(),
                 !active_tool_schemas.is_empty(),
                 agent_config.disable_native_tools,
@@ -3429,9 +3146,7 @@ async fn react_loop(
             } else {
                 agent_config.presence_penalty
             },
-            service_tier: None,
-        }
-        .with_service_tier_flag(context.service_tier.as_deref());
+        };
 
         // Estimate input tokens for telemetry
         let messages_json = serde_json::to_string(&request_config.messages).unwrap_or_default();
@@ -3485,46 +3200,10 @@ async fn react_loop(
             *running_tool_output_bytes,
         );
 
-        // A forced tool choice is a guarantee some backends will not honour: they
-        // refuse the request outright rather than ignore the parameter. Keep a
-        // copy without it, so a refusal costs one retry instead of the turn.
-        let relaxed_retry = relaxed_without_forced_choice(&request_config);
-
-        let completed = llm_client
+        let result = match llm_client
             .chat_completion(agent_config, request_config)
-            .await;
-        // Diagnosis, not control flow: this refusal is not retryable, but it is the
-        // one that takes every tool call a seat makes down with it, so it must not
-        // reach the log as an anonymous request failure.
-        if let Err(e) = &completed {
-            if !agent_config.provider_executed_tools.is_empty()
-                && rejects_mixed_tool_array(refusal_text(e).as_str())
-            {
-                warn!(
-                    agent_name = %agent_config.name,
-                    model = %agent_config.model_name,
-                    provider_executed_tools = ?agent_config.provider_executed_tools,
-                    error = %e,
-                    "backend refuses our tools declared beside a provider-executed one — \
-                     every tool call from this seat will fail. Use the nested search-only \
-                     call instead of declaring the tool alongside."
-                );
-            }
-        }
-        let completed = match (completed, relaxed_retry) {
-            (Err(e), Some(relaxed)) if rejects_forced_tool_choice(refusal_text(&e).as_str()) => {
-                warn!(
-                    agent_name = %agent_config.name,
-                    error = %e,
-                    "backend refused the forced tool choice; retrying without it"
-                );
-                remember_refusal(&agent_config.model_name);
-                llm_client.chat_completion(agent_config, relaxed).await
-            }
-            (completed, _) => completed,
-        };
-
-        let mut completion = match completed {
+            .await
+        {
             Ok(res) => res,
             Err(e) => {
                 span.fail(&e).await;
@@ -3574,35 +3253,42 @@ async fn react_loop(
             }
         };
 
-        // This call's tokens, as the provider counted them or, without a
-        // `usage` block, estimated from the prompt and the reply.
-        let (input_tokens, output_tokens) = match &completion.response.usage {
-            Some(u) => (u.prompt_tokens, u.completion_tokens),
-            None => {
-                let content_len = completion
-                    .response
-                    .choices
-                    .first()
-                    .and_then(|c| c.message.content.as_deref())
-                    .unwrap_or("")
-                    .len();
-                let cpt = agent_config.chars_per_token.unwrap_or(4.0).max(0.1);
-                let out_est = (content_len as f64 / cpt).ceil() as u32;
-                (estimated_input_tokens, out_est)
-            }
-        };
-        completion
-            .provider_usage
-            .price_unreported(configured_cost_usd(
-                agent_config,
+        // Complete LLM request span with telemetry
+        let cost_usd = {
+            let usage = result.response.usage.clone();
+            let (input_tokens, output_tokens, reasoning_tokens, cached_tokens) =
+                if let Some(u) = &usage {
+                    let cached = u
+                        .prompt_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.cached_tokens)
+                        .unwrap_or(0);
+                    let reasoning = u
+                        .completion_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.reasoning_tokens)
+                        .unwrap_or(0);
+                    (u.prompt_tokens, u.completion_tokens, reasoning, cached)
+                } else {
+                    let content_len = result
+                        .response
+                        .choices
+                        .first()
+                        .and_then(|c| c.message.content.as_deref())
+                        .unwrap_or("")
+                        .len();
+                    let cpt = agent_config.chars_per_token.unwrap_or(4.0).max(0.1);
+                    let out_est = (content_len as f64 / cpt).ceil() as u32;
+                    (estimated_input_tokens, out_est, 0, 0)
+                };
+            estimate_llm_cost_usd(
+                &agent_config.model_name,
                 input_tokens,
                 output_tokens,
-            ));
-        total_provider_usage.accumulate(&completion.provider_usage);
-        served_by = completion.provider_backend.clone().or(served_by);
-
-        // What this call cost: the provider's figure, else the seat's own price.
-        let cost_usd = completion.provider_usage.resolved_cost_usd().unwrap_or(0.0);
+                reasoning_tokens,
+                cached_tokens,
+            )
+        };
         // `messages_chars` is the byte-len of the same JSON we already
         // serialized for `estimated_input_tokens`. `max_tokens_requested`
         // is the agent's configured cap (strategy may override
@@ -3614,11 +3300,11 @@ async fn react_loop(
         } else {
             None
         };
-        span.complete(&completion, cost_usd, messages_chars, max_tokens_requested)
+        span.complete(&result, cost_usd, messages_chars, max_tokens_requested)
             .await;
 
-        let response = completion.response;
-        let request_body = completion.raw_request;
+        let response = result.response;
+        let request_body = result.raw_request;
         last_request_body = Some(request_body);
         let choice = response
             .choices
@@ -3822,8 +3508,6 @@ async fn react_loop(
                         finish_reason: finish_reason.or(response_message.refusal.clone()),
                         input_tokens: Some(total_input_tokens),
                         output_tokens: Some(total_output_tokens),
-                        provider_usage: total_provider_usage,
-                        served_by,
                         system_prompt: last_system_message.clone(),
                         request_body: last_request_body.clone(),
                         history: messages.clone(),
@@ -4025,11 +3709,7 @@ async fn react_loop(
                             format!("compact_history failed: {e}")
                         }
                     }
-                } else if refused_by_active_set(
-                    &active_tool_names,
-                    &agent_config.provider_executed_tools,
-                    tool_name,
-                ) {
+                } else if !active_tool_names.contains(tool_name.as_str()) {
                     // Two different causes reach here and they need different
                     // responses from the model. Blaming "the current phase" for a
                     // budget strip sent it looking for a phase it could retry in,
@@ -4060,21 +3740,6 @@ async fn react_loop(
                             }
                         )
                     }
-                } else if agent_config
-                    .provider_executed_tools
-                    .iter()
-                    .any(|t| t == tool_name)
-                {
-                    // The backend runs this one. Its contract is that we hand
-                    // the arguments straight back: the result the model reads
-                    // is produced provider-side, not here.
-                    debug!(
-                        agent = %agent_config.name,
-                        tool = %tool_name,
-                        "Provider-executed tool — echoing arguments back for the backend to run"
-                    );
-                    tool_success = true;
-                    tool_call.function.arguments.clone()
                 } else if let Some(tool) = tool_map.get(tool_name) {
                     let arg_str = &tool_call.function.arguments;
                     let args_result = if arg_str.trim().is_empty() {
@@ -4204,8 +3869,6 @@ async fn react_loop(
                 finish_reason,
                 input_tokens: Some(total_input_tokens),
                 output_tokens: Some(total_output_tokens),
-                provider_usage: total_provider_usage,
-                served_by,
                 system_prompt: last_system_message,
                 request_body: last_request_body,
                 history: messages.clone(),
@@ -4254,8 +3917,6 @@ async fn react_loop(
         finish_reason: Some("max_iterations".to_string()),
         input_tokens: Some(total_input_tokens),
         output_tokens: Some(total_output_tokens),
-        provider_usage: total_provider_usage,
-        served_by,
         system_prompt: last_system_message,
         request_body: last_request_body,
         history: messages.clone(),
@@ -4290,11 +3951,6 @@ fn resolve_finalize_window(raw: Option<&str>) -> usize {
 /// to act on it.
 pub(crate) struct ParseFailure<'a> {
     pub attempts: usize,
-    /// The model that produced the unparseable output. A roster is a list of
-    /// models, and a seat that exhausts its retries is out of the deliberation —
-    /// without this the log says a parse failed but not whose, so a council
-    /// running at half strength reads as one that simply had less to say.
-    pub model: &'a str,
     /// The parser's own complaint.
     pub last_error: &'a str,
     pub finish_reason: &'a str,
@@ -4319,8 +3975,8 @@ const PARSE_FAILURE_EXCERPT: usize = 1_000;
 /// content field — while zero tokens means the provider returned nothing at all.
 pub(crate) fn describe_parse_failure(f: ParseFailure<'_>) -> String {
     let head = format!(
-        "Failed to parse structured output from {} after {} attempts. Last error: {}. FinishReason: {}.",
-        f.model, f.attempts, f.last_error, f.finish_reason
+        "Failed to parse structured output after {} attempts. Last error: {}. FinishReason: {}.",
+        f.attempts, f.last_error, f.finish_reason
     );
     if !f.cleaned.is_empty() {
         let total = f.cleaned.chars().count();
@@ -4453,180 +4109,17 @@ impl Drop for ToolCallGuard {
 
 #[cfg(test)]
 mod tests {
-    use crate::agents::nsed_agent::extract_user_request;
-
-    /// The live shape a condenser lost three rounds to: valid JSON, the whole
-    /// answer in `thought_process` behind a `**Solution Content**:` marker,
-    /// `solution_content` blank.
-    #[test]
-    fn an_answer_hiding_in_the_thought_process_is_split_out() {
-        use super::split_merged_solution;
-        let merged = serde_json::json!({
-            "thought_process": "Critique integration notes.\n\n**Solution Content**: The distilled answer.",
-            "solution_content": ""
-        });
-        let repaired = split_merged_solution(&merged).expect("marker found");
-        assert_eq!(repaired["solution_content"], "The distilled answer.");
-        assert_eq!(repaired["thought_process"], "Critique integration notes.");
-
-        // No marker → nothing to split; the caller must refuse instead.
-        let hopeless = serde_json::json!({
-            "thought_process": "just reasoning",
-            "solution_content": ""
-        });
-        assert!(split_merged_solution(&hopeless).is_none());
-    }
-
-    #[test]
-    fn a_backend_run_tool_call_is_not_refused_by_the_active_set() {
-        use super::refused_by_active_set;
-        let active: std::collections::HashSet<&str> =
-            ["submit_proposal", "read_proposal"].into_iter().collect();
-        let provider = vec!["web_search".to_string()];
-
-        // The backend runs this one; the active set knows only local tools.
-        assert!(!refused_by_active_set(&active, &provider, "web_search"));
-        // A local tool in the set passes as before.
-        assert!(!refused_by_active_set(
-            &active,
-            &provider,
-            "submit_proposal"
-        ));
-        // A name nobody owns is still refused.
-        assert!(refused_by_active_set(&active, &provider, "made_up_tool"));
-        // No provider tools declared: unknown names are refused as before.
-        assert!(refused_by_active_set(&active, &[], "web_search"));
-    }
-
-    #[test]
-    fn user_request_is_recovered_from_a_prompt_with_a_trailing_scratchpad() {
-        let merged = "SYSTEM PROMPT v2\n\n<user_request>\nWhat is 2+2?\n</user_request>\n\n<scratchpad>\nnotes\n</scratchpad>";
-        assert_eq!(extract_user_request(merged, true), "What is 2+2?");
-        assert_eq!(extract_user_request(merged, false), "What is 2+2?");
-    }
-
-    #[test]
-    fn re_merging_does_not_accumulate_system_prompts_or_scratchpads() {
-        // One iteration's output is the next iteration's input; the loop must
-        // converge on the same request rather than nesting its own wrapper.
-        let first =
-            "SYS A\n\n<user_request>\nQ\n</user_request>\n\n<scratchpad>\nn1\n</scratchpad>";
-        let recovered = extract_user_request(first, true);
-        let second = format!(
-            "SYS B\n\n<user_request>\n{recovered}\n</user_request>\n\n<scratchpad>\nn2\n</scratchpad>"
-        );
-        assert_eq!(extract_user_request(&second, true), "Q");
-        assert_eq!(second.matches("<user_request>").count(), 1);
-        assert!(!second.contains("SYS A"));
-    }
-
-    #[test]
-    fn legacy_leading_scratchpad_prompts_still_parse() {
-        // Histories in flight when this ordering changed.
-        let legacy = "SYSTEM\n\n<scratchpad>\nnotes\n</scratchpad>\n\nWhat is 2+2?";
-        assert_eq!(extract_user_request(legacy, true), "What is 2+2?");
-    }
-
-    #[test]
-    fn an_undelimited_prompt_falls_back_to_stripping_the_scratchpad() {
-        let plain = "What is 2+2?";
-        assert_eq!(extract_user_request(plain, false), "What is 2+2?");
-    }
-
     use super::{ParseFailure, describe_parse_failure};
-
-    /// The prompt can describe an axis at any length; this schema decides
-    /// whether an evaluator is allowed to answer on it. With
-    /// `additionalProperties: false`, an axis absent here is one a strict
-    /// backend rejects the whole tool call for attempting.
-    #[test]
-    fn the_evaluation_schema_lets_an_evaluator_answer_on_every_axis() {
-        let schema = super::eval_item_properties_schema();
-        let cats = &schema["category_scores"];
-        let props = cats["properties"]
-            .as_object()
-            .expect("category_scores advertises properties");
-
-        for axis in [
-            "correctness",
-            "completeness",
-            "novelty",
-            "feasibility",
-            "evidence_quality",
-            "conciseness",
-        ] {
-            assert!(
-                props.contains_key(axis),
-                "{axis} is scored internally but the schema forbids sending it"
-            );
-        }
-
-        let required: Vec<&str> = cats["required"]
-            .as_array()
-            .expect("required list")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        let optional: Vec<&String> = props
-            .keys()
-            .filter(|a| !required.contains(&a.as_str()))
-            .collect();
-        assert!(
-            optional.is_empty(),
-            "advertised but not required: {optional:?} — a partial score object \
-             would be accepted and the missing axes read as neutral zeros"
-        );
-    }
 
     fn failure<'a>(raw: &'a str, cleaned: &'a str, output_tokens: u32) -> ParseFailure<'a> {
         ParseFailure {
             attempts: 6,
-            model: "some-vendor/some-model",
             last_error: "EOF while parsing a value at line 1 column 0",
             finish_reason: "Stop",
             raw,
             cleaned,
             output_tokens,
         }
-    }
-
-    /// The refusal that takes every tool call from a seat with it. Recognising it
-    /// by wording is what turns an agent that never proposes into a named cause;
-    /// an unrelated failure must not be labelled with a fix that would not help.
-    #[test]
-    fn a_mixed_tool_array_refusal_is_told_apart_from_other_failures() {
-        for refused in [
-            "Multiple tools are supported only when they are all search tools",
-            "multiple tools are supported only when they are ALL SEARCH TOOLS",
-        ] {
-            assert!(
-                super::rejects_mixed_tool_array(refused),
-                "must recognise the refusal: {refused}"
-            );
-        }
-        for unrelated in [
-            "context length exceeded",
-            "tool_choice is not supported for this model",
-            "rate limit reached",
-        ] {
-            assert!(
-                !super::rejects_mixed_tool_array(unrelated),
-                "must not blame the tool array for: {unrelated}"
-            );
-        }
-    }
-
-    /// A seat that exhausts its retries is out of the deliberation, and the roster
-    /// it came from is a list of models. Without the model in the message the log
-    /// says a parse failed but not whose, so a council quietly running at half
-    /// strength reads as a council that simply had less to say.
-    #[test]
-    fn a_failure_names_the_model_that_produced_it() {
-        let msg = describe_parse_failure(failure("{oops", "{oops", 40));
-        assert!(
-            msg.contains("some-vendor/some-model"),
-            "the failing model must be named: {msg}"
-        );
     }
 
     #[test]
@@ -4852,136 +4345,6 @@ mod tests {
     }
 
     #[test]
-    fn relaxing_a_request_keeps_it_whole_and_only_frees_the_choice() {
-        use super::relaxed_without_forced_choice;
-        let base = RequestConfig {
-            messages: vec![],
-            tools: None,
-            tool_choice: Some(async_openai::types::ChatCompletionToolChoiceOption::Required),
-            presence_penalty: Some(1.5),
-            service_tier: None,
-        };
-        let relaxed = relaxed_without_forced_choice(&base).expect("a forced choice can be relaxed");
-        assert!(
-            relaxed.tool_choice.is_none(),
-            "the retry must leave the choice to the model"
-        );
-        assert_eq!(
-            relaxed.presence_penalty, base.presence_penalty,
-            "the retry must otherwise be the same request"
-        );
-        assert!(
-            relaxed_without_forced_choice(&RequestConfig {
-                tool_choice: None,
-                ..base
-            })
-            .is_none(),
-            "a request we never forced has nothing to retry"
-        );
-    }
-
-    /// Covers the DECISION, not the recording call site: this test remembers the
-    /// refusal itself, so deleting `remember_refusal` from the retry arm still
-    /// passes here. Reaching that line needs the async request path. What is
-    /// pinned is that a remembered refusal changes the next request.
-    #[test]
-    #[serial]
-    fn a_model_that_refused_once_is_not_asked_to_refuse_again() {
-        use super::{refuses_forced_choice_already, remember_refusal, tool_choice_for};
-        use async_openai::types::ChatCompletionToolChoiceOption;
-
-        let model = "test-model-that-refuses-forced-choice";
-        assert!(
-            !refuses_forced_choice_already(model),
-            "a model is only known to refuse after it has"
-        );
-        // Before: the choice is forced, so this model pays a refusal to learn.
-        assert!(matches!(
-            tool_choice_for(model, true, true, false),
-            Some(ChatCompletionToolChoiceOption::Required)
-        ));
-
-        remember_refusal(model);
-
-        // After: the refusal is a property of the model, so the next request
-        // skips the choice rather than spending a round trip rediscovering it.
-        assert!(refuses_forced_choice_already(model));
-        assert!(
-            tool_choice_for(model, true, true, false).is_none(),
-            "a model known to refuse must not be asked again"
-        );
-        // A model that never refused is unaffected.
-        assert!(matches!(
-            tool_choice_for("some-other-model", true, true, false),
-            Some(ChatCompletionToolChoiceOption::Required)
-        ));
-    }
-
-    #[test]
-    fn a_refusal_is_judged_on_the_response_body_not_the_terse_display() {
-        use super::refusal_text;
-        use crate::llms::LlmError;
-
-        // What a live run actually produced: Display strips the reason, so a
-        // detector reading the formatted error sees nothing to match on.
-        let refused = LlmError::BadRequest {
-            status: 400,
-            body: "{\"error\":{\"message\":\"Thinking mode does not support this tool_choice\"}}"
-                .to_string(),
-        };
-        assert_eq!(
-            refused.to_string(),
-            "bad request (status 400)",
-            "the terse Display is what made the retry inert"
-        );
-        assert!(
-            super::rejects_forced_tool_choice(&refusal_text(&refused)),
-            "the refusal must be recognised from the body the error carries"
-        );
-
-        // An error with no body still falls back to its own text.
-        let overflow = LlmError::ContextOverflow {
-            tokens: 10,
-            limit: 5,
-        };
-        assert!(
-            !super::rejects_forced_tool_choice(&refusal_text(&overflow)),
-            "an unrelated failure must not be read as a refusal"
-        );
-    }
-
-    #[test]
-    fn a_refused_forced_tool_choice_is_recognised_however_it_is_worded() {
-        use super::rejects_forced_tool_choice;
-        // Measured refusals. Three backends, three wordings, one shared parameter
-        // name; the third arrives nested inside a generic gateway envelope.
-        for msg in [
-            "Thinking mode does not support this tool_choice",
-            "tool_choice 'required' is incompatible with thinking enabled",
-            "Provider returned error; raw: the tool_choice parameter does not support being set to required in thinking mode",
-            // Named by behaviour rather than by parameter, and nested likewise.
-            "Provider returned error; raw: unable to submit request because the forced function calling (mode = ANY) is not supported",
-        ] {
-            assert!(
-                rejects_forced_tool_choice(msg),
-                "a refusal naming the parameter must be recognised: {msg}"
-            );
-        }
-        // A failure that is not about our choice of parameter must not be retried
-        // as though it were — the retry drops the guarantee the parameter buys.
-        for msg in [
-            "1 validation error for ToolDescription: description must be a string",
-            "context length exceeded",
-            "insufficient credits",
-        ] {
-            assert!(
-                !rejects_forced_tool_choice(msg),
-                "an unrelated failure must not be read as a refusal: {msg}"
-            );
-        }
-    }
-
-    #[test]
     fn force_tool_choice_only_when_schema_and_tools() {
         use super::force_tool_choice;
         use async_openai::types::ChatCompletionToolChoiceOption;
@@ -5113,7 +4476,6 @@ mod tests {
                 },
                 provider_backend: None,
                 shrink_info: None,
-                provider_usage: Default::default(),
             })
         }
     }
@@ -5184,7 +4546,6 @@ mod tests {
                 },
                 provider_backend: None,
                 shrink_info: None,
-                provider_usage: Default::default(),
             })
         }
     }
@@ -8103,19 +7464,11 @@ mod tests {
     }
 
     fn tool_names_for(round: u32, candidates: usize) -> Vec<String> {
-        tool_names_for_config(
+        let agent = super::ProposerEvaluatorAgent::new(
             AgentConfig {
                 name: "ALPHA".to_string(),
                 ..Default::default()
             },
-            round,
-            candidates,
-        )
-    }
-
-    fn tool_names_for_config(config: AgentConfig, round: u32, candidates: usize) -> Vec<String> {
-        let agent = super::ProposerEvaluatorAgent::new(
-            config,
             Box::new(CannedSummaryModel {
                 text: String::new(),
             }),
@@ -8141,99 +7494,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    #[test]
-    fn an_agent_whose_own_tools_share_a_name_refuses_to_start() {
-        // Deduplicating would mean choosing which tool the operator meant, and
-        // the wrong choice is silent: the agent runs, offers the name, and
-        // calls something else behind it. Better to not start.
-        let colliding = super::ProposerEvaluatorAgent::new(
-            AgentConfig {
-                name: "COLLIDER".to_string(),
-                // Adds a tool named `search_web`…
-                delegated_search: Some("web_search".to_string()),
-                ..Default::default()
-            },
-            Box::new(CannedSummaryModel {
-                text: String::new(),
-            }),
-            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
-            // …and so does this one.
-            vec![Box::new(crate::tools::DelegatedSearchTool::new(
-                Box::new(CannedSummaryModel {
-                    text: String::new(),
-                }),
-                &AgentConfig::default(),
-                "web_search",
-            ))],
-            vec![],
-        );
-
-        let refusal = colliding
-            .validate_tool_names()
-            .expect_err("two tools of one name cannot both be declared");
-        let said = format!("{refusal}");
-        assert!(
-            said.contains(crate::tools::delegated_search::LOCAL_TOOL_NAME),
-            "the refusal must name the tool at fault: {said}"
-        );
-        assert!(
-            said.contains("COLLIDER"),
-            "and the agent it belongs to: {said}"
-        );
-    }
-
-    #[test]
-    fn an_agent_whose_tools_are_distinct_starts() {
-        let fine = super::ProposerEvaluatorAgent::new(
-            AgentConfig {
-                name: "FINE".to_string(),
-                delegated_search: Some("web_search".to_string()),
-                ..Default::default()
-            },
-            Box::new(CannedSummaryModel {
-                text: String::new(),
-            }),
-            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
-            vec![],
-            vec![],
-        );
-        fine.validate_tool_names()
-            .expect("one tool per name is the ordinary case");
-    }
-
-    #[test]
-    fn an_agent_configured_for_delegated_search_is_given_the_tool() {
-        // The setting existed, was documented, and was read by nothing: an agent
-        // whose backend refuses to take its search tool alongside ours was left
-        // with no way to search at all, which reads as configured-and-working.
-        let names = tool_names_for_config(
-            AgentConfig {
-                name: "SEARCHER".to_string(),
-                delegated_search: Some("web_search".to_string()),
-                ..Default::default()
-            },
-            1,
-            0,
-        );
-        assert!(
-            names
-                .iter()
-                .any(|n| n == crate::tools::delegated_search::LOCAL_TOOL_NAME),
-            "a configured search tool must reach the agent: {names:?}"
-        );
-    }
-
-    #[test]
-    fn an_agent_without_delegated_search_is_given_no_search_tool() {
-        let names = tool_names_for(1, 0);
-        assert!(
-            !names
-                .iter()
-                .any(|n| n == crate::tools::delegated_search::LOCAL_TOOL_NAME),
-            "search is opt-in: {names:?}"
-        );
     }
 
     #[test]
@@ -8418,649 +7678,5 @@ mod tests {
         assert!(msg.contains("runs in constant time"));
         assert!(msg.contains("is provably optimal"));
         assert!(msg.contains("Candidate_B"));
-    }
-
-    /// A model that submitted as text gets the re-quote as a user message; a
-    /// native call is answered with a tool result, and any sibling call left
-    /// unanswered gets a stub so the history stays valid.
-    #[test]
-    fn a_requote_answers_the_submission_in_the_form_it_was_made() {
-        let user = ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
-            content: "evaluate".to_string().into(),
-            ..Default::default()
-        });
-        let as_text = super::continue_with_requote(
-            vec![
-                user.clone(),
-                ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
-                    content: Some("{\"evaluations\": []}".to_string().into()),
-                    ..Default::default()
-                }),
-            ],
-            "re-quote".to_string(),
-        );
-        assert!(matches!(
-            as_text.last(),
-            Some(ChatCompletionRequestMessage::User(_))
-        ));
-
-        let call = |id: &str, name: &str| ChatCompletionMessageToolCall {
-            id: id.to_string(),
-            r#type: ChatCompletionToolType::Function,
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
-        let native =
-            ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
-                tool_calls: Some(vec![
-                    call("call_a", "submit_batch_evaluation"),
-                    call("call_b", "update_scratchpad"),
-                ]),
-                ..Default::default()
-            });
-        let continued = super::continue_with_requote(vec![user, native], "re-quote".to_string());
-        let answered: Vec<_> = continued
-            .iter()
-            .filter_map(|m| match m {
-                ChatCompletionRequestMessage::Tool(t) => Some(t.tool_call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(answered, ["call_a", "call_b"]);
-    }
-
-    /// An unanchored quote is re-asked inside the same conversation: the seat
-    /// sees its own submission and the re-quote request after it, instead of
-    /// a fresh session in which it searches and decides again.
-    #[tokio::test]
-    async fn a_requote_continues_the_conversation_that_produced_the_evaluation() {
-        let model = RecordingScriptModel::with(vec![
-            (
-                String::new(),
-                Some((
-                    "submit_batch_evaluation",
-                    evaluation_args("-40", "runs in constant time", "j"),
-                )),
-            ),
-            (
-                String::new(),
-                Some((
-                    "submit_batch_evaluation",
-                    evaluation_args("-40", "sorts the list in linear time", "j"),
-                )),
-            ),
-        ]);
-        crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
-            .await
-            .expect("the re-quoted evaluation is accepted");
-
-        let requests = model.requests();
-        assert_eq!(requests.len(), 2);
-        let first = serde_json::to_value(&requests[0]).expect("serializes");
-        let second = serde_json::to_value(&requests[1]).expect("serializes");
-        let (first, second) = (first.as_array().unwrap(), second.as_array().unwrap());
-        assert_eq!(
-            &second[..first.len()],
-            &first[..],
-            "the re-quote request starts with the original conversation"
-        );
-        let submitted = &second[first.len()];
-        assert_eq!(submitted["role"], "assistant");
-        assert_eq!(
-            submitted["tool_calls"][0]["function"]["name"],
-            "submit_batch_evaluation"
-        );
-        let feedback = second.last().unwrap();
-        assert_eq!(feedback["role"], "tool");
-        let feedback = feedback["content"].as_str().unwrap_or_default();
-        assert!(feedback.contains("runs in constant time"), "{feedback}");
-        assert!(feedback.contains("VERBATIM"), "{feedback}");
-    }
-
-    /// Captures the tool schemas of every request, so a test can assert what
-    /// actually goes on the wire rather than what the assembly code looks like
-    /// it should produce.
-    #[derive(Clone, Debug, Default)]
-    struct ToolCapturingModel {
-        seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
-    }
-
-    #[async_trait]
-    impl AiModel for ToolCapturingModel {
-        async fn chat_completion(
-            &self,
-            _agent: &AgentConfig,
-            request_config: RequestConfig,
-        ) -> Result<ChatCompletionResult, LlmError> {
-            self.seen.lock().expect("lock").push(
-                request_config
-                    .tools
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|t| t.function.name.clone())
-                    .collect(),
-            );
-            CannedSummaryModel {
-                text: String::new(),
-            }
-            .chat_completion(
-                _agent,
-                RequestConfig {
-                    messages: vec![],
-                    tools: None,
-                    tool_choice: None,
-                    presence_penalty: None,
-                    service_tier: None,
-                },
-            )
-            .await
-        }
-    }
-
-    /// Answers each request with the next scripted reply: its text or
-    /// `submit_proposal` call, its token counts, and the cost the provider
-    /// reported for it, if any.
-    #[derive(Clone, Debug)]
-    struct ScriptedCostModel {
-        replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedReply>>>,
-    }
-
-    #[derive(Clone, Debug)]
-    struct ScriptedReply {
-        proposal_args: Option<&'static str>,
-        text: &'static str,
-        prompt_tokens: u32,
-        completion_tokens: u32,
-        cached_tokens: u32,
-        reported_cost_usd: Option<f64>,
-    }
-
-    #[async_trait]
-    impl AiModel for ScriptedCostModel {
-        async fn chat_completion(
-            &self,
-            _agent: &AgentConfig,
-            _request_config: RequestConfig,
-        ) -> Result<ChatCompletionResult, LlmError> {
-            let reply = self
-                .replies
-                .lock()
-                .expect("lock")
-                .pop_front()
-                .expect("the script has a reply for every call");
-            Ok(ChatCompletionResult {
-                response: CreateChatCompletionResponse {
-                    id: "scripted".into(),
-                    object: "chat.completion".into(),
-                    created: 0,
-                    model: "scripted".into(),
-                    choices: vec![ChatChoice {
-                        index: 0,
-                        message: ChatCompletionResponseMessage {
-                            role: Role::Assistant,
-                            content: Some(reply.text.to_string()),
-                            tool_calls: reply.proposal_args.map(|args| {
-                                vec![ChatCompletionMessageToolCall {
-                                    id: "call_1".into(),
-                                    r#type: ChatCompletionToolType::Function,
-                                    function: FunctionCall {
-                                        name: "submit_proposal".into(),
-                                        arguments: args.into(),
-                                    },
-                                }]
-                            }),
-                            #[allow(deprecated)]
-                            function_call: None,
-                            refusal: None,
-                            audio: None,
-                        },
-                        finish_reason: Some(if reply.proposal_args.is_some() {
-                            OAFinishReason::ToolCalls
-                        } else {
-                            OAFinishReason::Stop
-                        }),
-                        logprobs: None,
-                    }],
-                    usage: Some(CompletionUsage {
-                        prompt_tokens: reply.prompt_tokens,
-                        completion_tokens: reply.completion_tokens,
-                        total_tokens: reply.prompt_tokens + reply.completion_tokens,
-                        prompt_tokens_details: Some(async_openai::types::PromptTokensDetails {
-                            audio_tokens: None,
-                            cached_tokens: Some(reply.cached_tokens),
-                        }),
-                        completion_tokens_details: None,
-                    }),
-                    service_tier: None,
-                    system_fingerprint: None,
-                },
-                raw_request: String::new(),
-                timing: TimingMetadata {
-                    ttft_ms: None,
-                    generation_ms: None,
-                },
-                provider_backend: None,
-                shrink_info: None,
-                provider_usage: crate::llms::ProviderUsage {
-                    cost_usd: reply.reported_cost_usd,
-                    cached_tokens: Some(reply.cached_tokens),
-                    ..Default::default()
-                },
-            })
-        }
-    }
-
-    fn proposer_with(
-        replies: Vec<ScriptedReply>,
-        input: Option<f64>,
-        output: Option<f64>,
-    ) -> super::ProposerEvaluatorAgent {
-        super::ProposerEvaluatorAgent::new(
-            AgentConfig {
-                name: "Jurist42".to_string(),
-                input_price_per_mtok: input,
-                output_price_per_mtok: output,
-                max_retries: Some(3),
-                ..Default::default()
-            },
-            Box::new(ScriptedCostModel {
-                replies: std::sync::Arc::new(std::sync::Mutex::new(replies.into())),
-            }),
-            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
-            vec![],
-            vec![],
-        )
-    }
-
-    const VALID_PROPOSAL: &str = r#"{"thought_process": "t", "solution_content": "s"}"#;
-
-    fn seat_context() -> AgentContext {
-        AgentContext {
-            session_id: Some("room-f83fbad4".to_string()),
-            ..Default::default()
-        }
-    }
-
-    /// A seat's cost is every call behind its answer: what the provider
-    /// reported where it did, the seat's own price against the call's tokens
-    /// where it did not — never nothing for a silent call, and never only the
-    /// attempt that finally parsed.
-    #[tokio::test]
-    async fn a_proposal_costs_every_call_reported_or_priced_at_the_seats_rate() {
-        let agent = proposer_with(
-            vec![
-                ScriptedReply {
-                    proposal_args: None,
-                    text: "not json at all",
-                    prompt_tokens: 1000,
-                    completion_tokens: 100,
-                    cached_tokens: 0,
-                    reported_cost_usd: Some(0.02),
-                },
-                ScriptedReply {
-                    proposal_args: Some(VALID_PROPOSAL),
-                    text: "",
-                    prompt_tokens: 2000,
-                    completion_tokens: 400,
-                    cached_tokens: 1000,
-                    reported_cost_usd: None,
-                },
-            ],
-            Some(2.0),
-            Some(10.0),
-        );
-        let proposal = crate::agents::NsedAgent::propose(&agent, &seat_context())
-            .await
-            .expect("the second attempt parses");
-        let usage = proposal.token_usage_stats.expect("usage");
-        assert_eq!((usage.input_tokens, usage.output_tokens), (3000, 500));
-        assert_eq!(
-            usage.reported_cost_usd,
-            Some(0.02),
-            "the failed attempt's reported cost is kept"
-        );
-        // 2,000 input (its cached 1,000 included, at the full input rate) × $2/M
-        // + 400 output × $10/M.
-        let estimated = usage.estimated_cost_usd.expect("the silent call is priced");
-        assert!((estimated - 0.008).abs() < 1e-12, "{estimated}");
-    }
-
-    /// With no price on file a silent call cannot be valued: the seat says so
-    /// (`None`) rather than reporting it as free.
-    #[tokio::test]
-    async fn a_silent_call_on_a_seat_without_a_price_is_left_unknown() {
-        let agent = proposer_with(
-            vec![ScriptedReply {
-                proposal_args: Some(VALID_PROPOSAL),
-                text: "",
-                prompt_tokens: 2000,
-                completion_tokens: 400,
-                cached_tokens: 0,
-                reported_cost_usd: None,
-            }],
-            None,
-            None,
-        );
-        let proposal = crate::agents::NsedAgent::propose(&agent, &seat_context())
-            .await
-            .expect("parses");
-        let usage = proposal.token_usage_stats.expect("usage");
-        assert_eq!(
-            (usage.reported_cost_usd, usage.estimated_cost_usd),
-            (None, None)
-        );
-    }
-
-    /// Present so the room's tools are injected; never actually called here.
-    #[derive(Debug)]
-    struct SilentUserToolHandler;
-
-    #[async_trait]
-    impl crate::agents::UserToolHandlerTrait for SilentUserToolHandler {
-        async fn handle_call(
-            &self,
-            _tool_name: &str,
-            _arguments_json: &str,
-            _round: u32,
-            _phase: crate::agents::DeliberationPhase,
-        ) -> String {
-            String::new()
-        }
-    }
-
-    /// A deliberating seat must never name one function twice.
-    ///
-    /// Corepunk23's shape, from the live fleet: `delegated_search` set, and
-    /// the two tools the front end exposes on a room. The provider answers
-    /// `Duplicate function declaration found` and every propose fails — not
-    /// only the searches — so the assertion is on the schemas that leave the
-    /// agent, which is the only place the whole set is visible at once.
-    #[tokio::test]
-    async fn a_propose_never_declares_one_function_twice() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let agent = super::ProposerEvaluatorAgent::new(
-            AgentConfig {
-                name: "Corepunk23".to_string(),
-                delegated_search: Some("web_search".to_string()),
-                ..Default::default()
-            },
-            Box::new(ToolCapturingModel { seen: seen.clone() }),
-            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
-            vec![],
-            vec![],
-        );
-
-        let context = AgentContext {
-            // Round two with a store and candidates: the shape that injects
-            // every protocol tool, which round one does not.
-            round_number: 2,
-            total_rounds: 3,
-            store: Some(std::sync::Arc::new(EmptyStore)),
-            candidates: vec![crate::agents::CandidateProposal {
-                id: "Candidate_0".to_string(),
-                proposal: crate::agents::Proposal::default(),
-            }],
-            session_id: Some("room-be6f6448".to_string()),
-            user_tools: ["dm_user", "query_history"]
-                .iter()
-                .map(|name| crate::agents::UserToolDefinition {
-                    name: (*name).to_string(),
-                    description: "exposed by the front end".to_string(),
-                    parameters: None,
-                    strict: None,
-                })
-                .collect(),
-            user_tool_handler: Some(std::sync::Arc::new(SilentUserToolHandler)),
-            ..Default::default()
-        };
-
-        let _ = crate::agents::NsedAgent::propose(&agent, &context).await;
-
-        let requests = seen.lock().expect("lock").clone();
-        assert!(
-            !requests.is_empty(),
-            "the agent never reached the model, so nothing was measured"
-        );
-        for names in &requests {
-            let mut sorted = names.clone();
-            sorted.sort();
-            let mut unique = sorted.clone();
-            unique.dedup();
-            assert_eq!(
-                sorted, unique,
-                "a function is declared more than once: {sorted:?}"
-            );
-        }
-    }
-
-    /// One scripted reply: plain text, or a call to the named tool.
-    type ScriptStep = (String, Option<(&'static str, String)>);
-
-    /// Answers each request with the next scripted reply and keeps the
-    /// messages of every request it was sent.
-    #[derive(Clone, Debug, Default)]
-    struct RecordingScriptModel {
-        replies: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptStep>>>,
-        requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<ChatCompletionRequestMessage>>>>,
-    }
-
-    impl RecordingScriptModel {
-        fn with(replies: Vec<ScriptStep>) -> Self {
-            Self {
-                replies: std::sync::Arc::new(std::sync::Mutex::new(replies.into())),
-                ..Default::default()
-            }
-        }
-
-        fn requests(&self) -> Vec<Vec<ChatCompletionRequestMessage>> {
-            self.requests.lock().expect("lock").clone()
-        }
-    }
-
-    #[async_trait]
-    impl AiModel for RecordingScriptModel {
-        async fn chat_completion(
-            &self,
-            _agent: &AgentConfig,
-            request_config: RequestConfig,
-        ) -> Result<ChatCompletionResult, LlmError> {
-            self.requests
-                .lock()
-                .expect("lock")
-                .push(request_config.messages);
-            let (text, call) = self
-                .replies
-                .lock()
-                .expect("lock")
-                .pop_front()
-                .expect("the script has a reply for every call");
-            Ok(ChatCompletionResult {
-                response: CreateChatCompletionResponse {
-                    id: "scripted".into(),
-                    object: "chat.completion".into(),
-                    created: 0,
-                    model: "scripted".into(),
-                    choices: vec![ChatChoice {
-                        index: 0,
-                        message: ChatCompletionResponseMessage {
-                            role: Role::Assistant,
-                            content: Some(text),
-                            tool_calls: call.as_ref().map(|(name, args)| {
-                                vec![ChatCompletionMessageToolCall {
-                                    id: "call_1".into(),
-                                    r#type: ChatCompletionToolType::Function,
-                                    function: FunctionCall {
-                                        name: (*name).into(),
-                                        arguments: args.clone(),
-                                    },
-                                }]
-                            }),
-                            #[allow(deprecated)]
-                            function_call: None,
-                            refusal: None,
-                            audio: None,
-                        },
-                        finish_reason: Some(if call.is_some() {
-                            OAFinishReason::ToolCalls
-                        } else {
-                            OAFinishReason::Stop
-                        }),
-                        logprobs: None,
-                    }],
-                    usage: None,
-                    service_tier: None,
-                    system_fingerprint: None,
-                },
-                raw_request: String::new(),
-                timing: TimingMetadata {
-                    ttft_ms: None,
-                    generation_ms: None,
-                },
-                provider_backend: None,
-                shrink_info: None,
-                provider_usage: crate::llms::ProviderUsage::default(),
-            })
-        }
-    }
-
-    fn seat_on(model: &RecordingScriptModel) -> super::ProposerEvaluatorAgent {
-        super::ProposerEvaluatorAgent::new(
-            AgentConfig {
-                name: "Seat7".to_string(),
-                max_retries: Some(3),
-                ..Default::default()
-            },
-            Box::new(model.clone()),
-            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
-            vec![],
-            vec![],
-        )
-    }
-
-    const PROPOSAL_TEXT: &str = "The system sorts the list in linear time.";
-
-    fn evaluation_context() -> AgentContext {
-        AgentContext {
-            session_id: Some("room-5c1e0a72".to_string()),
-            ..ctx_with_candidate(PROPOSAL_TEXT, "t")
-        }
-    }
-
-    fn evaluation_args(weight: &str, cite: &str, justification: &str) -> String {
-        format!(
-            r#"{{"evaluations": [{{"agent_id": "Candidate_A", "endorsement_weight": {weight}, "justification": "{justification}", "claim_assessments": [{{"claim": "{cite}", "verdict": "verified", "reason": "r"}}], "disagreements": []}}]}}"#
-        )
-    }
-
-    fn text_of(message: &ChatCompletionRequestMessage) -> String {
-        serde_json::to_value(message)
-            .ok()
-            .and_then(|value| value["content"].as_str().map(str::to_string))
-            .unwrap_or_default()
-    }
-
-    /// A seat that writes its terminal call as text with a `+`-signed weight
-    /// (`"endorsement_weight": +95`) is answered by the repair step, not by
-    /// another request to the model.
-    #[tokio::test]
-    async fn a_text_tool_call_with_a_plus_signed_weight_is_repaired_without_a_retry() {
-        let (score, requests) = evaluate_text_tool_call_with_weight("+95").await;
-        assert_eq!(score, 1.0, "the sole evaluation endorses");
-        assert_eq!(requests, 1, "no retry was spent");
-    }
-
-    /// A negative weight written with a Unicode minus and a space
-    /// (`"endorsement_weight": − 40`) stays negative after the repair.
-    #[tokio::test]
-    async fn a_text_tool_call_with_a_unicode_minus_weight_is_repaired_without_a_retry() {
-        let (score, requests) = evaluate_text_tool_call_with_weight("\u{2212} 40").await;
-        assert_eq!(score, -1.0, "the sole evaluation opposes");
-        assert_eq!(requests, 1, "no retry was spent");
-    }
-
-    /// Evaluates one text tool call carrying `weight` as written, returning
-    /// the evaluation's score and the number of model requests made.
-    async fn evaluate_text_tool_call_with_weight(weight: &str) -> (f32, usize) {
-        let args = evaluation_args(weight, "sorts the list in linear time", "j");
-        let model = RecordingScriptModel::with(vec![(
-            format!(
-                "<tool_call>\n{{\"name\": \"submit_batch_evaluation\", \"arguments\": {args}}}\n</tool_call>"
-            ),
-            None,
-        )]);
-        let evals = crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
-            .await
-            .expect("the repaired answer is accepted");
-        assert_eq!(evals.len(), 1);
-        (evals[0].1.score, model.requests().len())
-    }
-
-    /// The retry after unparseable JSON names the parse error and quotes the
-    /// text around it, even when that text lies past the start of the answer.
-    #[tokio::test]
-    async fn a_parse_failure_retry_quotes_the_offending_fragment() {
-        let long = "x".repeat(1500);
-        let broken = format!(
-            r#"{{"evaluations": [{{"agent_id": "Candidate_A", "justification": "{long}", "endorsement_weight": high, "claim_assessments": [], "disagreements": []}}]}}"#
-        );
-        let expected_error = serde_json::from_str::<serde_json::Value>(&broken)
-            .expect_err("the answer is unparseable")
-            .to_string();
-        let model = RecordingScriptModel::with(vec![
-            (String::new(), Some(("submit_batch_evaluation", broken))),
-            (
-                String::new(),
-                Some((
-                    "submit_batch_evaluation",
-                    evaluation_args("80", "sorts the list in linear time", "j"),
-                )),
-            ),
-        ]);
-        crate::agents::NsedAgent::evaluate(&seat_on(&model), &evaluation_context())
-            .await
-            .expect("the second answer is accepted");
-
-        let requests = model.requests();
-        assert_eq!(requests.len(), 2);
-        let feedback = text_of(requests[1].last().expect("a retry message"));
-        assert!(feedback.contains(&expected_error), "{feedback}");
-        assert!(
-            feedback.contains("⟪HERE⟫")
-                && feedback
-                    .replace("⟪HERE⟫", "")
-                    .contains(r#""endorsement_weight": high"#),
-            "quotes the fragment: {feedback}"
-        );
-        assert!(feedback.contains("`submit_batch_evaluation`"), "{feedback}");
-    }
-
-    #[tokio::test]
-    async fn a_prose_answer_retry_says_the_answer_must_be_the_tool_call() {
-        let model = RecordingScriptModel::with(vec![
-            ("The answer is forty-two.".to_string(), None),
-            (
-                String::new(),
-                Some((
-                    "submit_proposal",
-                    r#"{"thought_process": "t", "solution_content": "s"}"#.to_string(),
-                )),
-            ),
-        ]);
-        crate::agents::NsedAgent::propose(&seat_on(&model), &seat_context())
-            .await
-            .expect("the second answer is accepted");
-
-        let requests = model.requests();
-        let feedback = text_of(requests[1].last().expect("a retry message"));
-        assert!(
-            feedback.contains("not a `submit_proposal` call"),
-            "{feedback}"
-        );
-        assert!(
-            feedback.contains("expected value at line 1 column 1"),
-            "{feedback}"
-        );
     }
 }

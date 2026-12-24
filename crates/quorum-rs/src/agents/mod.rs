@@ -1,9 +1,7 @@
 pub mod cite;
 pub mod claude_recovery;
-pub(crate) mod codex_agent;
 pub mod config;
 pub mod exec_agent;
-pub mod limits;
 pub mod mcp_agent;
 pub mod mcp_tools;
 pub mod nsed_agent;
@@ -17,7 +15,6 @@ pub use user_tools::{NatsUserToolHandlerFactory, UserToolHandler, toolcalls_buck
 
 use anyhow::Result;
 use async_trait::async_trait;
-use quorum_crypto_core::envelope::EnvelopeSignature;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -53,23 +50,6 @@ pub struct AgentContext {
     /// User-defined tool definitions for this job. Empty if none registered.
     #[serde(default)]
     pub user_tools: Vec<UserToolDefinition>,
-    /// Provider service tier requested for this job, overriding the agent's
-    /// own setting. `None` leaves the agent config alone.
-    ///
-    /// Carried per job rather than per agent because it is the caller's
-    /// cost-versus-latency choice, not a property of the model: the same
-    /// council may be run cheaply and slowly for a background question, or at
-    /// the default tier when someone is waiting.
-    #[serde(default)]
-    pub service_tier: Option<String>,
-    /// The date the orchestrator issued this task, as `YYYY-MM-DD`.
-    ///
-    /// Stamped server-side rather than read from the agent's own clock: agents
-    /// run wherever they run, and a per-agent clock lets two seats in one round
-    /// disagree about what day it is. `None` for callers that stamp none, which
-    /// renders no clock at all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issued_at: Option<String>,
     /// Remaining phase budget in seconds at the time the task was published.
     /// The agent uses this as the upper bound for user tool call wait times.
     #[serde(default)]
@@ -85,13 +65,6 @@ pub struct AgentContext {
     /// the stable thread id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
-    /// Generic per-job variables, passed through from the job manifest.
-    ///
-    /// The protocol carries them; it does not interpret them. A team's own
-    /// agent crate reads the variables it understands and ignores the rest,
-    /// which is what keeps deployment-specific behaviours out of this SDK.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub variables: std::collections::BTreeMap<String, String>,
     /// The new turn only (this job's incremental user message), when the thread's
     /// prior turns already live in the resumed claude session. Used as the delta
     /// prompt's task on a resumed session so we don't re-send the whole flattened
@@ -293,16 +266,6 @@ pub struct OperatorAnnotation {
     /// **Required** for `Edit` annotations — enforced by [`Self::validate()`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_content_hash: Option<String>,
-    /// Signatures over the annotated content. A list, not a single signature,
-    /// because the audit envelope this feeds is already multi-signature: a classical
-    /// and a post-quantum signature over the same edit are separate entries, so a
-    /// reader can see which algorithms actually covered it. Each entry names its own
-    /// algorithm, which is what [`quorum_crypto_core::VerifierRegistry`] dispatches
-    /// on, and its [`SignerRole`] — `Operator` for a human approving a buffer
-    /// release. Empty means unsigned; whether unsigned is *acceptable* is the
-    /// release path's decision, not this type's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signatures: Vec<EnvelopeSignature>,
 }
 
 impl OperatorAnnotation {
@@ -310,24 +273,10 @@ impl OperatorAnnotation {
     ///
     /// - `Edit` annotations **must** carry a non-empty `original_content_hash`.
     /// - `Comment` annotations have no additional requirements.
-    /// - every signature names its algorithm, key and signature bytes.
     ///
     /// This is enforced at API boundaries (HITL buffer edit handler), not on
     /// deserialization, to preserve backward compat with `#[serde(default)]`.
     pub fn validate(&self) -> Result<(), String> {
-        // Blank counts as absent: an empty string satisfies a presence check while
-        // carrying nothing, which is what turns a fail-closed check fail-open.
-        for (i, sig) in self.signatures.iter().enumerate() {
-            for (field, value) in [
-                ("algorithm", &sig.algorithm),
-                ("public_key", &sig.public_key),
-                ("signature", &sig.signature),
-            ] {
-                if value.is_empty() {
-                    return Err(format!("signature {i} has no {field}"));
-                }
-            }
-        }
         if self.annotation_type == AnnotationType::Edit {
             match &self.original_content_hash {
                 Some(hash) if !hash.is_empty() => Ok(()),
@@ -341,81 +290,10 @@ impl OperatorAnnotation {
     }
 }
 
-/// What a proposal's `content` is.
-///
-/// A deliberation can carry its answer as text, or carry an address and leave the
-/// answer where it already lives. The second is what lets a party settle a job
-/// without reading it — and what stops a copy drifting from the thing it copied.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema, Default,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalType {
-    /// `content` is the answer itself. The default, and what every existing
-    /// producer means, so an older payload keeps its meaning.
-    #[default]
-    Text,
-    /// `content` is a URI naming where the answer is, not the answer.
-    ///
-    /// The proposal is already signed on the audit trail, so an address carried
-    /// this way is an attested claim about where a seat's answer lives — no
-    /// separate claim channel, and nothing to reconcile, because the thing judged
-    /// and the thing named are one object.
-    ///
-    /// **A reader that scores `content` must resolve it first.** Evaluator context
-    /// is built from `content` today (`tools::context`, `agents::mcp_agent`), so a
-    /// URI reaches an evaluator as a string unless the substrate injects the
-    /// resolved answer for judging. Producing this type without that in place
-    /// scores the address instead of the answer.
-    ///
-    /// **Resolution must not reveal authorship.** Evaluators score anonymised
-    /// candidates on purpose: a seat that can tell whose work it is judging can
-    /// favour an ally or bury a rival, and the scores stop measuring the answer.
-    /// An address into a shared repository leaks that by default — the branch is
-    /// `job/{job}/{agent}`, the commit carries an author, and a collaborator can
-    /// read both. So a URI is an **opaque handle to be resolved**, never a hint to
-    /// dereference directly: whatever resolves it owes the caller the answer
-    /// without the author. Until a resolver enforces that, this type is sound for
-    /// settling a winner — where authorship is already public — and unsound for
-    /// evaluation.
-    ///
-    /// **Carry a scheme.** The substrate a handle resolves through is expected to
-    /// change — a shared store serving opaque blobs is what makes anonymity and
-    /// confidentiality hold at once, with the repository kept as a merge target
-    /// rather than the thing evaluators read. Encoding the scheme in the handle
-    /// makes that a dispatch change rather than a format migration, so producers
-    /// should emit `<scheme>://…` and readers should refuse a bare path: a handle
-    /// with no scheme names a substrate nobody agreed on.
-    Uri,
-}
-
-impl ProposalType {
-    /// Whether this is the default, and so may be left off the wire.
-    ///
-    /// Serialization asks this: a record that omits the field is byte-identical to
-    /// one written before the field existed, which is what keeps historical
-    /// commitments verifiable.
-    pub fn is_text(&self) -> bool {
-        matches!(self, Self::Text)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
 pub struct Proposal {
     pub thought_process: String,
     pub content: String,
-    /// Whether `content` is the answer or an address for it. Defaults to
-    /// [`ProposalType::Text`], so a payload that predates this field is unchanged.
-    ///
-    /// Omitted when it is `Text`, which is not cosmetic: a proposal's serialized
-    /// bytes are what commitments are computed over, so emitting a field every
-    /// existing record lacks would move every historical digest and stop already
-    /// issued commitments verifying.
-    #[serde(default, skip_serializing_if = "ProposalType::is_text")]
-    pub proposal_type: ProposalType,
-    /// Explicit SKIP answer — see `docs/reference/skip.md`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skipped: bool,
     /// Restore scratchpad field to ensure benchmarks can capture it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_scratchpad: Option<String>,
@@ -435,12 +313,6 @@ pub struct Proposal {
     ///     distinguish partial fallbacks from full completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
-    /// Backend that actually served this proposal, when the provider names
-    /// one. Persisted with the round so a finished deliberation can answer
-    /// where each part of it ran — an allowlist states intent, this states
-    /// what happened.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub served_by: Option<String>,
     /// Wall-clock instant the agent published this proposal, in
     /// milliseconds since the Unix epoch. Populated by the agent worker
     /// at publish time so the orchestrator can compute propagation
@@ -454,30 +326,6 @@ pub struct Proposal {
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
-    /// What the provider said this work cost, in USD, summed over every call
-    /// behind it. `None` when the backend reports no cost — self-hosted and
-    /// direct-to-vendor endpoints never do — and a consumer must then fall
-    /// back to pricing the token counts itself rather than reading it as free.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_cost_usd: Option<f64>,
-    /// What the calls the provider did not price would cost at the agent's
-    /// configured rates, summed. The work's cost is this plus
-    /// `reported_cost_usd`; `None` when every call was reported, or when a
-    /// silent call had no price on file to value it by.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimated_cost_usd: Option<f64>,
-    /// Prompt tokens the provider served from its cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_tokens: Option<u32>,
-    /// Prompt tokens the provider wrote into its cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_tokens: Option<u32>,
-    /// What a CLI agent (Claude Code) valued this work at, in USD at API list
-    /// prices, for work paid from the agent owner's own account: the plan or
-    /// key signed in to the CLI. It is a figure for the owner's reports and
-    /// planning; the owner's provider bills that account directly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub own_account_cost_usd: Option<f64>,
 }
 
 // =============================================================================
@@ -655,11 +503,6 @@ pub struct DisagreementPoint {
     pub evaluator_position: String,
     /// How confident the evaluator is in their counter-position.
     pub confidence: Confidence,
-    /// Where the disputed quote was located in the proposal, filled in by
-    /// citation grounding — same contract as [`ClaimAssessment::anchor`].
-    /// Models do not supply this; anything they send is overwritten.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor: Option<ClaimAnchor>,
 }
 
 /// Per-category signed quality scores (-100 to +100 scale, same as endorsement_weight).
@@ -668,18 +511,11 @@ pub struct DisagreementPoint {
 /// positive = this dimension supports it. Used for diagnostic breakdown.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
 pub struct CategoryScores {
-    #[serde(default)]
     pub correctness: f32,
-    #[serde(default)]
     pub completeness: f32,
-    #[serde(default)]
     pub novelty: f32,
-    #[serde(default)]
     pub feasibility: f32,
-    #[serde(default)]
     pub evidence_quality: f32,
-    #[serde(default)]
-    pub conciseness: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
@@ -819,7 +655,6 @@ pub fn build_structured_feedback(evaluations: &[EvaluationRecord]) -> Structured
             cat_totals.novelty += cs.novelty;
             cat_totals.feasibility += cs.feasibility;
             cat_totals.evidence_quality += cs.evidence_quality;
-            cat_totals.conciseness += cs.conciseness;
             cat_count += 1;
         }
 
@@ -879,7 +714,6 @@ pub fn build_structured_feedback(evaluations: &[EvaluationRecord]) -> Structured
             novelty: cat_totals.novelty / cat_count as f32,
             feasibility: cat_totals.feasibility / cat_count as f32,
             evidence_quality: cat_totals.evidence_quality / cat_count as f32,
-            conciseness: cat_totals.conciseness / cat_count as f32,
         })
     } else {
         None
@@ -1075,20 +909,6 @@ pub trait NsedAgent: Send + Sync + Debug + dyn_clone::DynClone {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal>;
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>>;
     fn name(&self) -> String;
-
-    /// Implementation-owned strategy hook: whether to work this task or
-    /// answer it with an explicit SKIP. The SDK only pipes the decision —
-    /// see `docs/reference/skip.md`.
-    fn task_disposition(&self, _context: &AgentContext, _action: &str) -> TaskDisposition {
-        TaskDisposition::Work
-    }
-}
-
-/// Answer of [`NsedAgent::task_disposition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskDisposition {
-    Work,
-    Skip,
 }
 
 dyn_clone::clone_trait_object!(NsedAgent);
@@ -1230,22 +1050,6 @@ pub struct AgentHeartbeat {
     /// `health.state == Down`.
     #[serde(default)]
     pub health: AgentHealth,
-    /// Endpoints this agent restricts itself to, if any. Empty means the
-    /// request may be served by whichever endpoint the provider selects.
-    ///
-    /// Reported so a reader can tell where an agent's traffic goes without
-    /// holding a copy of its configuration — the agent is the only party that
-    /// knows what it pinned.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_endpoints: Vec<String>,
-    /// This agent's public key, hex-encoded, as declared in its config.
-    ///
-    /// Reported here because the orchestrator holds no copy of an agent's config:
-    /// the heartbeat is how the key reaches the registry that later has to decide
-    /// whether a signature came from the agent it names. Absent means the agent
-    /// declared none, which is not the same as one that failed to load.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_pubkey: Option<String>,
     /// Job ID if currently processing, else None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_job: Option<String>,
@@ -1306,10 +1110,6 @@ pub struct AgentHeartbeat {
     /// Signing schemes this agent supports (placeholder for #115).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_schemes: Vec<String>,
-    /// `Some(true)` when the agent's provider is the simulated one, which
-    /// answers by script without calling a model. Absent on older agents.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub simulated: Option<bool>,
 }
 
 /// Ping message published by the orchestrator so agents can verify it is alive.
@@ -1397,160 +1197,6 @@ pub fn calculate_qv_score(raw_weight: f32, total_weight: f32) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
-
-    /// A payload written before proposals had a type still means what it meant.
-    ///
-    /// The type decides whether `content` is the answer or an address for it, so a
-    /// missing field defaulting to anything but `Text` would silently reinterpret
-    /// every stored proposal as a URI.
-    #[test]
-    fn a_proposal_without_a_type_is_still_text() {
-        let older = r#"{"thought_process":"why","content":"the answer itself"}"#;
-        let p: Proposal = serde_json::from_str(older).expect("an older payload parses");
-        assert_eq!(p.proposal_type, ProposalType::Text);
-        assert_eq!(p.content, "the answer itself");
-
-        // And a proposal that names where its answer lives says so explicitly.
-        let addressed = r#"{"thought_process":"why","content":"obj://thread-7/answer@9f2c1b","proposal_type":"uri"}"#;
-        let p: Proposal = serde_json::from_str(addressed).expect("an addressed payload parses");
-        assert_eq!(p.proposal_type, ProposalType::Uri);
-
-        // Round-trips, so a relay cannot quietly turn an address back into text.
-        let back: Proposal = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-        assert_eq!(back.proposal_type, ProposalType::Uri);
-        assert_eq!(back.content, "obj://thread-7/answer@9f2c1b");
-
-        // A text proposal serializes without the field at all. Commitments are
-        // computed over these bytes, so emitting a field every historical record
-        // lacks would move every past digest and break verification of
-        // commitments already issued.
-        let text = Proposal {
-            thought_process: "why".into(),
-            content: "the answer itself".into(),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&text).unwrap();
-        assert!(
-            !json.contains("proposal_type"),
-            "a text proposal is byte-identical to one written before the field existed: {json}"
-        );
-    }
-    #[test]
-    fn a_proposal_records_which_backend_served_it() {
-        // An allowlist states where a request was permitted to go; this
-        // states where it went. Persisted with the round so the answer
-        // survives the deliberation.
-        let p = Proposal {
-            content: "answer".into(),
-            served_by: Some("some-host/some-region".into()),
-            ..Default::default()
-        };
-        let back: Proposal = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
-        assert_eq!(back.served_by.as_deref(), Some("some-host/some-region"));
-
-        // Providers that name no backend leave it absent rather than empty,
-        // and proposals written before the field still deserialize.
-        let bare = serde_json::to_value(Proposal::default()).unwrap();
-        assert!(bare.get("served_by").is_none());
-        let back: Proposal = serde_json::from_value(bare).unwrap();
-        assert!(back.served_by.is_none());
-    }
-
-    #[test]
-    fn pinned_endpoints_survive_the_wire_and_stay_absent_when_empty() {
-        let json = serde_json::to_string(&AgentHeartbeat {
-            pinned_endpoints: vec!["some-host/some-region".to_string()],
-            ..Default::default()
-        })
-        .unwrap();
-        let back: AgentHeartbeat = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.pinned_endpoints, vec!["some-host/some-region"]);
-
-        let bare = serde_json::to_value(AgentHeartbeat::default()).unwrap();
-        assert!(bare.get("pinned_endpoints").is_none());
-        let back: AgentHeartbeat = serde_json::from_value(bare).unwrap();
-        assert!(back.pinned_endpoints.is_empty());
-    }
-
-    /// The heartbeat is how a key reaches the orchestrator's registry — an agent's
-    /// config is not something the orchestrator holds a copy of. An agent that
-    /// declares no key must stay absent from the wire rather than announce a null
-    /// one, which reads as a key that failed to load.
-    #[test]
-    fn an_agent_pubkey_survives_the_wire_and_stays_absent_when_unset() {
-        let json = serde_json::to_string(&AgentHeartbeat {
-            agent_pubkey: Some("0x02aa".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        let back: AgentHeartbeat = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.agent_pubkey.as_deref(), Some("0x02aa"));
-
-        let bare = serde_json::to_value(AgentHeartbeat::default()).unwrap();
-        assert!(bare.get("agent_pubkey").is_none());
-        let back: AgentHeartbeat = serde_json::from_value(bare).unwrap();
-        assert!(back.agent_pubkey.is_none());
-    }
-
-    #[test]
-    fn a_simulated_agent_says_so_and_an_older_heartbeat_reads_as_unknown() {
-        let json = serde_json::to_string(&AgentHeartbeat {
-            simulated: Some(true),
-            ..Default::default()
-        })
-        .unwrap();
-        let back: AgentHeartbeat = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.simulated, Some(true));
-
-        let bare = serde_json::to_value(AgentHeartbeat::default()).unwrap();
-        assert!(bare.get("simulated").is_none());
-        let back: AgentHeartbeat = serde_json::from_value(bare).unwrap();
-        assert_eq!(back.simulated, None);
-    }
-
-    #[test]
-    fn an_evaluation_without_conciseness_loads_neutral() {
-        let old = r#"{"correctness": 50.0, "completeness": 10.0, "novelty": 0.0,
-                      "feasibility": 20.0, "evidence_quality": 30.0}"#;
-        let cs: crate::agents::CategoryScores = serde_json::from_str(old).expect("old shape loads");
-        assert_eq!(
-            cs.conciseness, 0.0,
-            "absent reads neutral, like its siblings"
-        );
-        assert_eq!(cs.correctness, 50.0);
-    }
-
-    #[test]
-    fn the_default_disposition_is_work() {
-        // Every existing agent keeps working unchanged unless it overrides
-        // the hook — the SKIP protocol is strictly opt-in.
-        #[derive(Debug, Clone)]
-        struct Plain;
-        #[async_trait::async_trait]
-        impl crate::agents::NsedAgent for Plain {
-            async fn propose(
-                &self,
-                _c: &crate::agents::AgentContext,
-            ) -> anyhow::Result<crate::agents::Proposal> {
-                unreachable!()
-            }
-            async fn evaluate(
-                &self,
-                _c: &crate::agents::AgentContext,
-            ) -> anyhow::Result<Vec<(String, crate::agents::Evaluation)>> {
-                unreachable!()
-            }
-            fn name(&self) -> String {
-                "plain".into()
-            }
-        }
-        let ctx = crate::agents::AgentContext::default();
-        assert_eq!(
-            crate::agents::NsedAgent::task_disposition(&Plain, &ctx, "propose"),
-            crate::agents::TaskDisposition::Work
-        );
-    }
-
     use super::*;
 
     #[test]
@@ -1688,7 +1334,6 @@ mod tests {
             token_usage: Some(TokenUsage {
                 input_tokens: 1500,
                 output_tokens: 300,
-                ..Default::default()
             }),
             claim_assessments: vec![
                 ClaimAssessment {
@@ -1707,7 +1352,6 @@ mod tests {
                 },
             ],
             disagreements: vec![DisagreementPoint {
-                anchor: None,
                 claim_id: Some("abc123".to_string()),
                 proposal_claims: "No race condition".to_string(),
                 evaluator_position: "Race condition on shared state".to_string(),
@@ -1721,7 +1365,6 @@ mod tests {
                 novelty: 40.0,
                 feasibility: 90.0,
                 evidence_quality: 55.0,
-                conciseness: 0.0,
             }),
             ..Default::default()
         };
@@ -1783,7 +1426,6 @@ mod tests {
                 novelty: 50.0,
                 feasibility: 90.0,
                 evidence_quality: 60.0,
-                conciseness: 0.0,
             }),
         };
         let json = serde_json::to_string(&sf).unwrap();
@@ -1939,7 +1581,6 @@ mod tests {
             None,
             vec![],
             vec![DisagreementPoint {
-                anchor: None,
                 claim_id: None,
                 proposal_claims: "Uses quicksort".to_string(),
                 evaluator_position: "Mergesort is better for stability".to_string(),
@@ -2009,7 +1650,6 @@ mod tests {
             novelty: 40.0,
             feasibility: 90.0,
             evidence_quality: 70.0,
-            conciseness: 0.0,
         };
         let cs2 = CategoryScores {
             correctness: 60.0,
@@ -2017,7 +1657,6 @@ mod tests {
             novelty: 60.0,
             feasibility: 70.0,
             evidence_quality: 50.0,
-            conciseness: 0.0,
         };
 
         let evals = vec![
@@ -2568,8 +2207,6 @@ mod tests {
     #[test]
     fn agent_context_serde_roundtrip() {
         let ctx = AgentContext {
-            variables: Default::default(),
-            issued_at: None,
             task_description: "Solve the halting problem".to_string(),
             round_number: 3,
             total_rounds: 5,
@@ -2581,7 +2218,6 @@ mod tests {
                 token_usage_stats: Some(TokenUsage {
                     input_tokens: 100,
                     output_tokens: 50,
-                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -2622,7 +2258,6 @@ mod tests {
                 strict: Some(true),
             }],
             phase_budget_remaining_secs: 42.5,
-            service_tier: Some("flex".to_string()),
             session_id: Some("sess-123".to_string()),
             conversation_id: None,
             new_turn: None,
@@ -2749,7 +2384,6 @@ mod tests {
                 token_usage_stats: Some(TokenUsage {
                     input_tokens: 200,
                     output_tokens: 80,
-                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -2790,7 +2424,6 @@ mod tests {
             token_usage_stats: Some(TokenUsage {
                 input_tokens: 500,
                 output_tokens: 150,
-                ..Default::default()
             }),
             ..Default::default()
         };
@@ -2877,7 +2510,6 @@ mod tests {
         let tu = TokenUsage {
             input_tokens: 1234,
             output_tokens: 567,
-            ..Default::default()
         };
         let json = serde_json::to_string(&tu).unwrap();
         let deserialized: TokenUsage = serde_json::from_str(&json).unwrap();
@@ -2887,23 +2519,6 @@ mod tests {
         let default_tu = TokenUsage::default();
         assert_eq!(default_tu.input_tokens, 0);
         assert_eq!(default_tu.output_tokens, 0);
-    }
-
-    #[test]
-    fn own_account_cost_is_optional_on_the_wire() {
-        let old: TokenUsage =
-            serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2}"#).unwrap();
-        assert_eq!(old.own_account_cost_usd, None);
-        let json = serde_json::to_string(&old).unwrap();
-        assert!(!json.contains("own_account_cost_usd"), "{json}");
-
-        let new = TokenUsage {
-            own_account_cost_usd: Some(0.4),
-            ..Default::default()
-        };
-        let json = serde_json::to_value(&new).unwrap();
-        assert_eq!(json["own_account_cost_usd"], 0.4);
-        assert!(json.get("reported_cost_usd").is_none());
     }
 
     // =========================================================================
@@ -3174,8 +2789,6 @@ mod tests {
             status: AgentLiveStatus::Busy,
             model_name: "gpt-4".to_string(),
             provider_id: "openai".to_string(),
-            pinned_endpoints: Vec::new(),
-            agent_pubkey: Some("0x02aa".to_string()),
             current_job: Some("job-42".to_string()),
             uptime_secs: 3600,
             timestamp: "2025-01-01T00:00:00Z".to_string(),
@@ -3196,7 +2809,6 @@ mod tests {
             signing_schemes: vec!["eip712".to_string()],
             model_down: true,
             health: compute_agent_health(true, false),
-            simulated: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         let deserialized: AgentHeartbeat = serde_json::from_str(&json).unwrap();
@@ -3211,7 +2823,6 @@ mod tests {
         assert_eq!(deserialized.model_name, "gpt-4");
         assert_eq!(deserialized.provider_id, "openai");
         assert_eq!(deserialized.current_job, Some("job-42".to_string()));
-        assert_eq!(deserialized.agent_pubkey.as_deref(), Some("0x02aa"));
         assert_eq!(deserialized.uptime_secs, 3600);
         assert!((deserialized.input_price_per_mtok.unwrap() - 10.0).abs() < f64::EPSILON);
         assert!((deserialized.output_price_per_mtok.unwrap() - 30.0).abs() < f64::EPSILON);
@@ -3487,7 +3098,6 @@ mod tests {
             comment: "Fixed factual error in claim 3".to_string(),
             timestamp: "2026-03-07T12:00:00Z".to_string(),
             original_content_hash: Some("abc123def456".to_string()),
-            signatures: Vec::new(),
         };
         let json = serde_json::to_value(&annotation).unwrap();
         let roundtripped: OperatorAnnotation = serde_json::from_value(json).unwrap();
@@ -3501,7 +3111,6 @@ mod tests {
             comment: "Looks good".to_string(),
             timestamp: "2026-03-07T12:00:00Z".to_string(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let json = serde_json::to_value(&annotation).unwrap();
         assert!(
@@ -3524,14 +3133,12 @@ mod tests {
                     comment: "Rewrote conclusion".to_string(),
                     timestamp: "2026-03-07T12:00:00Z".to_string(),
                     original_content_hash: Some("deadbeef".to_string()),
-                    signatures: Vec::new(),
                 },
                 OperatorAnnotation {
                     annotation_type: AnnotationType::Comment,
                     comment: "Approved after edit".to_string(),
                     timestamp: "2026-03-07T12:01:00Z".to_string(),
                     original_content_hash: None,
-                    signatures: Vec::new(),
                 },
             ],
             ..Default::default()
@@ -3575,7 +3182,6 @@ mod tests {
                 comment: "Score adjusted after review".to_string(),
                 timestamp: "2026-03-07T14:00:00Z".to_string(),
                 original_content_hash: None,
-                signatures: Vec::new(),
             }],
             ..Default::default()
         };
@@ -3599,7 +3205,6 @@ mod tests {
             comment: "Fixed error".to_string(),
             timestamp: "2026-03-11T00:00:00Z".to_string(),
             original_content_hash: Some("abc123".to_string()),
-            signatures: Vec::new(),
         };
         assert!(annotation.validate().is_ok());
     }
@@ -3611,7 +3216,6 @@ mod tests {
             comment: "Fixed error".to_string(),
             timestamp: "2026-03-11T00:00:00Z".to_string(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         let err = annotation.validate().unwrap_err();
         assert!(err.contains("original_content_hash"));
@@ -3624,7 +3228,6 @@ mod tests {
             comment: "Fixed error".to_string(),
             timestamp: "2026-03-11T00:00:00Z".to_string(),
             original_content_hash: Some(String::new()),
-            signatures: Vec::new(),
         };
         assert!(annotation.validate().is_err());
     }
@@ -3636,86 +3239,8 @@ mod tests {
             comment: "Looks good".to_string(),
             timestamp: "2026-03-11T00:00:00Z".to_string(),
             original_content_hash: None,
-            signatures: Vec::new(),
         };
         assert!(annotation.validate().is_ok());
-    }
-
-    fn operator_sig(algorithm: &str, key: &str, sig: &str) -> EnvelopeSignature {
-        use quorum_crypto_core::envelope::SignerRole;
-        EnvelopeSignature {
-            algorithm: algorithm.to_string(),
-            public_key: key.to_string(),
-            signature: sig.to_string(),
-            role: SignerRole::Operator,
-            signer_id: "op-alice".to_string(),
-        }
-    }
-
-    fn annotated(signatures: Vec<EnvelopeSignature>) -> OperatorAnnotation {
-        OperatorAnnotation {
-            signatures,
-            ..Default::default()
-        }
-    }
-
-    /// An annotation may be unsigned, but each signature it does carry must be
-    /// checkable. `VerifierRegistry::verify` dispatches on the algorithm string, so
-    /// an entry missing one of algorithm, key or signature names nothing a verifier
-    /// could route to — it would read as provenance to anyone counting entries
-    /// rather than checking them.
-    #[test]
-    fn every_signature_on_an_annotation_is_checkable_or_rejected() {
-        assert!(annotated(vec![]).validate().is_ok(), "unsigned is allowed");
-        assert!(
-            annotated(vec![operator_sig("ed25519", "0x02aa", "0xdead")])
-                .validate()
-                .is_ok()
-        );
-
-        for (algorithm, key, sig, missing) in [
-            ("", "0x02aa", "0xdead", "algorithm"),
-            ("ed25519", "", "0xdead", "public_key"),
-            ("ed25519", "0x02aa", "", "signature"),
-        ] {
-            let err = annotated(vec![operator_sig(algorithm, key, sig)])
-                .validate()
-                .unwrap_err();
-            assert!(
-                err.contains(missing),
-                "a signature with no {missing} must say so; got: {err}"
-            );
-        }
-    }
-
-    /// Classical and post-quantum signatures over the same annotation are separate
-    /// entries, so a reader can tell which algorithms actually covered it rather
-    /// than inferring it from a single opaque blob.
-    #[test]
-    fn an_annotation_carries_a_classical_and_a_post_quantum_signature_side_by_side() {
-        let annotation = annotated(vec![
-            operator_sig("ed25519", "0x02aa", "0xdead"),
-            operator_sig("ml-dsa-65", "0x03bb", "0xbeef"),
-        ]);
-        assert!(annotation.validate().is_ok());
-        let algorithms: Vec<&str> = annotation
-            .signatures
-            .iter()
-            .map(|s| s.algorithm.as_str())
-            .collect();
-        assert_eq!(algorithms, vec!["ed25519", "ml-dsa-65"]);
-    }
-
-    /// An unsigned annotation must not serialize an empty signature list: a reader
-    /// distinguishes "no signatures" from "signatures that failed to load", and an
-    /// empty array asserts the first where the field's absence asserts nothing.
-    #[test]
-    fn an_unsigned_annotation_does_not_serialize_an_empty_signature_list() {
-        let json = serde_json::to_value(annotated(vec![])).unwrap();
-        assert!(
-            json.get("signatures").is_none(),
-            "empty signatures must not serialize: {json}"
-        );
     }
 
     #[test]

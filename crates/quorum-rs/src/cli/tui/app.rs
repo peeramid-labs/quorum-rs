@@ -26,7 +26,6 @@ pub enum ViewId {
         job_id: String,
         orchestrator: String,
     },
-    Workspace,
 }
 
 /// Central application state for the TUI.
@@ -52,7 +51,6 @@ pub struct App {
     /// Effort (convergence threshold) override shown in the footer. `None` uses
     /// the policy's own default.
     pub active_effort: Option<f32>,
-    pub policy_names: HashMap<String, String>,
 }
 
 impl App {
@@ -70,7 +68,6 @@ impl App {
             job_thread: HashMap::new(),
             active_model: None,
             active_effort: None,
-            policy_names: HashMap::new(),
         }
     }
 

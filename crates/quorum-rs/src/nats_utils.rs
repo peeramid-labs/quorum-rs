@@ -4,7 +4,7 @@
 //! These are pure utility functions with no dependency on orchestrator internals.
 
 use anyhow::{Context, Result};
-use async_nats::jetstream::{self, kv, object_store};
+use async_nats::jetstream::{self, kv};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -227,106 +227,6 @@ pub async fn ensure_kv_bucket(js: &jetstream::Context, config: kv::Config) -> Re
     }
 }
 
-/// Helper to ensure an object-store bucket exists, creating it if necessary.
-///
-/// Idempotent, like [`ensure_kv_bucket`] — an existing bucket is returned as-is.
-/// Bucket naming, retention and what the contents mean are the caller's: this
-/// knows only that objects are bytes.
-pub async fn ensure_object_bucket(
-    js: &jetstream::Context,
-    config: object_store::Config,
-) -> Result<object_store::ObjectStore> {
-    match js.create_object_store(config.clone()).await {
-        Ok(store) => Ok(store),
-        Err(e) => {
-            if e.to_string().contains("already in use") {
-                js.get_object_store(&config.bucket)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))
-                    .context(format!(
-                        "Failed to get existing object bucket {}",
-                        config.bucket
-                    ))
-            } else {
-                Err(anyhow::anyhow!(e).context("Failed to create object bucket"))
-            }
-        }
-    }
-}
-
-/// Store `content` under its own SHA-256 digest and return that digest as hex.
-///
-/// The name of an object *is* its digest, which makes storing the same bytes
-/// twice idempotent and makes the returned address a claim anyone can check by
-/// hashing what they read back. Callers that need a URI build one around this;
-/// no scheme or bucket convention is imposed here.
-pub async fn put_content_addressed(
-    store: &object_store::ObjectStore,
-    content: &[u8],
-) -> Result<String> {
-    let digest = sha256_hex_bytes(content);
-    let mut reader = content;
-    store
-        .put(digest.as_str(), &mut reader)
-        .await
-        .map_err(|e| anyhow::anyhow!(e))
-        .context(format!("Failed to store object {digest}"))?;
-    Ok(digest)
-}
-
-/// Fetch the content previously stored under `digest`, verifying it still
-/// hashes to that digest.
-///
-/// The check is the point: an address is only worth carrying if reading it
-/// proves what came back. Storage that returned different bytes — corrupted,
-/// or substituted by whoever can write the bucket — fails here rather than
-/// being passed off as the answer.
-pub async fn get_content_addressed(
-    store: &object_store::ObjectStore,
-    digest: &str,
-) -> Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    if !is_sha256_hex(digest) {
-        anyhow::bail!("{digest:?} is not a SHA-256 hex digest");
-    }
-
-    let mut object = store
-        .get(digest)
-        .await
-        .map_err(|e| anyhow::anyhow!(e))
-        .context(format!("Failed to read object {digest}"))?;
-
-    let mut content = Vec::new();
-    object
-        .read_to_end(&mut content)
-        .await
-        .context(format!("Failed to read object {digest} to end"))?;
-
-    let actual = sha256_hex_bytes(&content);
-    if actual != digest {
-        anyhow::bail!("object {digest} does not match its content, which hashes to {actual}");
-    }
-    Ok(content)
-}
-
-/// True when `s` is exactly 64 lowercase hex characters.
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Compute `hex(SHA-256(content))` over raw bytes.
-pub fn sha256_hex_bytes(content: &[u8]) -> String {
-    let hash = Sha256::digest(content);
-    hash.iter().fold(String::with_capacity(64), |mut s, b| {
-        use std::fmt::Write;
-        write!(s, "{b:02x}").unwrap();
-        s
-    })
-}
-
 /// Format a User JWT and NKey seed into the `.creds` file format that
 /// `async-nats` expects.
 ///
@@ -514,23 +414,15 @@ pub async fn register_with_orchestrator(
         "signature": signature,
     });
 
-    let raw = http
+    let reg_resp: RegistrationResponse = http
         .post(format!("{base}/credentials/register"))
         .bearer_auth(bearer_token)
         .json(&reg_body)
         .send()
         .await
-        .context("Failed to send registration request")?;
-    // `error_for_status` drops the body, and the body is the only place the
-    // orchestrator says *why* — role, tag reach, an id already claimed. A
-    // fleet that cannot register is a fleet that receives no jobs, so the
-    // reason has to reach the operator rather than a bare status.
-    let status = raw.status();
-    if !status.is_success() {
-        let body = raw.text().await.unwrap_or_default();
-        anyhow::bail!("Registration request rejected: {status} {body}");
-    }
-    let reg_resp: RegistrationResponse = raw
+        .context("Failed to send registration request")?
+        .error_for_status()
+        .context("Registration request rejected")?
         .json()
         .await
         .context("Failed to parse registration response")?;
@@ -1033,8 +925,7 @@ pub struct RedeemOperatorInviteResponse {
 /// and embeds the returned token in their workspace config.
 ///
 /// When the code is a *unified* code (admin minted it with
-/// `preset: "operator_agent"`, or with the `agent` transport role in
-/// `roles`), pass `user_pub_key = Some(pub)` — the
+/// `grants: ["chat","agent"]`), pass `user_pub_key = Some(pub)` — the
 /// orchestrator additionally mints a scoped NATS User JWT bound to
 /// that pubkey and returns `user_jwt` + `nats_url` in the response.
 /// For chat-only codes, pass `user_pub_key = None`.
@@ -1162,69 +1053,9 @@ fn is_retryable_registration_error(e: &anyhow::Error) -> bool {
     true
 }
 
-/// Encode an arbitrary string into a valid NATS KV key.
-///
-/// KV keys must match `[-/_=.a-zA-Z0-9]+`, and `.`/`/` separate subject
-/// tokens, so `[A-Za-z0-9_-]` pass through and every other byte becomes
-/// `=XX` (uppercase hex), `=` included. Injective and ASCII: a dotted or
-/// email principal yields a key the client accepts.
-pub fn nats_kv_key_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b as char),
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "={b:02X}");
-            }
-        }
-    }
-    out
-}
-
-/// Reverse [`nats_kv_key_encode`]. `None` for anything that encoder does not
-/// produce, so a token from the wire cannot be coerced into a different one.
-pub fn nats_kv_key_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b),
-            b'=' => {
-                let pair = [bytes.next()?, bytes.next()?];
-                // Uppercase only, so one byte has one encoding.
-                if pair.iter().any(u8::is_ascii_lowercase) {
-                    return None;
-                }
-                out.push(u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()?);
-            }
-            _ => return None,
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_kv_key_round_trips_and_only_the_encoders_output_decodes() {
-        for raw in ["plain-key_1", "op.acme@example.com", "a b/c=d", "ünï", ""] {
-            let key = nats_kv_key_encode(raw);
-            assert!(
-                key.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'='),
-                "{key} is not a NATS-safe key"
-            );
-            assert_eq!(nats_kv_key_decode(&key).as_deref(), Some(raw));
-        }
-        assert_eq!(nats_kv_key_encode("a.b"), "a=2Eb");
-        assert_eq!(nats_kv_key_encode("a=b"), "a=3Db");
-        for foreign in ["a=2eb", "a=2", "a=ZZ", "a.b", "a b"] {
-            assert_eq!(nats_kv_key_decode(foreign), None, "{foreign}");
-        }
-    }
 
     #[test]
     fn test_sanitize_subject_component() {
@@ -1635,52 +1466,6 @@ mod tests {
             }
             Ok(_) => panic!("Should return error after exhausting retries"),
         }
-    }
-
-    /// A refused registration must carry the orchestrator's own words.
-    ///
-    /// `error_for_status` gave only "Registration request rejected: 403",
-    /// which sent the operator looking at roles while the server was asking
-    /// for something else entirely. The fleet still connects to NATS and logs
-    /// "agent ready" when this fails, so the message is the only place the
-    /// problem is ever stated.
-    #[tokio::test]
-    async fn a_refused_registration_says_why_the_orchestrator_refused() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/credentials/challenge"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "orchestrator_pub_key": "AATESTACCOUNTKEY",
-                "nats_url_hash": "0".repeat(64),
-                "nonce": "nonce-1",
-                "expires_in_secs": 60,
-            })))
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/credentials/register"))
-            .respond_with(
-                ResponseTemplate::new(403)
-                    .set_body_string(r#"{"error":"Bearer token must have a display_name"}"#),
-            )
-            .mount(&mock_server)
-            .await;
-
-        let err = register_with_orchestrator(&mock_server.uri(), "test-agent", "test-token")
-            .await
-            .expect_err("a 403 is not a registration");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("display_name"),
-            "the server's reason has to survive into the error: {message}"
-        );
-        assert!(
-            message.contains("403"),
-            "and the status alongside it: {message}"
-        );
     }
 
     /// Verifies that a 4xx response is NOT retried (permanent failure).
@@ -2330,7 +2115,7 @@ mod tests {
             &mock_server.uri(),
             "eyJ.fake.invite.code",
             None,
-            Some("quorum init wizard"),
+            Some("nsed init / wizard"),
         )
         .await
         .expect("operator redeem must succeed on 200");

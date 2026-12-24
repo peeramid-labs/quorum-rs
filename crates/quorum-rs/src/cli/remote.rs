@@ -8,7 +8,7 @@ use thiserror::Error;
 use serde::Serialize;
 
 use crate::cli::request::DeliberationRequest;
-use crate::scheduling::PolicyConfig;
+use crate::cli::workspace::PolicyConfig;
 
 /// Minimal projection of a remote policy entry returned by
 /// `GET /policies` — just what discovery needs (id + display name +
@@ -103,55 +103,6 @@ pub struct AgentInfo {
     pub last_seen: Option<String>,
 }
 
-/// An agent that can take a seat under a policy, from `GET /policies/{id}/agents`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct PolicyAgent {
-    pub agent_id: String,
-    #[serde(default)]
-    pub capability_tags: Vec<String>,
-    #[serde(default)]
-    pub is_online: bool,
-}
-
-/// An eligible agent with the model it declares, for showing under a policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EligibleAgent {
-    pub agent_id: String,
-    /// The model the agent declares: its `model_name`, else its `model:` tag.
-    pub model: String,
-    pub online: bool,
-}
-
-/// Joins `GET /policies/{id}/agents` with `GET /agents` to name each agent's model.
-pub fn eligible_agents(policy: Vec<PolicyAgent>, all: &[AgentInfo]) -> Vec<EligibleAgent> {
-    let mut out: Vec<EligibleAgent> = policy
-        .into_iter()
-        .map(|p| {
-            let declared = all
-                .iter()
-                .find(|a| a.agent_id == p.agent_id)
-                .map(|a| a.model_name.clone())
-                .filter(|m| !m.trim().is_empty());
-            let tagged = p
-                .capability_tags
-                .iter()
-                .find_map(|t| t.strip_prefix("model:").map(str::to_string));
-            EligibleAgent {
-                model: declared.or(tagged).unwrap_or_else(|| "(undeclared)".into()),
-                online: p.is_online,
-                agent_id: p.agent_id,
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.online
-            .cmp(&a.online)
-            .then(a.model.cmp(&b.model))
-            .then(a.agent_id.cmp(&b.agent_id))
-    });
-    out
-}
-
 /// Job result from `GET /deliberation/{id}/result`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct JobResult {
@@ -239,13 +190,65 @@ pub struct PushPolicyResult {
     pub created: bool,
 }
 
-/// Build the JSON body for `POST /policies`: the policy without its
-/// client-side `variables`, so the orchestrator's id equals
-/// [`PolicyConfig::policy_id`].
+/// Build the JSON body for `POST /policies`, converting CLI's `PolicyConfig`
+/// to the orchestrator's format (strips CLI-only fields like `context` on roles).
 fn build_policy_push_body(name: &str, config: &PolicyConfig) -> serde_json::Value {
+    use crate::cli::workspace::PolicyMode;
+
+    // Minimal role struct matching orchestrator's PolicyRole
+    #[derive(Serialize)]
+    struct OrchestratorRole {
+        role: String,
+        count: u8,
+        capabilities: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pinned_agents: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        moderator: bool,
+    }
+
+    let roles = config.roles.as_ref().map(|rs| {
+        rs.iter()
+            .map(|r| OrchestratorRole {
+                role: r.role.clone(),
+                count: r.count,
+                capabilities: r.capabilities.clone(),
+                pinned_agents: r.pinned_agents.clone(),
+                moderator: r.moderator,
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let mut policy = serde_json::json!({
+        "max_rounds": config.max_rounds,
+        "effort": config.effort,
+    });
+
+    if let Some(agents) = &config.agents {
+        policy["agents"] = serde_json::json!(agents);
+    }
+    if let Some(roles) = roles {
+        policy["roles"] = serde_json::to_value(roles).unwrap();
+    }
+    if let Some(sla) = &config.sla {
+        policy["sla"] = serde_json::to_value(sla).unwrap();
+    }
+    if let Some(caps) = &config.capabilities {
+        policy["capabilities"] = serde_json::json!(caps);
+    }
+    if let Some(tags) = &config.tags {
+        policy["tags"] = serde_json::json!(tags);
+    }
+    // Include mode only for non-Deliberation so existing policy hashes are preserved.
+    if config.mode != PolicyMode::Deliberation
+        && let Ok(mode_val) = serde_json::to_value(config.mode)
+    {
+        policy["mode"] = mode_val;
+    }
+
     serde_json::json!({
         "name": name,
-        "config": config.without_variables(),
+        "config": policy,
     })
 }
 
@@ -279,23 +282,6 @@ pub struct InjectResponse {
     pub injected_at_round: u32,
 }
 
-/// Where a deliberation's agreed answer can be fetched, from the `consensus` SSE
-/// event. Only the address travels: a copy of the answer in an event can drift
-/// from what was agreed and cannot be checked against anything.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConsensusLocation {
-    /// Where to fetch: the repository's remote, or a local path when it has none.
-    pub repo: String,
-    /// `false` when `repo` is that local path, i.e. unreachable from elsewhere.
-    pub hosted: bool,
-    /// The consensus commit.
-    pub commit: String,
-    /// The answer's path within the repository.
-    pub file: String,
-    /// The branch the consensus landed on.
-    pub branch: String,
-}
-
 /// Payload of the `job_complete` SSE event.
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobCompletePayload {
@@ -305,11 +291,6 @@ pub struct JobCompletePayload {
     pub best_proposal_content: String,
     pub best_proposal_score: f32,
     pub best_proposal_author: String,
-    /// Where the agreed answer can be fetched, when the deliberation produced a
-    /// fetchable one. Carried from the earlier `consensus` event rather than sent
-    /// on this one, so a stream that ended before it simply has none.
-    #[serde(default, skip)]
-    pub consensus: Option<ConsensusLocation>,
 }
 
 /// Outcome of streaming a deliberation.
@@ -592,6 +573,7 @@ impl RemoteOrchestrator {
     ) -> Result<PushPolicyResult, RemoteError> {
         let url = format!("{}/policies", self.base_url);
 
+        // Build orchestrator-compatible body: strip CLI-only fields (context on roles).
         let body = build_policy_push_body(name, config);
 
         let resp = self
@@ -768,35 +750,6 @@ impl RemoteOrchestrator {
             });
         }
         Ok(())
-    }
-
-    /// Agents that can take a seat under a policy — `GET /policies/{id}/agents`.
-    pub async fn policy_agents(&self, policy_id: &str) -> Result<Vec<PolicyAgent>, RemoteError> {
-        #[derive(Deserialize)]
-        struct Resp {
-            #[serde(default)]
-            agents: Vec<PolicyAgent>,
-        }
-        let url = format!("{}/policies/{}/agents", self.base_url, policy_id);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RemoteError::ApiError {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        resp.json::<Resp>()
-            .await
-            .map(|r| r.agents)
-            .map_err(|e| RemoteError::ParseError(format!("policy agents: {e}")))
     }
 
     /// Get the base URL of this orchestrator.
@@ -1114,12 +1067,6 @@ impl RemoteOrchestrator {
                                 continue;
                             }
                         }
-                        // NOTE: `consensus` — where the agreed answer can be fetched — is
-                        // handled in `stream_events` below, not here. This stream feeds the
-                        // TUI, whose thread model stores a reply's text and has nowhere to
-                        // put a repository address; surfacing it needs a model change and a
-                        // placement decision, so the event is deliberately not parsed into a
-                        // variant nothing would render.
                         "timeout" => SseEvent::Timeout(data),
                         "tool_call_pending" => {
                             let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
@@ -1179,9 +1126,6 @@ impl RemoteOrchestrator {
         let mut stream = resp.bytes_stream();
         let mut buffer = Vec::<u8>::new();
         let mut tracker = PhaseTracker::default();
-        // The location arrives on its own event, before completion, so it is held
-        // until there is a payload to attach it to.
-        let mut consensus: Option<ConsensusLocation> = None;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
             buffer.extend_from_slice(&bytes);
@@ -1300,14 +1244,9 @@ impl RemoteOrchestrator {
                         eprintln!("  !! Stream timeout: {data}");
                     }
                     "keepalive" => {} // server heartbeat — ignore
-                    "consensus" => match serde_json::from_str::<ConsensusLocation>(&data) {
-                        Ok(at) => consensus = Some(at),
-                        Err(e) => eprintln!("  !! consensus location unreadable: {e}"),
-                    },
                     "job_complete" => {
-                        let mut payload: JobCompletePayload = serde_json::from_str(&data)
+                        let payload: JobCompletePayload = serde_json::from_str(&data)
                             .map_err(|e| RemoteError::ParseError(format!("job_complete: {e}")))?;
-                        payload.consensus = consensus.take();
 
                         if payload.status == "Success" {
                             return Ok(JobOutcome::Success(payload));
@@ -1544,12 +1483,10 @@ mod tests {
 
         let client = RemoteOrchestrator::new(&server.uri(), "test-token").unwrap();
         let req = DeliberationRequest {
-            variables: Default::default(),
             room_id: "room".into(),
             conversation_id: None,
             user_tools: None,
             new_turn: None,
-            parent_job_id: None,
             user_query: "test".into(),
             deliberation_rounds: 3,
             agent_names: Some(vec!["a".into(), "b".into()]),
@@ -1574,12 +1511,10 @@ mod tests {
 
         let client = RemoteOrchestrator::new(&server.uri(), "bad-token").unwrap();
         let req = DeliberationRequest {
-            variables: Default::default(),
             room_id: "room".into(),
             conversation_id: None,
             user_tools: None,
             new_turn: None,
-            parent_job_id: None,
             user_query: "test".into(),
             deliberation_rounds: 3,
             agent_names: Some(vec!["a".into(), "b".into()]),
@@ -1609,12 +1544,10 @@ mod tests {
 
         let client = RemoteOrchestrator::new(&server.uri(), "token").unwrap();
         let req = DeliberationRequest {
-            variables: Default::default(),
             room_id: "room".into(),
             conversation_id: None,
             user_tools: None,
             new_turn: None,
-            parent_job_id: None,
             user_query: "test".into(),
             deliberation_rounds: 1,
             agent_names: Some(vec!["a".into(), "b".into()]),
@@ -1644,12 +1577,10 @@ mod tests {
 
         let client = RemoteOrchestrator::new(&server.uri(), "token").unwrap();
         let req = DeliberationRequest {
-            variables: Default::default(),
             room_id: "room".into(),
             conversation_id: None,
             user_tools: None,
             new_turn: None,
-            parent_job_id: None,
             user_query: "test".into(),
             deliberation_rounds: 1,
             agent_names: Some(vec!["a".into(), "b".into()]),
@@ -1756,47 +1687,6 @@ mod tests {
 
         match outcome {
             JobOutcome::Success(p) => assert_eq!(p.best_proposal_content, "final answer"),
-            other => panic!("expected success, got: {other:?}"),
-        }
-    }
-
-    /// The deliberation says where its answer can be fetched; a caller that
-    /// discards that is left with a copy in an event and no way to reach the thing
-    /// itself, or to check it later. The event arrives before `job_complete`, so it
-    /// has to be held rather than read off the final payload.
-    #[tokio::test]
-    async fn stream_carries_where_the_answer_can_be_fetched() {
-        let server = MockServer::start().await;
-        let body = sse_body(&[
-            (
-                "consensus",
-                r#"{"repo":"https://seed.example/t.git","hosted":true,"commit":"abc1234","file":"ANSWER.md","branch":"main"}"#,
-            ),
-            (
-                "job_complete",
-                r#"{"status":"Success","job_id":"j9","rounds_completed":1,"best_proposal_content":"final answer","best_proposal_score":0.9,"best_proposal_author":"alpha"}"#,
-            ),
-        ]);
-
-        Mock::given(method("GET"))
-            .and(path("/job/j9/stream"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(body),
-            )
-            .mount(&server)
-            .await;
-
-        let client = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
-        match client.stream_events("j9").await.unwrap() {
-            JobOutcome::Success(p) => {
-                let at = p.consensus.expect("the location reaches the caller");
-                assert_eq!(at.repo, "https://seed.example/t.git");
-                assert!(at.hosted, "a hosted thread is reachable from elsewhere");
-                assert_eq!(at.file, "ANSWER.md");
-                assert_eq!(at.commit, "abc1234");
-            }
             other => panic!("expected success, got: {other:?}"),
         }
     }
@@ -2019,43 +1909,6 @@ mod tests {
         let client = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
         let agents = client.agents().await.unwrap();
         assert!(agents.is_empty());
-    }
-
-    #[tokio::test]
-    async fn policy_agents_are_named_by_their_declared_models() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/policies/p1/agents"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "policy_id": "p1", "total": 3,
-                "agents": [
-                    {"agent_id": "b", "capability_tags": ["model:tagged_model"], "is_online": true},
-                    {"agent_id": "a", "capability_tags": [], "is_online": true},
-                    {"agent_id": "z", "capability_tags": ["model:zz"], "is_online": false}
-                ]
-            })))
-            .mount(&server)
-            .await;
-        let client = RemoteOrchestrator::new(&server.uri(), "tok").unwrap();
-        let listed = client.policy_agents("p1").await.unwrap();
-        let all = vec![AgentInfo {
-            agent_id: "a".into(),
-            model_name: "vertex/gemini@eu".into(),
-            ..Default::default()
-        }];
-        let named = eligible_agents(listed, &all);
-        let rows: Vec<_> = named
-            .iter()
-            .map(|e| (e.agent_id.as_str(), e.model.as_str(), e.online))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                ("b", "tagged_model", true),
-                ("a", "vertex/gemini@eu", true),
-                ("z", "zz", false)
-            ]
-        );
     }
 
     #[tokio::test]
@@ -2313,21 +2166,16 @@ mod tests {
 
     // ── push_policy tests ────────────────────────────────────────────
 
-    fn sample_cli_policy() -> PolicyConfig {
-        PolicyConfig {
-            council: crate::scheduling::PolicyCouncil {
-                agents: Some(vec!["alice".into(), "bob".into()]),
-                ..Default::default()
-            },
-            defaults: crate::scheduling::JobDefaults {
-                max_rounds: 2,
-                effort: 0.7,
-                ..Default::default()
-            },
-            listing: crate::scheduling::PolicyListing {
-                tags: Some(vec!["test".into()]),
-                ..Default::default()
-            },
+    fn sample_cli_policy() -> crate::cli::workspace::PolicyConfig {
+        crate::cli::workspace::PolicyConfig {
+            agents: Some(vec!["alice".into(), "bob".into()]),
+            roles: None,
+            max_rounds: 2,
+            effort: 0.7,
+            sla: None,
+            capabilities: None,
+            tags: Some(vec!["test".into()]),
+            mode: Default::default(),
         }
     }
 
@@ -2479,24 +2327,35 @@ mod tests {
     }
 
     #[test]
-    fn the_pushed_policy_is_the_wire_policy_without_variables() {
-        let policy: PolicyConfig = serde_json::from_value(serde_json::json!({
-            "roles": [{"role": "reviewer", "count": 3, "min": 2,
-                       "capabilities": ["lang:rust"], "context": "## rules\n\nNo unsafe."}],
-            "max_rounds": 3,
-            "public": true,
-            "variables": {"repo": "quorum-rs"}
-        }))
-        .unwrap();
+    fn build_policy_push_body_strips_context() {
+        use crate::cli::workspace::RoleConfig;
+        let policy = crate::cli::workspace::PolicyConfig {
+            agents: None,
+            roles: Some(vec![RoleConfig {
+                role: "reviewer".into(),
+                count: 2,
+                capabilities: vec!["lang:rust".into()],
+                context: Some(vec![crate::cli::workspace::ContextRef {
+                    name: "docs".into(),
+                    path: "docs/".into(),
+                }]),
+                pinned_agents: None,
+                moderator: false,
+            }]),
+            max_rounds: 3,
+            effort: 0.85,
+            sla: None,
+            capabilities: None,
+            tags: None,
+            mode: Default::default(),
+        };
 
         let body = build_policy_push_body("test", &policy);
         let config = &body["config"];
-        assert_eq!(body["name"], "test");
-        assert_eq!(config["roles"][0]["min"], 2);
-        assert_eq!(config["roles"][0]["context"], "## rules\n\nNo unsafe.");
-        assert_eq!(config["listed"], true);
-        assert!(config.get("variables").is_none());
-        let registered: PolicyConfig = serde_json::from_value(config.clone()).unwrap();
-        assert_eq!(registered.policy_id(), policy.policy_id());
+        let role = &config["roles"][0];
+        // context should NOT be present
+        assert!(role.get("context").is_none(), "context should be stripped");
+        assert_eq!(role["role"], "reviewer");
+        assert_eq!(role["count"], 2);
     }
 }

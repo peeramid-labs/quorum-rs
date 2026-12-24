@@ -2,8 +2,6 @@
 
 use serde::Deserialize;
 
-use crate::agents::codex_agent::{CodexInstall, MIN_CODEX_VERSION, probe};
-
 // ── Provider catalogue ─────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -238,8 +236,7 @@ pub(super) struct DetectedTool {
     pub version: String,
 }
 
-/// Detect exec-capable tools in the local environment (claude, codex,
-/// python3, docker).
+/// Detect exec-capable tools in the local environment (claude, python3, docker).
 ///
 /// Uses blocking `std::process::Command` — fast enough for version checks.
 pub(super) fn detect_exec_tools() -> Vec<DetectedTool> {
@@ -261,23 +258,6 @@ pub(super) fn detect_exec_tools() -> Vec<DetectedTool> {
                 version: ver,
             });
         }
-    }
-
-    // Codex CLI: version and sign-in state, never the sign-in itself
-    match probe(std::path::Path::new("codex"), &Default::default()) {
-        CodexInstall::Ready { version, signed_in } => tools.push(DetectedTool {
-            name: "codex",
-            version: if signed_in {
-                format!("{version}, signed in")
-            } else {
-                format!("{version}, {CODEX_NOT_SIGNED_IN}")
-            },
-        }),
-        CodexInstall::TooOld { version } => tools.push(DetectedTool {
-            name: "codex",
-            version: format!("{version}, {CODEX_TOO_OLD} {MIN_CODEX_VERSION}"),
-        }),
-        CodexInstall::Missing => {}
     }
 
     // python3
@@ -325,31 +305,6 @@ pub(super) fn detect_exec_tools() -> Vec<DetectedTool> {
     }
 
     tools
-}
-
-/// Marks a detected Codex CLI that has no sign-in.
-pub(super) const CODEX_NOT_SIGNED_IN: &str = "not signed in — run `codex login`";
-
-/// Marks a detected Codex CLI below the supported version.
-pub(super) const CODEX_TOO_OLD: &str = "too old, needs";
-
-/// Build a Codex CLI provider (auto-detected). Its one model, `custom`,
-/// runs the model of Codex's own configuration.
-pub(super) fn build_codex_provider() -> Provider {
-    Provider {
-        id: "codex_cli".to_string(),
-        base_url: String::new(),
-        api_key: None,
-        input_price: None,
-        output_price: None,
-        provider_type: "codex".to_string(),
-        models: vec![ModelInfo {
-            name: "custom".to_string(),
-            input_price: None,
-            output_price: None,
-        }],
-        engine: None,
-    }
 }
 
 /// Build a Claude CLI provider (auto-detected).

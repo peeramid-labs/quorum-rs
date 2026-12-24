@@ -517,7 +517,6 @@ impl MainMenuView {
                         thread_id: None,
                         conversation_id: None,
                         new_turn: None,
-                        parent_job_id: None,
                     })
                 }
                 // Local room: submit via the orchestrator pinned in nsed.yaml.
@@ -541,7 +540,6 @@ impl MainMenuView {
                         thread_id: None,
                         conversation_id: None,
                         new_turn: None,
-                        parent_job_id: None,
                     })
                 }
                 None => Some(ViewAction::SetStatus(
@@ -808,7 +806,6 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             })
         );
         assert!(!view.task_input_active);
@@ -1058,7 +1055,6 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             })
         );
     }

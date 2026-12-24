@@ -146,8 +146,7 @@ submission (no `content` and no envelope fields) is rejected so the agent retrie
         "completeness": 70.0,
         "novelty": 60.0,
         "feasibility": 90.0,
-        "evidence_quality": 75.0,
-        "conciseness": 40.0
+        "evidence_quality": 75.0
       }
     }
   ]
@@ -164,7 +163,7 @@ The structured evaluation fields align with the NSED Vector Alignment protocol u
 | `is_final_solution` | Whether this proposal is viable as a final answer |
 | `claim_assessments` | Assessment of key claims with verdicts (verified/contested/unverified/wrong). Each `cite` must be an exact verbatim quote from the proposal — matched against the final solution and the shown thought-process window — or the evaluation is rejected for re-quoting. |
 | `disagreements` | Specific disagreement points with counter-positions |
-| `category_scores` | Per-category signed quality scores, −100 to +100. Negative undermines the proposal, positive supports it |
+| `category_scores` | Per-category quality scores on a 0–100 scale |
 
 #### `nsed_read_proposal`
 
@@ -369,8 +368,7 @@ claude:
 **Security defaults:**
 
 - **Read-only by default**: `writable: false` auto-injects `--disallowed-tools Write,Edit,NotebookEdit`. Set `writable: true` to allow file modifications.
-- **Scratch directory**: When no `add_dirs` are configured, quorum passes an empty temporary directory with `--add-dir`. It adds one empty directory to the file tools' scope; the working directory and Bash keep their full reach under `bypassPermissions`.
-- **Process group**: Claude runs in a process group of its own, which quorum ends as a whole when the phase finishes, times out or is cancelled, so no command Claude started keeps running.
+- **Sandbox isolation**: When no `add_dirs` are configured, NSED injects `--add-dir /tmp/nsed_claude_sandbox` (an empty directory) to prevent Claude from accessing the working directory. Without this, Claude's `bypassPermissions` mode grants full CWD access.
 - **`disallowed_tools`**: Merges with the read-only defaults. Specify additional tools to block (e.g., `["Bash"]`).
 
 ### Sub-Agents (`agents`)

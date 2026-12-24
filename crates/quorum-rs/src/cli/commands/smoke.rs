@@ -2,7 +2,7 @@
 //! own agents, run entirely IN-PROCESS (no orchestrator, no NATS, no peers):
 //!
 //! 1. **chat** — call the agent's model directly N times with a trivial prompt;
-//!    report success / latency distribution / error-rate.
+//!    report success / avg-latency / error-rate.
 //! 2. **tool-calling** — same model, N times, expecting a tool call back.
 //! 3. **NSED** — build the agent and call `propose()` directly with a synthetic
 //!    context. `propose()` is the full NSED wrapper (ReAct loop + tool-calling),
@@ -30,9 +30,10 @@ use crate::agents::config::AgentConfig;
 use crate::agents::{AgentContext, CandidateProposal, DeliberationPhase, NsedAgent, Proposal};
 use crate::config::{ProviderEntry, load_agent_from_config_with_registry};
 use crate::llms::error::LlmError;
+use crate::llms::openai_compatible::OpenAICompatibleModel;
+use crate::llms::simulated::SimulatedModel;
 use crate::llms::{AiModel, RequestConfig};
-use crate::providers::builtins::OpenAiCompatibleFactory;
-use crate::providers::{ProviderFactory, ProviderRegistry};
+use crate::providers::ProviderRegistry;
 
 /// Samples per direct stage (chat, tool-calling).
 const SMOKE_SAMPLES: u32 = 10;
@@ -131,10 +132,6 @@ struct StageStats {
     ok: u32,
     runs: u32,
     total_latency_ms: u128,
-    /// Latency of every successful sample, so the report can show the
-    /// distribution. An average hides the one call in ten that stalls, and
-    /// that call is what burns a deliberation's phase budget.
-    latencies_ms: Vec<u64>,
     failures: Vec<Failure>,
 }
 
@@ -144,27 +141,8 @@ impl StageStats {
             ok: 0,
             runs,
             total_latency_ms: 0,
-            latencies_ms: Vec::new(),
             failures: Vec::new(),
         }
-    }
-
-    /// Record a successful sample's latency.
-    fn record(&mut self, latency_ms: u128) {
-        self.total_latency_ms += latency_ms;
-        self.latencies_ms.push(latency_ms as u64);
-    }
-
-    /// Nearest-rank percentile over successful samples. `0` when none
-    /// succeeded.
-    fn pct_latency_ms(&self, p: f64) -> u64 {
-        if self.latencies_ms.is_empty() {
-            return 0;
-        }
-        let mut v = self.latencies_ms.clone();
-        v.sort_unstable();
-        let idx = ((p * v.len() as f64).ceil() as usize).saturating_sub(1);
-        v[idx.min(v.len() - 1)]
     }
 
     fn avg_latency_ms(&self) -> u64 {
@@ -183,12 +161,9 @@ impl StageStats {
 
     fn line(&self, label: &str) -> String {
         format!(
-            "{label}: {}/{} ok \u{b7} median {}ms \u{b7} p95 {}ms \u{b7} max {}ms \u{b7} avg {}ms \u{b7} errors {}%",
+            "{label}: {}/{} ok \u{b7} avg {}ms \u{b7} errors {}%",
             self.ok,
             self.runs,
-            self.pct_latency_ms(0.5),
-            self.pct_latency_ms(0.95),
-            self.pct_latency_ms(1.0),
             self.avg_latency_ms(),
             self.error_rate_pct()
         )
@@ -295,7 +270,6 @@ fn chat_request() -> RequestConfig {
         tools: None,
         tool_choice: None,
         presence_penalty: None,
-        service_tier: None,
     }
 }
 
@@ -324,23 +298,30 @@ fn tool_request() -> RequestConfig {
         tools: Some(vec![echo]),
         tool_choice: Some(ChatCompletionToolChoiceOption::Auto),
         presence_penalty: None,
-        service_tier: None,
     }
 }
 
 /// Build a directly-callable model for the agent's provider, or `None` for
 /// subprocess providers (`exec`/`claude`/`mcp`) and misconfigured openai-types
 /// with no base_url. Mirrors `providers::builtins` base-url resolution.
-fn build_model(
-    registry: &ProviderRegistry,
-    agent: &AgentConfig,
-    provider: &ProviderEntry,
-) -> Option<Box<dyn AiModel>> {
-    match registry.get(&provider.provider_type) {
-        Some(factory) => factory.direct_model(agent, provider),
-        // An unregistered type with a base URL is called as an OpenAI-compatible endpoint.
-        None => OpenAiCompatibleFactory::new(provider.provider_type.clone(), true)
-            .direct_model(agent, provider),
+fn build_model(agent: &AgentConfig, provider: &ProviderEntry) -> Option<Box<dyn AiModel>> {
+    match provider.provider_type.as_str() {
+        "simulated" => Some(Box::new(SimulatedModel::new(
+            agent.model_name.clone(),
+            provider.latency_ms,
+        ))),
+        "exec" | "claude" | "mcp" => None,
+        _ => {
+            let base_url = crate::providers::builtins::resolve_openai_base_url(
+                &provider.provider_type,
+                &provider.base_url,
+            )?;
+            Some(Box::new(OpenAICompatibleModel::new(
+                base_url,
+                provider.api_key.clone(),
+                provider.engine.clone(),
+            )))
+        }
     }
 }
 
@@ -381,7 +362,7 @@ async fn run_direct_stage(
             Ok(res) => {
                 if !with_tools || has_tool_call(&res.response) {
                     stats.ok += 1;
-                    stats.record(latency());
+                    stats.total_latency_ms += latency();
                 } else {
                     stats.failures.push(Failure::direct_no_tool(seq, latency()));
                 }
@@ -450,22 +431,18 @@ async fn run_nsed_stage(
     deliberations: u32,
     rounds: u32,
     bar: &ProgressBar,
-) -> (StageStats, Vec<RoundDetail>, Vec<(&'static str, u64)>) {
+) -> (StageStats, Vec<RoundDetail>) {
     let mut stats = StageStats::new(deliberations);
     let mut first_detail: Vec<RoundDetail> = Vec::new();
-    // Every propose / evaluate call, timed separately: a deliberation total
-    // hides which of the two tasks the model is slow at, and they are not
-    // interchangeable — the orchestrator budgets them as distinct phases.
-    let mut task_latencies: Vec<(&'static str, u64)> = Vec::new();
     for seq in 1..=deliberations {
         let started = Instant::now();
-        match run_one_deliberation(agent, rounds, seq, &mut task_latencies).await {
+        match run_one_deliberation(agent, rounds, seq).await {
             Ok(details) => {
                 if first_detail.is_empty() {
                     first_detail = details;
                 }
                 stats.ok += 1;
-                stats.record(started.elapsed().as_millis());
+                stats.total_latency_ms += started.elapsed().as_millis();
             }
             Err(mut failure) => {
                 failure.latency_ms = started.elapsed().as_millis();
@@ -476,38 +453,7 @@ async fn run_nsed_stage(
         bar.inc(1);
     }
     bar.finish_and_clear();
-    (stats, first_detail, task_latencies)
-}
-
-/// Per-task line for the NSED stage: median / p95 / max of `propose` and
-/// `evaluate` separately, mirroring the orchestrator's per-phase
-/// `agent_responded` telemetry so a local smoke run and a live deliberation
-/// are read the same way.
-fn task_latency_lines(task_latencies: &[(&'static str, u64)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for task in ["propose", "evaluate"] {
-        let mut v: Vec<u64> = task_latencies
-            .iter()
-            .filter(|(t, _)| *t == task)
-            .map(|(_, ms)| *ms)
-            .collect();
-        if v.is_empty() {
-            continue;
-        }
-        v.sort_unstable();
-        let pct = |p: f64| -> u64 {
-            let idx = ((p * v.len() as f64).ceil() as usize).saturating_sub(1);
-            v[idx.min(v.len() - 1)]
-        };
-        out.push(format!(
-            "  {task}: {} ok \u{b7} median {}ms \u{b7} p95 {}ms \u{b7} max {}ms",
-            v.len(),
-            pct(0.5),
-            pct(0.95),
-            pct(1.0),
-        ));
-    }
-    out
+    (stats, first_detail)
 }
 
 /// One full deliberation: `rounds` rounds, each running BOTH NSED phases — the
@@ -521,7 +467,6 @@ async fn run_one_deliberation(
     agent: &dyn NsedAgent,
     rounds: u32,
     seq: u32,
-    task_latencies: &mut Vec<(&'static str, u64)>,
 ) -> Result<Vec<RoundDetail>, Failure> {
     let mut details = Vec::new();
     let mut previous: Option<Proposal> = None;
@@ -537,7 +482,6 @@ async fn run_one_deliberation(
         pctx.previous_own_proposal = previous.clone();
         pctx.previous_own_score = previous_score;
         pctx.previous_critiques = previous_critiques.clone();
-        let propose_started = Instant::now();
         let proposal = agent.propose(&pctx).await.map_err(|e| {
             Failure::nsed(
                 seq,
@@ -545,7 +489,6 @@ async fn run_one_deliberation(
                 &e,
             )
         })?;
-        task_latencies.push(("propose", propose_started.elapsed().as_millis() as u64));
         if proposal.content.trim().is_empty() {
             return Err(Failure::nsed_empty(seq, round));
         }
@@ -559,7 +502,6 @@ async fn run_one_deliberation(
             id: cand_id.clone(),
             proposal: proposal.clone(),
         }];
-        let evaluate_started = Instant::now();
         let evals = agent.evaluate(&ectx).await.map_err(|e| {
             Failure::nsed(
                 seq,
@@ -567,7 +509,6 @@ async fn run_one_deliberation(
                 &e,
             )
         })?;
-        task_latencies.push(("evaluate", evaluate_started.elapsed().as_millis() as u64));
         let eval = evals.iter().find(|(id, _)| *id == cand_id).map(|(_, e)| e);
 
         details.push(RoundDetail {
@@ -682,7 +623,7 @@ pub async fn run(
     let mut all_ok = true;
 
     // ── Stages 1-2: direct model calls (built from the agent's provider) ──
-    match build_model(&registry, &agent_config, &provider) {
+    match build_model(&agent_config, &provider) {
         Some(model) => {
             let chat = run_direct_stage(
                 &*model,
@@ -739,12 +680,8 @@ pub async fn run(
             return ExitCode::FAILURE;
         }
     };
-    let (nsed, details, task_latencies) =
-        run_nsed_stage(&*agent, runs, rounds, &stage_bar("nsed ", runs)).await;
+    let (nsed, details) = run_nsed_stage(&*agent, runs, rounds, &stage_bar("nsed ", runs)).await;
     eprintln!("{}", nsed.line("nsed"));
-    for line in task_latency_lines(&task_latencies) {
-        eprintln!("{line}");
-    }
     nsed.print_failures();
     if !details.is_empty() {
         eprintln!(
@@ -771,16 +708,13 @@ mod tests {
     #[test]
     fn stage_stats_math_and_line() {
         let mut s = StageStats::new(10);
-        for _ in 0..9 {
-            s.ok += 1;
-            s.record(400);
-        }
+        s.ok = 9;
+        s.total_latency_ms = 9 * 400;
         assert_eq!(s.avg_latency_ms(), 400);
         assert_eq!(s.error_rate_pct(), 10);
         let line = s.line("chat");
         assert!(line.contains("9/10 ok"));
         assert!(line.contains("avg 400ms"));
-        assert!(line.contains("median 400ms"));
         assert!(line.contains("errors 10%"));
     }
 
@@ -877,28 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn latency_distribution_separates_a_tail_from_a_slow_median() {
-        // Nine fast calls and one stall: the average lies about both.
-        let mut s = StageStats::new(10);
-        for ms in [100, 100, 100, 100, 100, 100, 100, 100, 100, 5000] {
-            s.ok += 1;
-            s.record(ms);
-        }
-        assert_eq!(s.pct_latency_ms(0.5), 100, "median ignores the stall");
-        assert_eq!(s.pct_latency_ms(0.95), 5000, "p95 catches it");
-        assert_eq!(s.pct_latency_ms(1.0), 5000);
-        assert_eq!(s.avg_latency_ms(), 590, "the average shows neither");
-    }
-
-    #[test]
-    fn latency_percentiles_are_zero_without_a_successful_sample() {
-        let s = StageStats::new(4);
-        assert_eq!(s.pct_latency_ms(0.5), 0);
-        assert_eq!(s.pct_latency_ms(1.0), 0);
-        assert!(s.line("chat").contains("median 0ms"));
-    }
-
-    #[test]
     fn stage_stats_zero_runs_no_divide_by_zero() {
         let s = StageStats::new(0);
         assert_eq!(s.error_rate_pct(), 0);
@@ -941,8 +853,6 @@ mod tests {
             engine: None,
             latency_ms: 0,
             models: std::collections::HashMap::new(),
-            concurrency: None,
-            qps: None,
         }
     }
 
@@ -954,26 +864,12 @@ mod tests {
         };
         for t in ["exec", "claude", "mcp"] {
             assert!(
-                build_model(&ProviderRegistry::with_builtins(), &agent, &provider(t)).is_none(),
+                build_model(&agent, &provider(t)).is_none(),
                 "{t} must have no direct model"
             );
         }
-        assert!(
-            build_model(
-                &ProviderRegistry::with_builtins(),
-                &agent,
-                &provider("openai")
-            )
-            .is_some()
-        );
-        assert!(
-            build_model(
-                &ProviderRegistry::with_builtins(),
-                &agent,
-                &provider("simulated")
-            )
-            .is_some()
-        );
+        assert!(build_model(&agent, &provider("openai")).is_some());
+        assert!(build_model(&agent, &provider("simulated")).is_some());
     }
 
     #[test]
@@ -983,73 +879,7 @@ mod tests {
             ..Default::default()
         };
         // Non-openai type with no base_url → no model (won't leak the key to OpenAI).
-        assert!(
-            build_model(
-                &ProviderRegistry::with_builtins(),
-                &agent,
-                &provider("groq")
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn build_model_unregistered_type_with_base_url_is_openai_compatible() {
-        let agent = AgentConfig {
-            model_name: "m".to_string(),
-            ..Default::default()
-        };
-        let mut vllm = provider("vllm");
-        vllm.base_url = "http://gpu-box:8000/v1".to_string();
-        assert!(build_model(&ProviderRegistry::with_builtins(), &agent, &vllm).is_some());
-    }
-
-    #[test]
-    fn build_model_asks_a_registered_integration() {
-        struct Subprocess;
-        #[async_trait::async_trait]
-        impl ProviderFactory for Subprocess {
-            fn provider_type(&self) -> &str {
-                "vllm"
-            }
-            fn build_agent(
-                &self,
-                _agent_config: &AgentConfig,
-                _provider: &ProviderEntry,
-            ) -> anyhow::Result<Option<std::sync::Arc<dyn NsedAgent>>> {
-                Ok(None)
-            }
-        }
-        let agent = AgentConfig {
-            model_name: "m".to_string(),
-            ..Default::default()
-        };
-        let mut vllm = provider("vllm");
-        vllm.base_url = "http://gpu-box:8000/v1".to_string();
-        let mut registry = ProviderRegistry::with_builtins();
-        registry.register(std::sync::Arc::new(Subprocess));
-        assert!(
-            build_model(&registry, &agent, &vllm).is_none(),
-            "the registered integration has no direct model, so smoke builds none"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_model_simulated_runs_in_process_without_base_url() {
-        let agent = AgentConfig {
-            model_name: "sim-model".to_string(),
-            ..Default::default()
-        };
-        let model = build_model(
-            &ProviderRegistry::with_builtins(),
-            &agent,
-            &provider("simulated"),
-        )
-        .expect("simulated has a model");
-        model
-            .chat_completion(&agent, chat_request())
-            .await
-            .expect("the simulated model answers with no endpoint");
+        assert!(build_model(&agent, &provider("groq")).is_none());
     }
 
     #[test]
@@ -1077,7 +907,6 @@ mod tests {
     #[tokio::test]
     async fn nsed_stage_runs_against_simulated_agent() {
         use crate::agents::ProposerEvaluatorAgent;
-        use crate::llms::simulated::SimulatedModel;
         use crate::prompts::defaults::DefaultPromptSet;
 
         let agent_config = AgentConfig {
@@ -1093,14 +922,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let (stats, details, task_latencies) =
-            run_nsed_stage(&agent, 3, 2, &ProgressBar::hidden()).await;
-        // 3 deliberations x 2 rounds x (propose + evaluate).
-        assert_eq!(task_latencies.len(), 12);
-        let lines = task_latency_lines(&task_latencies);
-        assert_eq!(lines.len(), 2, "propose and evaluate reported separately");
-        assert!(lines[0].contains("propose: 6 ok"), "{:?}", lines);
-        assert!(lines[1].contains("evaluate: 6 ok"), "{:?}", lines);
+        let (stats, details) = run_nsed_stage(&agent, 3, 2, &ProgressBar::hidden()).await;
         assert_eq!(stats.ok, 3, "simulated propose should succeed every run");
         assert_eq!(stats.error_rate_pct(), 0);
         assert_eq!(details.len(), 2);

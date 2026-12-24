@@ -67,11 +67,6 @@ differently — deliberately.
   verbatim, and the evaluation is re-submitted. This is the strict path — a
   claim either anchors to the proposal or it doesn't land.
 
-- **Native tool-calling path** (`submit_batch_evaluation`) is strict the same
-  way. The re-quote request is appended to the conversation that produced the
-  evaluation, answering the submission, so the evaluator replaces the listed
-  quotes in the evaluation it already gave.
-
 - **Exec path** has no retry loop (the agent is a one-shot subprocess).
   Rejecting there would simply drop the evaluation. Instead it is
   **non-destructive** (`substitute_resolvable`): it grounds what it can and

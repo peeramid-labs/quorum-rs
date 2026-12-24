@@ -40,8 +40,8 @@ On boot, `serve` also:
 > + separate `agent.yml` pair is auto-detected and works
 > unchanged. New setups should use the single `quorum.yml`.
 
-Out of scope (run the orchestrator itself, `nsed-orchestrator`, for
-these):
+Out of scope (use the proprietary `nsed serve` from the parent
+repo for these):
 
 - Booting a local orchestrator.
 - Per-agent JWT challenge-response registration — `quorum serve`
@@ -246,22 +246,6 @@ Requires `claude` on `$PATH`. The agent invokes the CLI directly
 — no API key in `quorum.yml` because Claude CLI handles its own
 auth.
 
-### Codex CLI as the agent runtime
-
-```yaml
-providers:
-  codex_cli:
-    type: codex
-
-agents:
-  - name: cortex-codex
-    provider_id: codex_cli
-    model_name: custom
-```
-
-Requires `codex` on `$PATH`, signed in with `codex login`. See
-[Run an agent on Codex](run-an-agent-on-codex.md).
-
 ### Python / TypeScript / any-language agent via the exec protocol
 
 ```yaml
@@ -280,35 +264,6 @@ agents:
 The subprocess receives deliberation context on stdin and writes
 its result to stdout wrapped in delimiter tokens. See the
 [exec protocol reference](../reference/exec-agent-protocol.md).
-
-### Set how an agent waits out usage limits and outages
-
-When a phase fails because the model account reached a usage limit,
-or the provider is overloaded or down, the agent waits and runs the
-phase again, up to `retries` times, before it reports itself
-unavailable. A usage-limit wait lasts until the reset time the
-provider names, else `wait_secs`; an overload or an outage waits 30
-seconds, doubling to 4 minutes. The defaults are 8 retries and
-2700 seconds. The `claude`, `codex`, `openai`, `ollama` and
-`simulated` providers recognise their own limits.
-
-For an agent a person is waiting on, report the limit at once:
-
-```yaml
-  - name: cortex-claude
-    provider_id: claude_cli
-    model_name: claude-sonnet-4
-    limits:
-      retries: 0
-```
-
-The failure then carries `reason: limit_reached` with the reset time
-the provider printed as `resets`, or `reason: model_unavailable`.
-
-The keys `provider_config.limit_retries` and
-`provider_config.limit_wait_secs` still load, as `limits.retries` and
-`limits.wait_secs`, and log a deprecation warning; a `limits:` block
-replaces them.
 
 ## Step 3 — run
 
@@ -386,7 +341,7 @@ The self-check runs only when the orchestrator is a reachable remote
 |---|---|
 | `no agents to run — fleet config has 0 agents` | `quorum.yml` parsed but no `agents:` section, or `--agent` filter matched nothing. Check `quorum serve --agent ALL --config quorum.yml`. |
 | `no agents successfully started` | Every fleet entry hit a build error. `RUST_LOG=info quorum serve` shows per-agent failures. |
-| `unknown provider_type — skipping` | A `type:` value the dispatcher doesn't know about — likely a typo. Supported types: `openai`, `ollama`, `simulated`, `exec`, `mcp`, `claude`, `codex`, `stub`. |
+| `unknown provider_type — skipping` | A `type:` value the dispatcher doesn't know about — likely a typo. Supported types: `openai`, `ollama`, `simulated`, `exec`, `mcp`, `claude`. |
 | `Agent '<name>' failed ... NATS connection error` | NATS creds bad / orchestrator NATS URL wrong. Verify with `nats sub '>' --server <nats-url> --creds ~/.nsed/agent.creds` (needs `nats-cli`). |
 | Worker logs hang / never reconnect after SIGKILL | Use SIGTERM (`Ctrl-C`), not SIGKILL — the cancellation handler only fires on SIGTERM/SIGINT. |
 

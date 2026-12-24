@@ -8,7 +8,6 @@
 
 pub mod error;
 pub mod openai_compatible;
-pub mod provider_usage;
 pub mod rate_limiter;
 pub mod simple_model;
 pub mod simulated;
@@ -17,7 +16,6 @@ pub mod strategies;
 pub mod stub;
 pub use error::LlmError;
 pub use openai_compatible::OpenAICompatibleModel;
-pub use provider_usage::ProviderUsage;
 pub use rate_limiter::RateLimiter;
 pub use simple_model::SimpleOpenAIModel;
 pub use span::LlmRequestSpan;
@@ -40,33 +38,6 @@ pub struct RequestConfig {
     pub tools: Option<Vec<ChatCompletionTool>>,
     pub tool_choice: Option<ChatCompletionToolChoiceOption>,
     pub presence_penalty: Option<f32>,
-    /// Provider service tier for this call, e.g. `flex` for a cheaper
-    /// best-effort queue.
-    ///
-    /// Belongs to the call, not the agent: it is the caller's cost-versus-
-    /// latency choice about one job, and the same council may be run cheaply
-    /// for a background question and at the default tier when someone is
-    /// waiting. Riding the request also means one job's choice cannot outlive
-    /// it and settle onto the agent's later work.
-    ///
-    /// Carried verbatim and read per provider — a tier is not a universal
-    /// concept, so each [`ChatStrategy`] decides in its own `prepare_request`
-    /// whether it means anything at all.
-    pub service_tier: Option<String>,
-}
-
-impl RequestConfig {
-    /// Ask the provider for a specific service tier on this call.
-    ///
-    /// Blank is treated as absent: an empty string survives a round trip
-    /// through YAML or JSON easily, and providers reject it.
-    pub fn with_service_tier_flag(mut self, tier: Option<&str>) -> Self {
-        self.service_tier = tier
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string);
-        self
-    }
 }
 
 /// Result of a chat completion including the response, raw request, and timing.
@@ -77,9 +48,6 @@ pub struct ChatCompletionResult {
     pub provider_backend: Option<String>,
     /// `Some` when the SDK shrink-guard rewrote `max_tokens`.
     pub shrink_info: Option<ShrinkInfo>,
-    /// Cost and cache figures the provider reported outside the OpenAI schema.
-    /// All-`None` for backends that report none of it.
-    pub provider_usage: ProviderUsage,
 }
 
 /// Timing metadata for an LLM call.
@@ -159,72 +127,10 @@ pub trait ChatStrategy: Send + Sync {
     fn supports_streaming(&self) -> bool {
         true
     }
-
-    /// What the provider said this call cost, and what it served from cache.
-    fn provider_usage(&self, _response: &serde_json::Value) -> ProviderUsage {
-        ProviderUsage::default()
-    }
-}
-
-/// Remove a `service_tier` async-openai cannot deserialize. Its enum knows
-/// `scale`, `default`, `flex` and `priority`; providers answer with their own
-/// (`auto` from Cloudflare, `on_demand` from Groq), and the strict enum would
-/// otherwise fail the whole completion over a field we never read.
-pub(crate) fn drop_unknown_service_tier(value: &mut serde_json::Value) {
-    let known = matches!(
-        value.get("service_tier").and_then(|t| t.as_str()),
-        None | Some("scale" | "default" | "flex" | "priority")
-    );
-    if !known && let Some(obj) = value.as_object_mut() {
-        obj.remove("service_tier");
-    }
-}
-
-/// Parse one streamed chat-completion chunk, tolerating provider-specific
-/// `service_tier` values (see [`drop_unknown_service_tier`]).
-pub(crate) fn parse_stream_chunk(
-    data: &str,
-) -> Result<async_openai::types::CreateChatCompletionStreamResponse, serde_json::Error> {
-    let mut value: serde_json::Value = serde_json::from_str(data)?;
-    drop_unknown_service_tier(&mut value);
-    serde_json::from_value(value)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_stream_chunk_with_a_provider_specific_service_tier_still_parses() {
-        // A chunk that fails to parse is skipped, so a Groq stream used to
-        // arrive with no content at all.
-        let chunk = r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",
-            "choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}],
-            "service_tier":"on_demand"}"#;
-        assert!(
-            serde_json::from_str::<async_openai::types::CreateChatCompletionStreamResponse>(chunk)
-                .is_err(),
-            "the raw chunk is what the stream used to drop"
-        );
-        let parsed = super::parse_stream_chunk(chunk).expect("parses");
-        assert_eq!(parsed.choices[0].delta.content.as_deref(), Some("Hi"));
-    }
-
-    #[test]
-    fn only_tiers_the_client_cannot_model_are_dropped() {
-        for (tier, kept) in [
-            ("on_demand", false),
-            ("auto", false),
-            ("flex", true),
-            ("default", true),
-        ] {
-            let mut v = serde_json::json!({ "service_tier": tier });
-            super::drop_unknown_service_tier(&mut v);
-            assert_eq!(v.get("service_tier").is_some(), kept, "{tier}");
-        }
-        let mut absent = serde_json::json!({});
-        super::drop_unknown_service_tier(&mut absent);
-        assert_eq!(absent, serde_json::json!({}));
-    }
-
     use super::*;
 
     /// Minimal strategy that only implements the required methods,

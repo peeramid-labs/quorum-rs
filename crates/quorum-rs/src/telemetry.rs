@@ -510,19 +510,8 @@ pub struct LlmRequestComplete {
     pub reasoning_tokens: u32,
     #[serde(default)]
     pub cached_tokens: u32,
-    /// What the call cost, in USD: `reported_cost_usd` when the provider
-    /// priced it, else the agent's configured rates against its tokens; 0
-    /// when it had neither.
     #[serde(default)]
     pub cost_usd: f64,
-    /// What the provider said the call cost, in USD: the charge itself. `None`
-    /// for backends that report no cost, and then `cost_usd` is the agent's
-    /// own estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_cost_usd: Option<f64>,
-    /// Prompt tokens the provider wrote into its cache on this call.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_tokens: Option<u32>,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backend: Option<String>,
@@ -657,8 +646,7 @@ pub struct RetryLoopAttempt {
     pub attempt: u32,
     pub reason: RetryReason,
     pub cumulative_latency_ms: u64,
-    /// G4 — rollup cost across this task's attempts so far: each call's
-    /// reported cost, or its estimate at the agent's configured rates.
+    /// G4 — rollup cost across this task's attempts so far.
     #[serde(default)]
     pub cumulative_cost_usd: f64,
     #[serde(default)]
@@ -727,11 +715,6 @@ pub struct TaskFailed {
     pub failure_class: TaskFailureClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_publish_depth: Option<u32>,
-    /// The head of the failure's rendered chain, with the provider detail
-    /// where one exists. A class alone says a task failed; diagnosing which
-    /// of three provider behaviours is at fault needs the words.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 /// G6 — NATS client transition on the agent side.
@@ -2066,8 +2049,6 @@ mod tests {
             reasoning_tokens: 120,
             cached_tokens: 0,
             cost_usd: 0.0041,
-            reported_cost_usd: Some(0.0039),
-            cache_write_tokens: Some(64),
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),
@@ -2127,8 +2108,6 @@ mod tests {
                 reasoning_tokens: 0,
                 cached_tokens: 0,
                 cost_usd: 0.0,
-                reported_cost_usd: None,
-                cache_write_tokens: None,
                 finish_reason: FinishReason::Stop,
                 provider_backend: None,
                 claim_assessments_emitted: None,
@@ -2213,7 +2192,6 @@ mod tests {
                 tool_call_count: Some(0),
                 failure_class: TaskFailureClass::Timeout,
                 pending_publish_depth: Some(0),
-                reason: None,
             }),
             TelemetryEvent::NatsConnectionStateChanged(NatsConnectionStateChanged {
                 common: sample_agent_common(),

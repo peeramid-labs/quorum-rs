@@ -66,7 +66,7 @@ pub struct ModelDef {
 }
 
 /// Minimal provider config — just enough to extract base_url, api_key, engine.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct ProviderEntry {
     /// Provider type: "openai" (default), "ollama", or "simulated"
     #[serde(rename = "type", default = "default_provider_type")]
@@ -77,14 +77,6 @@ pub struct ProviderEntry {
     pub api_key: String,
     #[serde(default)]
     pub engine: Option<String>,
-    /// Max in-flight requests to this endpoint, shared by every agent using
-    /// it. `None` leaves the endpoint unthrottled.
-    #[serde(default)]
-    pub concurrency: Option<usize>,
-    /// Max requests per second to this endpoint, shared by every agent using
-    /// it. `None` leaves the rate unthrottled.
-    #[serde(default)]
-    pub qps: Option<f64>,
     /// Simulated provider: artificial latency per response (milliseconds)
     #[serde(default)]
     pub latency_ms: u64,
@@ -101,15 +93,13 @@ fn default_provider_type() -> String {
 /// Overlay variant of [`ProviderEntry`] where every field is optional.
 /// Used during config merge so a single-field overlay (e.g. just `api_key`)
 /// does not wipe inherited fields.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ProviderOverlay {
     #[serde(rename = "type")]
     provider_type: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
     engine: Option<String>,
-    concurrency: Option<usize>,
-    qps: Option<f64>,
     latency_ms: Option<u64>,
     models: Option<HashMap<String, ModelDef>>,
 }
@@ -121,8 +111,6 @@ impl From<ProviderOverlay> for ProviderEntry {
             base_url: o.base_url.unwrap_or_default(),
             api_key: o.api_key.unwrap_or_default(),
             engine: o.engine,
-            concurrency: o.concurrency,
-            qps: o.qps,
             latency_ms: o.latency_ms.unwrap_or(0),
             models: o.models.unwrap_or_default(),
         }
@@ -143,12 +131,6 @@ fn merge_provider(base: &mut ProviderEntry, overlay: &ProviderOverlay) {
     }
     if let Some(ref eng) = overlay.engine {
         base.engine = Some(eng.clone());
-    }
-    if let Some(c) = overlay.concurrency {
-        base.concurrency = Some(c);
-    }
-    if let Some(q) = overlay.qps {
-        base.qps = Some(q);
     }
     if let Some(ms) = overlay.latency_ms {
         base.latency_ms = ms;
@@ -304,33 +286,7 @@ pub fn load_config(config_path: &Path) -> anyhow::Result<AgentFleetConfig> {
         tracing::debug!(path = %overlay_path.display(), "No overlay config found, using defaults only");
     }
 
-    if simulate_requested(std::env::var(SIMULATE_PROVIDERS).ok().as_deref()) {
-        simulate_providers(&mut config);
-    }
     Ok(config)
-}
-
-/// The environment variable that turns every provider into the simulated one, so a whole
-/// roster runs without calling a model or spending a credit (a test deployment, a demo).
-pub const SIMULATE_PROVIDERS: &str = "QUORUM_SIMULATE_PROVIDERS";
-
-/// Latency a simulated provider answers with when the provider set none.
-pub const SIMULATED_LATENCY_MS: u64 = 400;
-
-/// Whether `value` of [`SIMULATE_PROVIDERS`] asks for simulation: `1`, `true` or `yes`.
-pub fn simulate_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
-/// Make every provider of `config` simulated, keeping the agents, their ids and prices.
-pub fn simulate_providers(config: &mut AgentFleetConfig) {
-    for (id, provider) in &mut config.providers {
-        tracing::warn!(provider = %id, was = %provider.provider_type, "provider simulated");
-        provider.provider_type = "simulated".into();
-        if provider.latency_ms == 0 {
-            provider.latency_ms = SIMULATED_LATENCY_MS;
-        }
-    }
 }
 
 /// Merge a [`ModelDef`] into an [`AgentConfig`].
@@ -576,21 +532,18 @@ pub fn load_agent_from_config_with_registry(
     agent
         .validate_compaction_knobs()
         .map_err(|e| anyhow::anyhow!(e))?;
-    agent
-        .validate_search_tools()
-        .map_err(|e| anyhow::anyhow!(e))?;
 
     // Only require API keys for remote providers
     let is_local_url = provider_entry.base_url.starts_with("http://localhost")
         || provider_entry.base_url.starts_with("http://127.0.0.1");
     // A registered provider whose factory reports `requires_api_key() ==
     // false` is local (covers third-party custom providers, e.g. a local
-    // `codex` CLI). The `matches!` keeps the types that have no factory
-    // (`vllm` / `local`) exempt too.
+    // `codex` CLI). The `matches!` keeps the few types that have no factory
+    // (`vllm` / `local` / `stub`) exempt too.
     let is_local_provider = registry.is_local(provider_entry.provider_type.as_str())
         || matches!(
             provider_entry.provider_type.as_str(),
-            "ollama" | "vllm" | "local" | "simulated" | "exec" | "mcp" | "claude"
+            "ollama" | "vllm" | "local" | "simulated" | "stub" | "exec" | "mcp" | "claude"
         )
         || is_local_provider_id(&agent.provider_id);
     if !is_local_url && !is_local_provider && is_placeholder_key(&provider_entry.api_key) {
@@ -716,77 +669,6 @@ pub fn derive_orch_id(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn simulation_is_asked_for_only_by_a_yes() {
-        for yes in ["1", "true", "TRUE", " yes "] {
-            assert!(simulate_requested(Some(yes)), "{yes}");
-        }
-        for no in [None, Some(""), Some("0"), Some("false"), Some("off")] {
-            assert!(!simulate_requested(no), "{no:?}");
-        }
-    }
-
-    #[test]
-    fn a_simulated_fleet_keeps_its_agents_and_calls_no_model() {
-        let mut config: AgentFleetConfig = serde_yaml::from_str(
-            r#"
-providers:
-  openrouter:
-    type: openai
-    base_url: "https://openrouter.ai/api/v1"
-    api_key: "sk-real"
-  slow:
-    type: simulated
-    latency_ms: 1200
-agents:
-  - name: CortexA
-    provider_id: openrouter
-    model_name: "some/model"
-"#,
-        )
-        .unwrap();
-        simulate_providers(&mut config);
-        assert_eq!(config.providers["openrouter"].provider_type, "simulated");
-        assert_eq!(
-            config.providers["openrouter"].latency_ms,
-            SIMULATED_LATENCY_MS
-        );
-        assert_eq!(config.providers["slow"].latency_ms, 1200);
-        assert_eq!(config.agents.len(), 1);
-        assert_eq!(config.agents[0].name, "CortexA");
-        assert_eq!(config.agents[0].provider_id, "openrouter");
-    }
-
-    #[test]
-    fn an_overlay_sets_the_endpoint_rate_limits_and_leaves_the_rest() {
-        let mut base = ProviderEntry {
-            base_url: "https://example.test/v1".into(),
-            ..Default::default()
-        };
-        merge_provider(
-            &mut base,
-            &ProviderOverlay {
-                concurrency: Some(4),
-                qps: Some(2.5),
-                ..Default::default()
-            },
-        );
-        assert_eq!(base.concurrency, Some(4));
-        assert_eq!(base.qps, Some(2.5));
-        assert_eq!(base.base_url, "https://example.test/v1");
-    }
-
-    #[test]
-    fn an_overlay_that_names_no_rate_limit_does_not_clear_one() {
-        let mut base = ProviderEntry {
-            concurrency: Some(8),
-            qps: Some(5.0),
-            ..Default::default()
-        };
-        merge_provider(&mut base, &ProviderOverlay::default());
-        assert_eq!(base.concurrency, Some(8));
-        assert_eq!(base.qps, Some(5.0));
-    }
     use super::*;
     use serial_test::serial;
 
@@ -1203,60 +1085,7 @@ agents:
             engine: None,
             latency_ms: 0,
             models: HashMap::new(),
-            concurrency: None,
-            qps: None,
         }
-    }
-
-    fn keyless_fleet(provider_type: &str) -> AgentFleetConfig {
-        serde_yaml::from_str(&format!(
-            r#"
-providers:
-  people:
-    type: {provider_type}
-    base_url: "http://stub"
-agents:
-  - name: reviewer
-    provider_id: people
-    model_name: human
-"#
-        ))
-        .unwrap()
-    }
-
-    /// The registry decides that `stub` needs no API key: a registry
-    /// without the stub factory rejects the same keyless config.
-    #[test]
-    #[serial]
-    fn stub_needs_no_api_key_because_the_registry_says_so() {
-        let fleet = keyless_fleet("stub");
-        let (_, provider) = load_agent_from_config(&fleet, "reviewer").unwrap();
-        assert_eq!(provider.provider_type, "stub");
-
-        let mut only_stub = crate::providers::ProviderRegistry::empty();
-        only_stub.register(std::sync::Arc::new(crate::providers::builtins::StubFactory));
-        load_agent_from_config_with_registry(&fleet, "reviewer", &only_stub).unwrap();
-
-        let err = load_agent_from_config_with_registry(
-            &fleet,
-            "reviewer",
-            &crate::providers::ProviderRegistry::empty(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "No API key for provider 'people'. Set APP_PROVIDERS__PEOPLE__API_KEY env var."
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn an_unknown_provider_type_without_a_key_fails_as_before() {
-        let err = load_agent_from_config(&keyless_fleet("not-a-provider"), "reviewer").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "No API key for provider 'people'. Set APP_PROVIDERS__PEOPLE__API_KEY env var."
-        );
     }
 
     #[test]
@@ -1278,32 +1107,6 @@ agents:
         let (agent, provider) = load_agent_from_config(&config, "alpha").unwrap();
         assert_eq!(agent.name, "ALPHA");
         assert_eq!(provider.provider_type, "stub");
-    }
-
-    /// Config-load guard. A fleet file that sets both search forms must not
-    /// resolve at all — the seat it describes would 400 on every task.
-    #[test]
-    fn a_fleet_file_setting_both_search_forms_does_not_resolve() {
-        let fleet: AgentFleetConfig = serde_yaml::from_str(
-            r#"
-providers:
-  local_ollama:
-    type: ollama
-    base_url: "http://localhost:11434/v1"
-agents:
-  - name: corepunk
-    provider_id: local_ollama
-    model_name: llama3
-    delegated_search: search_web
-    provider_executed_tools: ["search_web"]
-"#,
-        )
-        .expect("fleet yaml must parse");
-        let said = load_agent_from_config(&fleet, "corepunk")
-            .expect_err("the two search forms are alternatives")
-            .to_string();
-        assert!(said.contains("delegated_search"), "{said}");
-        assert!(said.contains("provider_executed_tools"), "{said}");
     }
 
     #[test]
@@ -1360,8 +1163,6 @@ agents:
                     engine: None,
                     latency_ms: 0,
                     models: HashMap::new(),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1398,8 +1199,6 @@ agents:
                     engine: None,
                     latency_ms: 0,
                     models: HashMap::new(),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1625,23 +1424,6 @@ agents:
     }
 
     #[test]
-    fn test_codex_provider_skips_api_key_check() {
-        let yaml = r#"
-providers:
-  codex_cli:
-    type: codex
-agents:
-  - name: CODEX_AGENT
-    provider_id: codex_cli
-    model_name: custom
-"#;
-        let config: AgentFleetConfig = serde_yaml::from_str(yaml).unwrap();
-        let (agent, provider) = load_agent_from_config(&config, "CODEX_AGENT").unwrap();
-        assert_eq!(provider.provider_type, "codex");
-        assert_eq!(agent.model_name, "custom");
-    }
-
-    #[test]
     fn test_load_agent_rejects_mismatched_provider_section() {
         use crate::agents::config::ExecProviderConfig;
         let config = AgentFleetConfig {
@@ -1654,8 +1436,6 @@ agents:
                     engine: None,
                     latency_ms: 0,
                     models: HashMap::new(),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1801,8 +1581,6 @@ base_url: "http://localhost"
                             ..Default::default()
                         },
                     )]),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1858,8 +1636,6 @@ base_url: "http://localhost"
                     engine: None,
                     latency_ms: 0,
                     models: HashMap::from([("full".to_string(), model_def)]),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1916,8 +1692,6 @@ base_url: "http://localhost"
                             ..Default::default()
                         },
                     )]),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {
@@ -2024,8 +1798,6 @@ base_url: "http://localhost"
                             ..Default::default()
                         },
                     )]),
-                    concurrency: None,
-                    qps: None,
                 },
             )]),
             agents: vec![AgentConfig {

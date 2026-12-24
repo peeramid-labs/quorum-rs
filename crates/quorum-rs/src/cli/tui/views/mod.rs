@@ -3,7 +3,6 @@ pub mod common;
 pub mod job_detail;
 pub mod main_menu;
 pub mod orchestrators;
-pub mod pending_editor;
 pub mod policies;
 pub mod rooms;
 pub mod settings;
@@ -11,7 +10,6 @@ pub mod settings_menu;
 pub mod text_edit;
 pub mod thread;
 pub mod thread_list;
-pub mod workspace;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -56,9 +54,6 @@ pub enum ViewAction {
         /// delta prompt carries just this, not the whole flattened `task`. `None`
         /// for the first turn (fresh — needs the full task).
         new_turn: Option<String>,
-        /// The job id of the turn this one replies to, so the server can build
-        /// the thread lineage. `None` for a fresh root turn.
-        parent_job_id: Option<String>,
     },
     /// Apply a config mutation to nsed.yaml.
     WriteConfig(ConfigMutation),
@@ -85,11 +80,6 @@ pub enum FetchRequest {
     Policies {
         orchestrator: String,
         tag: Option<String>,
-    },
-    /// The agents eligible under a policy, joined with `GET /agents` for their models.
-    PolicyAgents {
-        orchestrator: String,
-        policy_id: String,
     },
     Agents {
         orchestrator: String,

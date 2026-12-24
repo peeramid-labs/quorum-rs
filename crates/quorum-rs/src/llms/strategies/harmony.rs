@@ -1,4 +1,3 @@
-use super::apply_sampling_params;
 use super::{ChatStrategy, RequestOverrides};
 use crate::agents::config::AgentConfig;
 use crate::llms::RequestConfig;
@@ -215,18 +214,17 @@ impl ChatStrategy for HarmonyStrategy {
 
         // 5. Build Request Body for /v1/completions
         let max_tokens = overrides.max_tokens.unwrap_or(agent.max_tokens as u32);
-        let presence_penalty = (!agent.omit_sampling_params)
-            .then(|| request.presence_penalty.or(agent.presence_penalty))
-            .flatten();
+        let presence_penalty = request.presence_penalty.or(agent.presence_penalty);
 
-        let mut body = json!({
+        let body = json!({
             "model": agent.model_name,
             "prompt": tokens,
+            "max_tokens": max_tokens,
+            "temperature": agent.temperature,
             "stream": false,
             "skip_special_tokens": false,
+            "presence_penalty": presence_penalty,
         });
-        apply_sampling_params(&mut body, agent, max_tokens, presence_penalty);
-        let body = body;
 
         debug!(
             "HarmonyStrategy: Prepared request with {} tokens",
@@ -1257,7 +1255,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(500),
@@ -1321,7 +1318,6 @@ mod tests {
             tools: Some(tools),
             tool_choice: None,
             presence_penalty: Some(1.5),
-            service_tier: None,
         };
         let overrides = RequestOverrides { max_tokens: None };
 
@@ -1349,7 +1345,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: Some(1.5),
-            service_tier: None,
         };
         let body_no_tools = strategy
             .prepare_request(&agent, &request_no_tools, &overrides)
@@ -1407,7 +1402,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),
@@ -1482,7 +1476,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(200),
@@ -1528,7 +1521,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(200),
@@ -1575,7 +1567,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),
@@ -1646,7 +1637,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),
@@ -1724,7 +1714,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(200),
@@ -1780,7 +1769,6 @@ mod tests {
             tools: None,
             tool_choice: None,
             presence_penalty: None,
-            service_tier: None,
         };
         let overrides = RequestOverrides {
             max_tokens: Some(100),

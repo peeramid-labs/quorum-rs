@@ -1,7 +1,7 @@
 ---
 title: Provider registry
 order: 5
-tagline: Why providers are a registry of integrations that list their models and build agents, extendable without forking.
+tagline: Why providers are a registry of factories a third-party crate can extend without forking.
 ---
 
 # Provider registry
@@ -36,17 +36,12 @@ flowchart TD
     F --> G["NatsNsedWorker::from_dyn_agent"]
 ```
 
-The trait is small. A factory is the integration for one provider type, with two jobs: list the models the provider offers, and build an agent for one of them.
+The trait is small:
 
 ```rust
-#[async_trait::async_trait]
 pub trait ProviderFactory: Send + Sync {
     fn provider_type(&self) -> &str;
     fn requires_api_key(&self) -> bool { false }   // remote deployments only
-    async fn models(&self, provider: &ProviderEntry) -> Result<Vec<ModelOffer>>;  // default: the `models:` block
-    fn direct_model(&self, agent_config: &AgentConfig, provider: &ProviderEntry)
-        -> Option<Box<dyn AiModel>>;  // default: None; the model `quorum smoke` calls
-    fn limit_signal(&self, error: &anyhow::Error) -> Option<LimitSignal>;  // default: None
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
@@ -65,84 +60,38 @@ An unknown `provider_type` (typo, or a factory nobody registered) is itself an `
 
 ### `requires_api_key` ⇒ `is_local`
 
-`ProviderRegistry::is_local(type)` is `registered && !requires_api_key()`. This is the single source of truth for the placeholder-API-key exemption that used to be a hand-maintained `matches!("exec" | "mcp" | "claude" | …)`. A subprocess provider (`exec`, `mcp`, `claude`, `codex`), local Ollama, the simulator and `stub` are local; `openai` is not. The types `vllm` and `local` have no factory yet and stay exempt by name in `config.rs`.
+`ProviderRegistry::is_local(type)` is `registered && !requires_api_key()`. This is the single source of truth for the placeholder-API-key exemption that used to be a hand-maintained `matches!("exec" | "mcp" | "claude" | …)`. A subprocess provider (`exec`, `mcp`, `claude`), local Ollama, and the simulator are local; `openai` is not.
 
 ## Built-in factories
 
-`ProviderRegistry::with_builtins()` registers these providers:
+`ProviderRegistry::with_builtins()` registers exactly the providers the old dispatch supported, with identical behaviour:
 
 | `type` | Factory | Agent | `requires_api_key` |
 |---|---|---|---|
 | `exec` | `ExecFactory` | `ExecAgent` | no |
 | `mcp` | `McpFactory` | `McpAgent` | no |
 | `claude` | `ClaudeFactory` | `ClaudeAgent` | no |
-| `codex` | `CodexFactory` | `CodexAgent` | no |
 | `openai` | `OpenAiCompatibleFactory` | `ProposerEvaluatorAgent` + `OpenAICompatibleModel` | **yes** |
 | `ollama` | `OpenAiCompatibleFactory` | same | no |
 | `simulated` | `OpenAiCompatibleFactory` | same | no |
-| `stub` | `StubFactory` | none: `serve` skips the agent | no |
-
-A `stub` agent runs with no model: a human-in-the-loop hook middleware answers for it. `StubFactory` builds no agent and logs that it skips one.
 
 The three OpenAI-wire-compatible types share one factory implementation, registered three times with the per-type `requires_api_key` flag. Only `openai` gets the `https://api.openai.com/v1` base-URL default; the others must set `base_url` explicitly (a guard so a typoed `type:` can't leak an API key to api.openai.com).
-
-## The `codex` provider beside `claude`
-
-`codex` drives the Codex CLI the way `claude` drives Claude Code: per phase it starts the in-process MCP server with the deliberation tools, runs the CLI with the prompt on stdin, and takes the result the model submits with `nsed_propose` or `nsed_evaluate`. Both keep one CLI session per agent and thread (`conversation_id`, else `session_id`), give a new session the full prompt and instructions and a resumed one the delta, retry once on a lost session or a missing submit call, and wait through rate and plan limits instead of failing the phase. A timeout ends the phase, since it used the whole phase time. Their config fields share names where they mean the same: `model`, `working_dir`, `env`, `timeout_secs`, `writable`, `add_dirs`, `context_files`, `extra_args`.
-
-They differ where the two programs differ:
-
-| | `claude` | `codex` |
-|---|---|---|
-| Session id | derived from agent and thread, passed as `--session-id` | minted by Codex; quorum stores it in `~/.nsed/sessions.json` and passes `resume <id>`; a context with neither id gets a new session per phase |
-| Instructions | replace Claude Code's system prompt (`--system-prompt`) | added to Codex's own as `developer_instructions` |
-| Our MCP server | `--mcp-config` file | a `-c mcp_servers.nsed=…` override for the one run, its tools approved |
-| Own tools, default | `bypassPermissions`; `Write`, `Edit`, `NotebookEdit` and `git` in Bash blocked unless `writable` | `approval_policy = "never"`; the `read-only` sandbox, `workspace-write` with `writable`, any mode with `sandbox_mode` |
-| Recovering a lost submit | scans Claude's session transcript | reads the `mcp_tool_call` event of the run |
-| Plan limit wait | the stated `retry-after`, else the agent's `limits.wait_secs` | until the reset time Codex prints, else the agent's `limits.wait_secs` |
-| Program check | none | at start: present, at least 0.178.0, signed in (warning only) |
-| Telemetry | `claude_subprocess_*` events | none of its own |
-| Usage reported | tokens and `total_cost_usd` from the JSON result | tokens from `turn.completed` |
-| Budget cap | `max_budget_usd` | none in Codex |
-| Dashboard chat | `ChatCapable` | not offered |
-
-## Usage limits and outages
-
-Every provider meets the same situations: an account at its usage limit, a provider asking to slow down, a provider that is down. What differs is only how each one says so: the Claude CLI prints a notice, Codex an error event, an HTTP API a status code. So recognising a limit belongs to the provider's factory, as `limit_signal`, and everything after it belongs to the registry. `ProviderRegistry::build_agent` wraps each agent it builds in one wait-and-retry loop that asks the factory about every failed phase, waits under the agent's `limits:` policy and, once the retries run out, attaches an `Unavailable` notice that the worker reports the same way for every provider.
-
-The seam sits on the factory, beside `requires_api_key` and `models`, because the registry already holds the factory of every agent it builds; the loop then needs no cooperation from the agent, and `NsedAgent` stays the deliberation contract alone. A factory that does not override `limit_signal` recognises nothing, so its agents' errors reach the worker unchanged. An agent built outside the registry, for example with `ClaudeAgent::new`, runs without the loop.
-
-A wait for the provider is not work the agent does, so the phase's work budget does not shorten it.
-
-## Listing models
-
-A CLI tool such as opencode fronts many models, the same as an HTTP gateway such as OpenRouter, so listing belongs to the same integration that builds the agent. `models()` returns one `ModelOffer` per model: the name sent in requests, and the context window, prices, region and `Availability` the integration knows. A fact it does not know stays `None`.
-
-| `type` | What `models()` lists |
-|---|---|
-| `exec`, `mcp`, `claude`, `codex` | the entries of the provider's `models:` block, `Unknown` |
-| `stub` | nothing, whatever the `models:` block names |
-| `openai`, `ollama`, `simulated` | the provider's `/models` catalog (`Available`, with the context window, prices and retirement date the catalog states), with prices from matching `models:` entries where the catalog states none; a configured model missing from the catalog is `Unavailable`. With no endpoint or an unreachable catalog, the `models:` entries, `Unknown` |
-
-The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. It reads prices and retirement dates in the shapes OpenRouter, Requesty and the OpenAI API publish; a catalog in another shape lists ids and context windows only. No built-in knows a region yet.
-
-The catalog's price is the provider's current rate, and a configured price is typed by hand and goes stale as rates move, so the catalog's price is the offer's price. A configured price that differs is kept beside it in `configured_input_price_per_mtok` and `configured_output_price_per_mtok`, so a stale or deliberately raised figure stays visible to whoever compares them.
 
 ## Shared subprocess plumbing
 
 `exec` and `mcp` both spawn an external process with piped stdio and a budget-derived timeout, then diverge completely — `exec` is one-shot stdin→stdout; `mcp` writes a line envelope and then runs a live MCP session over the same pipes. Only that spawn-and-timeout prologue is genuinely shared, so it lives in one place (`providers::cli_base`): `effective_timeout` (explicit `timeout_secs`, else phase budget, else 300s) and `spawn_child` (pipes + `kill_on_drop`, `working_dir`, `env`, then `extra_env` layered last for session-identity vars). The protocol halves stay in their own agents — the base is the overlap and nothing more, not a `use_mcp`-flag mega-struct that fuses two unrelated protocols.
 
-`cli_base` is **public** — a third-party CLI-agent provider reuses `spawn_child`/`effective_timeout` instead of reimplementing the spawn dance. Inside the crate it also holds the process group the `claude` and `codex` providers start their CLI in, so a finished phase, a timeout or a cancelled job ends the CLI together with every command it started, and the redaction applied to Codex's error output.
+`cli_base` is **public** — a third-party CLI-agent provider (a `codex` factory, say) reuses `spawn_child`/`effective_timeout` instead of reimplementing the spawn dance.
 
 ## Config without a core struct: `provider_config`
 
 Built-in providers have typed config sections on `AgentConfig` (`exec:` / `mcp:` / `claude:`). A third-party provider can't add a field to that core struct without forking — so `AgentConfig` carries a generic `provider_config: HashMap<String, serde_yaml::Value>`. A factory deserializes the whole block into its own type with `AgentConfig::provider_config_as::<T>()`:
 
 ```rust
-let cfg: MyConfig = agent_config.provider_config_as()?;
+let cfg: CodexConfig = agent_config.provider_config_as()?;
 ```
 
-The typed built-in sections (`exec:` / `mcp:` / `claude:`) remain — `provider_config` is an additional channel, not a replacement. The built-in `claude` provider also reads from it: `ClaudeFactory` falls back to `provider_config` when no typed `claude:` section is set (the typed section wins when present), so the generic path is exercised by a real shipping provider, not only custom ones. The built-in `codex` provider has no typed section at all: it reads `CodexProviderConfig` from `provider_config`, which keeps `AgentConfig` unchanged.
+The typed built-in sections (`exec:` / `mcp:` / `claude:`) remain — `provider_config` is an additional channel, not a replacement. The built-in `claude` provider also reads from it: `ClaudeFactory` falls back to `provider_config` when no typed `claude:` section is set (the typed section wins when present), so the generic path is exercised by a real shipping provider, not only custom ones.
 
 ## What a third party gets
 
@@ -150,7 +99,7 @@ A downstream crate implements `ProviderFactory` for its own type, registers it, 
 
 ```rust
 let mut registry = ProviderRegistry::with_builtins();
-registry.register(Arc::new(MyFactory));
+registry.register(Arc::new(MyCodexFactory));
 serve_fleet(&fleet, ServeOptions { registry: Some(Arc::new(registry)), ..Default::default() }).await?;
 ```
 

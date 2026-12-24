@@ -1,12 +1,10 @@
 mod agent_emission_full;
 mod agent_events_store;
-mod audit_trail;
 mod common;
 mod g15_g17_g19_extensions;
 mod llm_stalled_heartbeat;
 mod multi_endpoint_emit;
 mod nats_connection;
-mod object_store;
 mod registration;
 mod scratchpad_store;
 mod telemetry_emit;

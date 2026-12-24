@@ -60,30 +60,22 @@ pub fn advert_subject(subject_prefix: &str) -> String {
     format!("{subject_prefix}.project.advert")
 }
 
-/// The subject + payload announcing where a job's agreed answer can be fetched.
-///
-/// Published on the job's own event tree — `{prefix}.{job}.result.event.consensus`
-/// — because that is what a caller already watches and the only key it reliably
-/// holds. The project-advanced notification carries the same coordinates, but it
-/// is keyed on a project id a first-time caller cannot know: in answer mode the
-/// thread's repository is created by the deliberation, so its id does not exist
-/// when the caller submits.
-///
-/// The answer itself does not travel. A copy in an event can drift from what was
-/// agreed and cannot be verified against anything; an address stays true.
-///
-/// `None` when the deliberation produced no fetchable answer.
-pub fn consensus_located_event(
-    hook_state: &HashMap<String, serde_json::Value>,
+/// The NATS subject + payload for a `project_advanced` signal carried in a
+/// `job_complete` verdict content — the "epic advanced, pull now" notification a
+/// worker republishes so clients holding the project sync. Subject:
+/// `<prefix>.project.<project_id>.advanced`, payload = the `{project_id, head}` object.
+/// `None` when the content carries no `project_advanced` (an ordinary completion).
+pub fn advanced_notification(
+    content: &serde_json::Value,
     subject_prefix: &str,
-    job_id: &str,
 ) -> Option<(String, Vec<u8>)> {
-    if job_id.is_empty() {
+    let adv = content.get("project_advanced")?;
+    let project_id = adv.get("project_id").and_then(|v| v.as_str())?;
+    if project_id.is_empty() {
         return None;
     }
-    let coords = hook_state.get("pd_consensus")?;
-    let subject = format!("{subject_prefix}.{job_id}.result.event.consensus");
-    let payload = serde_json::to_vec(coords).ok()?;
+    let subject = format!("{subject_prefix}.project.{project_id}.advanced");
+    let payload = serde_json::to_vec(adv).ok()?;
     Some((subject, payload))
 }
 
@@ -263,32 +255,25 @@ mod tests {
         assert_eq!(advert_subject("nsed"), "nsed.project.advert");
     }
 
-    /// A caller knows its job id and nothing else, so the coordinates must arrive
-    /// on the job's own event tree. Without this the answer is addressable only to
-    /// someone who already knows the project id — which, for a thread the
-    /// deliberation itself created, is nobody at submission time.
     #[test]
-    fn the_caller_is_told_where_the_answer_is_on_the_subject_it_watches() {
-        let coords = serde_json::json!({
-            "repo": "https://seed.example/thread.git",
-            "hosted": true,
-            "commit": "head-sha",
-            "file": "ANSWER.md",
-            "branch": "main",
+    fn advanced_notification_builds_subject_and_payload() {
+        let content = serde_json::json!({
+            "project_advanced": { "project_id": "root-sha", "head": "head-sha" }
         });
-        let hook_state = HashMap::from([("pd_consensus".to_string(), coords.clone())]);
-
-        let (subject, payload) = consensus_located_event(&hook_state, "nsed", "job-42").unwrap();
-        assert_eq!(subject, "nsed.job-42.result.event.consensus");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
-            coords,
-            "the address travels; the answer text does not"
+        let (subject, payload) = advanced_notification(&content, "nsed").unwrap();
+        assert_eq!(subject, "nsed.project.root-sha.advanced");
+        let back: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(back["head"], "head-sha");
+        assert_eq!(back["project_id"], "root-sha");
+        // Ordinary completion (no signal) / empty id → nothing to publish.
+        assert!(advanced_notification(&serde_json::json!({"note": "ok"}), "nsed").is_none());
+        assert!(
+            advanced_notification(
+                &serde_json::json!({"project_advanced": {"project_id": ""}}),
+                "nsed"
+            )
+            .is_none()
         );
-
-        // Nothing to announce, or nowhere to announce it to.
-        assert!(consensus_located_event(&HashMap::new(), "nsed", "job-42").is_none());
-        assert!(consensus_located_event(&hook_state, "nsed", "").is_none());
     }
 
     #[test]

@@ -43,14 +43,10 @@ use views::{FetchRequest, StatusLevel, View, ViewAction};
 /// Top-level tabs shown in the persistent shell tab bar. The active tab's
 /// view is the navigation-stack root; sub-views (e.g. JobDetail) push on top
 /// and hide the bar until popped.
-const TOP_TABS: [(&str, ViewId); 3] = [
+const TOP_TABS: [(&str, ViewId); 2] = [
     ("Threads", ViewId::Threads),
-    ("Workspace", ViewId::Workspace),
     ("Settings", ViewId::SettingsMenu),
 ];
-
-/// Index of the Workspace tab in [`TOP_TABS`].
-const WORKSPACE_TAB: usize = 1;
 
 /// Resolve a key event to a target tab index: digits `1`–`5` jump directly,
 /// `Tab`/`BackTab` cycle. `None` for any other key.
@@ -138,7 +134,7 @@ pub async fn run_tui(config_path: &Path) -> ExitCode {
     run_tui_loop(config, config_path, ViewId::Threads).await
 }
 
-/// Run the TUI with a pre-filled task (from `quorum run --tui`).
+/// Run the TUI with a pre-filled task (from `nsed run --tui`).
 ///
 /// Starts the main menu but auto-navigates to the Rooms view so the user
 /// can select a room and launch the deliberation with the provided task.
@@ -233,14 +229,6 @@ async fn setup_and_run(
     app.active_model = resolve_thread_policy(&app.config, None);
     if initial_view != ViewId::Threads {
         app.push_view(initial_view);
-    } else if crate::cli::local_tools::share_unchosen() {
-        // First run in this directory: ask what agents may read before anything else.
-        app.active_tab = WORKSPACE_TAB;
-        app.view_stack = vec![ViewId::Workspace];
-        app.status_message = Some((
-            "Pick the directories agents may read (space), or n to share none".into(),
-            StatusLevel::Info,
-        ));
     }
 
     // Create data channel
@@ -281,10 +269,7 @@ async fn setup_and_run(
                 current_view.draw(frame, body);
             }
             // The active view's model (a thread's) wins over the app default.
-            let model = current_view
-                .active_model()
-                .or(app.active_model.as_deref())
-                .map(|m| app.policy_names.get(m).map_or(m, String::as_str));
+            let model = current_view.active_model().or(app.active_model.as_deref());
             render_footer(frame, footer_area, &app, model, app.active_effort);
             // The HITL question modal draws last, over everything.
             if ask_modal.is_active() {
@@ -336,14 +321,6 @@ async fn setup_and_run(
             for a in actions {
                 handle_action(&mut app, &mut tui_client, &data_tx, &a, config_path);
             }
-            continue;
-        }
-        if let AppEvent::Data(DataEvent::PoliciesLoaded { ref policies, .. }) = app_event {
-            remember_policy_names(&mut app, policies);
-            // Falls through: the view that asked shows them.
-        }
-        if let AppEvent::Data(DataEvent::FilesWritten(ref report)) = app_event {
-            app.status_message = Some(files_written_status(report));
             continue;
         }
         if let AppEvent::Data(DataEvent::ThreadJobsLoaded { ref jobs }) = app_event {
@@ -531,44 +508,6 @@ async fn setup_and_run(
     Ok(())
 }
 
-/// Learn the policies' names, and drop the "Fetching…" status their load set.
-fn remember_policy_names(app: &mut App, policies: &[event::PolicyInfo]) {
-    for p in policies {
-        app.policy_names.insert(p.policy_id.clone(), p.name.clone());
-    }
-    if app
-        .status_message
-        .as_ref()
-        .is_some_and(|(m, _)| m.starts_with("Fetching from"))
-    {
-        app.status_message = None;
-    }
-}
-
-/// The status line for what a job's write grant created.
-fn files_written_status(report: &crate::cli::pending_files::WriteReport) -> (String, StatusLevel) {
-    let skipped = report
-        .skipped
-        .iter()
-        .map(|(p, why)| format!("{p} ({why})"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    match (report.written.is_empty(), skipped.is_empty()) {
-        (false, true) => (
-            format!("Council wrote {}", report.written.join(", ")),
-            StatusLevel::Success,
-        ),
-        (false, false) => (
-            format!(
-                "Council wrote {} — not written: {skipped}",
-                report.written.join(", ")
-            ),
-            StatusLevel::Info,
-        ),
-        _ => (format!("No files written: {skipped}"), StatusLevel::Error),
-    }
-}
-
 /// Create a view instance from a `ViewId`.
 fn create_view(view_id: &ViewId, app: &App) -> Box<dyn View> {
     // Determine default remote orchestrator for API-dependent views.
@@ -607,9 +546,6 @@ fn create_view(view_id: &ViewId, app: &App) -> Box<dyn View> {
             orchestrator,
         } => Box::new(JobDetailView::new(job_id.clone(), orchestrator.clone())),
         ViewId::Threads => Box::new(ThreadListView::new(crate::cli::thread::ThreadStore::new())),
-        ViewId::Workspace => Box::new(views::workspace::WorkspaceView::new(
-            crate::cli::local_tools::workspace_base().unwrap_or_else(|| ".".into()),
-        )),
         ViewId::Thread { id } => {
             let store = crate::cli::thread::ThreadStore::new();
             let thread = match id.as_deref().and_then(|tid| store.load(tid)) {
@@ -860,7 +796,6 @@ fn launch_thread_job(
     thread_id: Option<&str>,
     conversation_id: Option<&str>,
     new_turn: Option<&str>,
-    parent_job_id: Option<&str>,
 ) {
     let Some(label) = resolve_thread_policy(&app.config, policy) else {
         app.status_message = Some((
@@ -880,30 +815,16 @@ fn launch_thread_job(
     // Remember the launching thread until its JobSubmitted arrives with the
     // job id; the loop promotes it into `job_thread` there.
     app.pending_thread_launch = thread_id.map(str::to_string);
-    // The thread's pending files: this job may write them.
-    tui_client.write_next_job(
-        thread_id
-            .zip(crate::cli::local_tools::workspace_base())
-            .and_then(|(tid, base)| crate::cli::pending_files::WriteGrant::for_thread(&base, tid)),
-    );
     app.status_message = Some((format!("Submitting to {orchestrator}…"), StatusLevel::Info));
 
-    let base_dir = app.config_path.parent().unwrap_or(Path::new("."));
-    let local = app
-        .config
-        .policies
-        .get(&label)
-        .map(|p| p.resolve(&label, base_dir));
+    let local = app.config.policies.get(&label).cloned();
     match local {
-        Some(resolved) => {
-            let built = resolved.map_err(|e| e.to_string()).and_then(|mut pc| {
-                if let Some(custom) = effort_override {
-                    pc.defaults.effort = custom.clamp(0.0, 1.0);
-                }
-                build_request(&room_id, &pc, task).map(|req| (pc, req))
-            });
-            match built {
-                Ok((pc, mut req)) => {
+        Some(mut pc) => {
+            if let Some(custom) = effort_override {
+                pc.effort = custom.clamp(0.0, 1.0);
+            }
+            match build_request(&room_id, &pc, task) {
+                Ok(mut req) => {
                     // The room id is per-thread, but the session key is the
                     // per-branch conversation_id so forks don't share a session.
                     if let Some(cid) = conversation_id {
@@ -912,10 +833,7 @@ fn launch_thread_job(
                     if let Some(nt) = new_turn {
                         req.new_turn = Some(nt.to_string());
                     }
-                    if let Some(pid) = parent_job_id {
-                        req.parent_job_id = Some(pid.to_string());
-                    }
-                    if pc.council.roles.is_some() {
+                    if pc.roles.is_some() {
                         tui_client.push_policy_and_submit(
                             remote,
                             label,
@@ -930,7 +848,6 @@ fn launch_thread_job(
                 Err(e) => {
                     // No job was submitted — don't strand the pending launch.
                     app.pending_thread_launch = None;
-                    tui_client.write_next_job(None);
                     app.status_message =
                         Some((format!("Failed to build request: {e}"), StatusLevel::Error))
                 }
@@ -944,7 +861,6 @@ fn launch_thread_job(
             task.to_string(),
             effort_override,
             conversation_id.map(str::to_string),
-            parent_job_id.map(str::to_string),
         ),
     }
 }
@@ -981,16 +897,6 @@ fn handle_action(
                         tui_client.fetch_policies(remote, name.clone(), tag);
                     });
                     (name, result)
-                }
-                FetchRequest::PolicyAgents {
-                    orchestrator,
-                    policy_id,
-                } => {
-                    let name = orchestrator.clone();
-                    let started = build_remote(app, &name).map(|remote| {
-                        tui_client.fetch_policy_agents(remote, policy_id.clone());
-                    });
-                    (name, started)
                 }
                 FetchRequest::Rooms { orchestrator } => {
                     let name = orchestrator.clone();
@@ -1124,7 +1030,6 @@ fn handle_action(
                         FetchRequest::Health { .. } => "health",
                         FetchRequest::Agents { .. } => "agents",
                         FetchRequest::Policies { .. } => "policies",
-                        FetchRequest::PolicyAgents { .. } => "policy_agents",
                         FetchRequest::Rooms { .. }
                         | FetchRequest::CreateRoom { .. }
                         | FetchRequest::DeleteRoom { .. } => "rooms",
@@ -1162,11 +1067,7 @@ fn handle_action(
             thread_id,
             conversation_id,
             new_turn,
-            parent_job_id,
         } => {
-            // Only a thread launch may write files (its pending ones); never let
-            // a grant from an earlier, failed launch ride along.
-            tui_client.write_next_job(None);
             // Resolve room → policy from config
             let room_name = match room {
                 Some(r) => r.clone(),
@@ -1183,7 +1084,6 @@ fn handle_action(
                         thread_id.as_deref(),
                         conversation_id.as_deref(),
                         new_turn.as_deref(),
-                        parent_job_id.as_deref(),
                     );
                     return;
                 }
@@ -1218,7 +1118,6 @@ fn handle_action(
                             task.clone(),
                             *effort_override,
                             conversation_id.clone(),
-                            parent_job_id.clone(),
                         );
                     }
                     Err(e) => app.status_message = Some((e, StatusLevel::Error)),
@@ -1236,15 +1135,8 @@ fn handle_action(
                 }
             };
             let policy_name = &room_config.policy;
-            let base_dir = app.config_path.parent().unwrap_or(Path::new("."));
             let mut policy_config = match app.config.policies.get(policy_name) {
-                Some(p) => match p.resolve(policy_name, base_dir) {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        app.status_message = Some((e.to_string(), StatusLevel::Error));
-                        return;
-                    }
-                },
+                Some(p) => p.clone(),
                 None => {
                     app.status_message = Some((
                         format!("Policy '{policy_name}' not found in config"),
@@ -1260,11 +1152,11 @@ fn handle_action(
             // band (`[0.0, 1.0]`) — the request validation rejects
             // anything else.
             if let Some(custom) = effort_override {
-                policy_config.defaults.effort = custom.clamp(0.0, 1.0);
+                policy_config.effort = custom.clamp(0.0, 1.0);
             }
 
             // Build the deliberation request
-            let mut req = match build_request(&room_name, &policy_config, task) {
+            let req = match build_request(&room_name, &policy_config, task) {
                 Ok(r) => r,
                 Err(e) => {
                     app.status_message =
@@ -1272,7 +1164,6 @@ fn handle_action(
                     return;
                 }
             };
-            req.parent_job_id = parent_job_id.clone();
 
             // Build remote client
             let remote = match build_remote(app, orchestrator) {
@@ -1289,7 +1180,7 @@ fn handle_action(
             ));
 
             // Role-based policies need push_policy before submit
-            if policy_config.council.roles.is_some() {
+            if policy_config.roles.is_some() {
                 tui_client.push_policy_and_submit(
                     remote,
                     policy_name.clone(),
@@ -1366,16 +1257,14 @@ mod tests {
         policies.insert(
             "review".into(),
             PolicyConfig {
-                council: crate::scheduling::PolicyCouncil {
-                    agents: Some(vec!["agent-a".into(), "agent-b".into()]),
-                    ..Default::default()
-                },
-                defaults: crate::scheduling::JobDefaults {
-                    max_rounds: 3,
-                    effort: 0.85,
-                    ..Default::default()
-                },
-                ..Default::default()
+                agents: Some(vec!["agent-a".into(), "agent-b".into()]),
+                roles: None,
+                max_rounds: 3,
+                effort: 0.85,
+                sla: None,
+                capabilities: None,
+                tags: None,
+                mode: Default::default(),
             },
         );
         let mut rooms = HashMap::new();
@@ -1570,7 +1459,6 @@ mod tests {
                 thread_id: Some("thread-x".into()),
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1604,7 +1492,6 @@ mod tests {
                 thread_id: Some("thread-42".into()),
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -1920,53 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn launches_report_an_unreadable_role_context_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = test_app_with_room();
-        let config_path = dir.path().join("nsed.yaml");
-        app.config_path = config_path.clone();
-        let policy = app.config.policies.get_mut("review").unwrap();
-        policy.council.agents = None;
-        policy.council.roles = Some(vec![crate::cli::workspace::RoleConfig {
-            role: "reviewer".into(),
-            count: 2,
-            capabilities: vec!["*".into()],
-            context: Some(vec![crate::cli::workspace::ContextRef {
-                name: "rules".into(),
-                path: "missing-rules.md".into(),
-            }]),
-            ..Default::default()
-        }]);
-
-        for (room, thread_id) in [(Some("test-room"), None), (None, Some("thread-1"))] {
-            let (data_tx, _) = mpsc::unbounded_channel();
-            let (client_tx, _) = mpsc::unbounded_channel();
-            let mut client = TuiClient::new(client_tx);
-            handle_action(
-                &mut app,
-                &mut client,
-                &data_tx,
-                &ViewAction::LaunchJob {
-                    orchestrator: "prod".into(),
-                    task: "review".into(),
-                    room: room.map(String::from),
-                    policy: None,
-                    effort_override: None,
-                    thread_id: thread_id.map(String::from),
-                    conversation_id: None,
-                    new_turn: None,
-                    parent_job_id: None,
-                },
-                &config_path,
-            );
-            let (msg, level) = app.status_message.take().unwrap();
-            assert_eq!(level, StatusLevel::Error);
-            assert!(msg.contains("missing-rules.md"), "{msg}");
-            assert_eq!(app.pending_thread_launch, None);
-        }
-    }
-
-    #[test]
     fn launch_job_unknown_room_sets_error() {
         let (data_tx, _) = mpsc::unbounded_channel();
         let (client_tx, _) = mpsc::unbounded_channel();
@@ -1986,7 +1826,6 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -2027,7 +1866,6 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -2060,7 +1898,6 @@ mod tests {
                 thread_id: None,
                 conversation_id: None,
                 new_turn: None,
-                parent_job_id: None,
             },
             Path::new("/tmp/test.yaml"),
         );
@@ -2151,18 +1988,17 @@ mod tests {
         use crossterm::event::KeyCode;
         assert_eq!(tab_switch_target(&key(KeyCode::Char('1')), 1), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Char('2')), 0), Some(1));
-        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), Some(2));
-        // Out-of-range digit (3 tabs) is not a tab.
-        assert_eq!(tab_switch_target(&key(KeyCode::Char('4')), 0), None);
+        // Out-of-range digit (2 tabs) is not a tab.
+        assert_eq!(tab_switch_target(&key(KeyCode::Char('3')), 0), None);
     }
 
     #[test]
     fn tab_switch_tab_and_backtab_cycle() {
         use crossterm::event::KeyCode;
-        // 3 tabs → cycle modulo 3.
-        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 2), Some(0));
+        // 2 tabs now → cycle modulo 2.
+        assert_eq!(tab_switch_target(&key(KeyCode::Tab), 1), Some(0));
         assert_eq!(tab_switch_target(&key(KeyCode::Tab), 0), Some(1));
-        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(2));
+        assert_eq!(tab_switch_target(&key(KeyCode::BackTab), 0), Some(1));
     }
 
     #[test]
@@ -2173,59 +2009,11 @@ mod tests {
     }
 
     #[test]
-    fn loaded_policies_name_ids_and_clear_the_fetching_status() {
-        let mut app = App::new(
-            crate::cli::workspace::WorkspaceConfig {
-                policies: Default::default(),
-                orchestrators: Default::default(),
-                rooms: Default::default(),
-                shared: None,
-                default_room: None,
-                agents: None,
-            },
-            std::path::PathBuf::from("nsed.yaml"),
-        );
-        app.status_message = Some(("Fetching from remote...".into(), StatusLevel::Info));
-        let p: event::PolicyInfo =
-            serde_json::from_value(serde_json::json!({"policy_id": "abc", "name": "us:frontier"}))
-                .unwrap();
-        remember_policy_names(&mut app, &[p]);
-        assert_eq!(app.policy_names["abc"], "us:frontier");
-        assert!(app.status_message.is_none());
-    }
-
-    #[test]
-    fn files_written_status_says_what_was_and_was_not_written() {
-        use crate::cli::pending_files::WriteReport;
-        let report = |written: &[&str], skipped: &[(&str, &str)]| WriteReport {
-            job_id: "j".into(),
-            winner: Some("a".into()),
-            written: written.iter().map(|s| s.to_string()).collect(),
-            skipped: skipped
-                .iter()
-                .map(|(p, w)| (p.to_string(), w.to_string()))
-                .collect(),
-        };
-        let (msg, level) = files_written_status(&report(&["a.rs"], &[]));
-        assert_eq!(
-            (msg.as_str(), level),
-            ("Council wrote a.rs", StatusLevel::Success)
-        );
-        let (msg, level) = files_written_status(&report(&["a.rs"], &[("b.rs", "missing")]));
-        assert!(msg.contains("not written: b.rs (missing)"), "{msg}");
-        assert_eq!(level, StatusLevel::Info);
-        let (msg, level) = files_written_status(&report(&[], &[("*", "failed")]));
-        assert_eq!(msg, "No files written: * (failed)");
-        assert_eq!(level, StatusLevel::Error);
-    }
-
-    #[test]
     fn top_tabs_are_inbox_and_settings() {
         assert_eq!(TOP_TABS[0].1, ViewId::Threads);
         assert_eq!(TOP_TABS[0].0, "Threads");
-        assert_eq!(TOP_TABS[WORKSPACE_TAB].1, ViewId::Workspace);
-        assert_eq!(TOP_TABS[2].0, "Settings");
-        assert_eq!(TOP_TABS.len(), 3);
+        assert_eq!(TOP_TABS[1].0, "Settings");
+        assert_eq!(TOP_TABS.len(), 2);
         // Room / Policies / Agents are no longer top tabs — they live under
         // Settings so the inbox is the front door.
         assert!(!TOP_TABS.iter().any(|(_, v)| *v == ViewId::MainMenu));

@@ -83,17 +83,9 @@ fn normalize_lexical(p: &Path) -> PathBuf {
 /// per-project session directory.
 ///
 /// claude's convention is to take the absolute working-dir path and
-/// replace every path separator (`/`) AND every `.` with `-`. So
-/// `/home/dev/project` becomes `-home-dev-project`, and a dotted
-/// component like `/srv/.worktrees/…` becomes `-srv--worktrees-…` (the
-/// `/` and the `.` each map to `-`, giving the double dash). The
+/// replace every path separator (`/`) with `-`. So
+/// `/Users/tim/github/nsed` becomes `-Users-tim-github-nsed`. The
 /// leading `-` is preserved because the original starts with `/`.
-///
-/// The `.` is load-bearing: agent worktrees live under a dotted
-/// directory, so omitting the `.` mapping produced a slug that never
-/// matched claude's on-disk `<uuid>.jsonl` — the recoverability check
-/// always missed the session and forced a fresh `--session-id` run with
-/// the FULL prompt every round (the token-bloat regression).
 ///
 /// We don't try to canonicalize symlinks here — claude doesn't
 /// either, so the path string we get from `claude_config.working_dir`
@@ -102,7 +94,7 @@ pub fn claude_project_dir_name(working_dir: &Path) -> String {
     let s = working_dir.to_string_lossy();
     // Normalize backslashes too in case a Windows-style path slips
     // through the absolute-path coercion upstream.
-    s.replace(['/', '\\', '.'], "-")
+    s.replace(['/', '\\'], "-")
 }
 
 /// Resolve the per-session jsonl path under the user's
@@ -510,25 +502,16 @@ mod tests {
     #[test]
     fn project_dir_name_replaces_separators() {
         assert_eq!(
-            claude_project_dir_name(&PathBuf::from("/home/dev/project")),
-            "-home-dev-project"
+            claude_project_dir_name(&PathBuf::from("/Users/tim/github/nsed")),
+            "-Users-tim-github-nsed"
         );
         assert_eq!(claude_project_dir_name(&PathBuf::from("/work")), "-work");
-        // Dotted component (the agent worktrees live under `.pd-worktrees`): the `.`
-        // must map to `-` too, matching claude's on-disk slug byte-for-byte, or the
-        // session is never found and every round re-sends the full prompt.
-        assert_eq!(
-            claude_project_dir_name(&PathBuf::from(
-                "/srv/deliberation/.worktrees/thread-abc/ReviewerBot"
-            )),
-            "-srv-deliberation--worktrees-thread-abc-ReviewerBot"
-        );
         // Backslash form (Windows-y path passed through to_string_lossy).
         let mut p = PathBuf::from("");
         p.push("C:");
         p.push("Users");
-        p.push("dev");
-        // On unix this becomes `C:/Users/dev` — replacement still
+        p.push("tim");
+        // On unix this becomes `C:/Users/tim` — replacement still
         // strips both kinds of separator.
         let mapped = claude_project_dir_name(&p);
         assert!(!mapped.contains('/'));
@@ -549,11 +532,11 @@ mod tests {
         unsafe {
             std::env::set_var("HOME", "/tmp/nsed-test-home");
         }
-        let p = session_jsonl_path(&PathBuf::from("/home/dev/project"), "abc-123-uuid")
+        let p = session_jsonl_path(&PathBuf::from("/Users/tim/github/nsed"), "abc-123-uuid")
             .expect("HOME set");
         assert!(
             p.ends_with(PathBuf::from(
-                ".claude/projects/-home-dev-project/abc-123-uuid.jsonl"
+                ".claude/projects/-Users-tim-github-nsed/abc-123-uuid.jsonl"
             )),
             "got {}",
             p.display()

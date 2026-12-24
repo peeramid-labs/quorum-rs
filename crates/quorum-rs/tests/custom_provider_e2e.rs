@@ -1,6 +1,7 @@
 //! End-to-end for the **third-party custom-provider path**.
 //!
-//! This is the reference an external CLI-agent provider crate follows — it exercises the exact loop such a crate uses, with no
+//! This is the reference a `codex` (or any external CLI-agent) provider
+//! crate follows — it exercises the exact loop such a crate uses, with no
 //! SDK changes:
 //!
 //! 1. read bespoke config from the generic `provider_config` map via
@@ -22,7 +23,7 @@ use async_trait::async_trait;
 use quorum_rs::agents::config::AgentConfig;
 use quorum_rs::agents::{AgentContext, Evaluation, NsedAgent, Proposal};
 use quorum_rs::config::{AgentFleetConfig, ProviderEntry, load_agent_from_config_with_registry};
-use quorum_rs::providers::{Availability, ModelOffer, ProviderFactory, ProviderRegistry, cli_base};
+use quorum_rs::providers::{ProviderFactory, ProviderRegistry, cli_base};
 use quorum_rs::serve::build_worker;
 
 /// Bespoke config the custom provider reads out of `provider_config` —
@@ -81,22 +82,9 @@ impl NsedAgent for DemoCliAgent {
 /// The provider factory — registered for `provider.type: demo_cli`.
 struct DemoCliFactory;
 
-#[async_trait]
 impl ProviderFactory for DemoCliFactory {
     fn provider_type(&self) -> &str {
         "demo_cli"
-    }
-
-    /// The CLI fronts several models; it lists them all.
-    async fn models(&self, _provider: &ProviderEntry) -> Result<Vec<ModelOffer>> {
-        Ok(["codex-mini", "codex-max"]
-            .into_iter()
-            .map(|id| ModelOffer {
-                id: id.to_string(),
-                availability: Availability::Available,
-                ..Default::default()
-            })
-            .collect())
     }
 
     fn build_agent(
@@ -157,25 +145,6 @@ async fn custom_provider_propose_via_provider_config_and_cli_base() {
     // The spawned CLI saw the provider_config `permission_mode` via env and
     // echoed it — proving config flowed through provider_config → cli_base.
     assert_eq!(proposal.content, "hello from auto");
-}
-
-/// No NATS: the registered provider lists every model its CLI fronts,
-/// including the one the agent is configured with.
-#[tokio::test]
-async fn custom_provider_lists_the_models_its_cli_offers() {
-    let (cfg, provider) = resolve_with_demo_registry();
-    let mut registry = ProviderRegistry::with_builtins();
-    registry.register(Arc::new(DemoCliFactory));
-
-    let offers = registry
-        .get("demo_cli")
-        .expect("registered")
-        .models(&provider)
-        .await
-        .unwrap();
-    let ids: Vec<&str> = offers.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, ["codex-mini", "codex-max"]);
-    assert!(ids.contains(&cfg.model_name.as_str()));
 }
 
 /// NATS: register the custom factory and dispatch through `build_worker` —
