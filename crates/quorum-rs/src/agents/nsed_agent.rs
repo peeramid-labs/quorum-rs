@@ -3051,6 +3051,139 @@ fn empty_terminal_tool_content(terminal_tool_name: Option<&str>) -> String {
     }
 }
 
+fn system_message_for(
+    agent_config: &AgentConfig,
+    prompt_set: &dyn PromptSet,
+    context: &AgentContext,
+    tool_schemas: &[ChatCompletionTool],
+) -> String {
+    let mut system_message = agent_config
+        .system_prompt_override
+        .clone()
+        .unwrap_or_else(|| {
+            prompt_set.get_system_message(
+                &agent_config.name,
+                context.round_number as usize,
+                context.total_rounds as usize,
+                context.phase, // Fix E0382: Clone phase because get_system_message takes value
+            )
+        });
+    // If native tools are disabled, we must inject tool definitions manually into the system prompt
+    // so the model knows they exist and how to call them.
+    if agent_config.disable_native_tools {
+        if agent_config.tool_format.as_deref() == Some("nous") {
+            // Inject Nous XML format (Qwen style)
+            let mut tool_descs = String::new();
+            for schema in tool_schemas {
+                let func_schema = serde_json::json!({
+                    "name": schema.function.name,
+                    "description": schema.function.description,
+                    "parameters": schema.function.parameters
+                });
+                tool_descs.push_str(&serde_json::to_string(&func_schema).unwrap_or_default());
+                tool_descs.push('\n');
+            }
+
+            let tool_text = format!(
+                "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>\n",
+                tool_descs
+            );
+            system_message.push_str(&tool_text);
+        } else {
+            // Default Text format (Python style)
+            let mut tool_text = String::from(
+                "\n\n<tools>\nYou have access to the following tools. To use them, output a function call in square brackets like:\n[tool_name(arg=\"value\")]\n\n",
+            );
+            for schema in tool_schemas {
+                tool_text.push_str(&format!(
+                    "- {}: {}\n",
+                    schema.function.name,
+                    schema.function.description.clone().unwrap_or_default()
+                ));
+                if let Some(params) = &schema.function.parameters {
+                    let args = serde_json::to_string_pretty(params).unwrap_or_default();
+                    tool_text.push_str(&format!("  Arguments: {args}\n"));
+                }
+            }
+            tool_text.push_str("</tools>\n");
+            system_message.push_str(&tool_text);
+        }
+    }
+    // Inject user tool awareness only when both tools are defined AND a handler is available
+    if !context.user_tools.is_empty() && context.user_tool_handler.is_some() {
+        system_message.push_str(
+            "\n<external_tools>\n\
+             Tools prefixed 'user_' are serviced outside this system. Responses may be delayed.\n\
+             You MUST supply all required parameters defined in the tool schema. \
+             For messaging tools, always include your question or message in the 'message' parameter — never call with empty arguments.\n\
+             </external_tools>\n",
+        );
+    }
+    system_message
+}
+
+/// Splits a phase's prompt into what every phase of the job repeats, the
+/// issue date and the task, and the rest. `None` for a prompt without a
+/// `<task>` block, which then stays whole.
+fn split_opening(prompt: &str) -> (Option<String>, String) {
+    let Some(start) = prompt.find("<task>") else {
+        return (None, prompt.to_string());
+    };
+    let Some(len) = prompt[start..].find("</task>").map(|e| e + "</task>".len()) else {
+        return (None, prompt.to_string());
+    };
+    let clock_end = prompt
+        .starts_with("<clock>")
+        .then(|| prompt.find("</clock>").map(|e| e + "</clock>".len()))
+        .flatten()
+        .filter(|&e| e <= start)
+        .unwrap_or(0);
+    let task = &prompt[start..start + len];
+    let opening = match &prompt[..clock_end] {
+        "" => task.to_string(),
+        clock => format!("{clock}\n\n{task}"),
+    };
+    let rest = format!(
+        "{}{}",
+        prompt[clock_end..start].trim_start(),
+        prompt[start + len..].trim_start_matches('\n')
+    );
+    (Some(opening.trim_end().to_string()), rest)
+}
+
+/// The scratchpad as a block at the end of a user turn.
+fn scratchpad_block(scratchpad: &str) -> String {
+    format!(
+        "\n\n<scratchpad>\n(This persists across tool calls. Use the `update_scratchpad` tool to store notes.)\n{}\n</scratchpad>",
+        if scratchpad.is_empty() {
+            "(Empty)"
+        } else {
+            scratchpad
+        }
+    )
+}
+
+/// Adds a note for the model at the end of the conversation: into the last
+/// message when that is a user message not yet sent, so that turns keep
+/// alternating, else as a new user message.
+fn append_user_note(messages: &mut Vec<ChatCompletionRequestMessage>, note: String) {
+    if let Some(ChatCompletionRequestMessage::User(user)) = messages.last_mut()
+        && let async_openai::types::ChatCompletionRequestUserMessageContent::Text(text) =
+            &mut user.content
+    {
+        text.push_str("\n\n");
+        text.push_str(&note);
+        return;
+    }
+    messages.push(
+        ChatCompletionRequestUserMessage {
+            content: note.into(),
+            ..Default::default()
+        }
+        .into(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn react_loop(
     llm_client: &dyn AiModel,
@@ -3072,6 +3205,7 @@ async fn react_loop(
     // signature short and avoids the parameter-and-context double
     // threading the prior shape forced.
     let telemetry = context.telemetry.as_ref();
+    let append_only = agent_config.conversation.append_only_requests;
     let mut tool_usage_stats: HashMap<String, usize> = HashMap::new();
     #[allow(unused_assignments)]
     let mut last_system_message: Option<String> = None;
@@ -3087,7 +3221,6 @@ async fn react_loop(
         if let Ok(Some(content)) = store.get(&agent_config.name).await {
             info!(agent=%agent_config.name, "Loaded persistent scratchpad from Sovereign Store.");
             // Phase 6C: Evaluators only see <key_findings> + <strategy> sections
-            // to keep evaluation focused and reduce context bloat.
             if context.phase == DeliberationPhase::Evaluating {
                 extract_evaluation_sections(&content)
             } else {
@@ -3160,6 +3293,7 @@ async fn react_loop(
         },
     };
 
+    let fresh_conversation = input_history.is_none();
     let mut messages: Vec<ChatCompletionRequestMessage> = if let Some(h) = input_history {
         h
     } else {
@@ -3219,36 +3353,50 @@ async fn react_loop(
 
     let tool_map: HashMap<String, &Box<dyn Tool>> = tools.iter().map(|t| (t.name(), t)).collect();
 
+    if append_only && fresh_conversation {
+        let system_message = system_message_for(agent_config, prompt_set, context, &tool_schemas);
+        let user = |text: String| -> ChatCompletionRequestMessage {
+            ChatCompletionRequestUserMessage {
+                content: text.into(),
+                ..Default::default()
+            }
+            .into()
+        };
+        // What stays the same in every phase of the job opens the request,
+        // so every phase's requests share it: the system message, then the
+        // date and the task. The phase's own content follows, closed by the
+        // scratchpad.
+        let (opening, working) = split_opening(&original_user_content);
+        let working = format!("{working}{}", scratchpad_block(&scratchpad_content));
+        let system = || -> ChatCompletionRequestMessage {
+            ChatCompletionRequestSystemMessage {
+                content: system_message.clone().into(),
+                ..Default::default()
+            }
+            .into()
+        };
+        messages = match (agent_config.merge_system_prompt, opening) {
+            (true, Some(opening)) => vec![
+                user(format!("{system_message}\n\n{opening}")),
+                user(working),
+            ],
+            (true, None) => vec![user(format!("{system_message}\n\n{working}"))],
+            (false, Some(opening)) => vec![system(), user(opening), user(working)],
+            (false, None) => vec![system(), user(working)],
+        };
+    }
+
     // Time-aware tool stripping: track iteration durations to detect when the
     // agent is running out of phase budget and should finalize immediately.
     let loop_start = std::time::Instant::now();
     let mut iteration_durations: Vec<std::time::Duration> = Vec::new();
+    let mut finalize_noted = false;
 
     for iteration_index in 0..max_iterations {
         let iter_start = std::time::Instant::now();
 
-        // Regenerate system message (without scratchpad)
-        let mut system_message = agent_config
-            .system_prompt_override
-            .clone()
-            .unwrap_or_else(|| {
-                prompt_set.get_system_message(
-                    &agent_config.name,
-                    context.round_number as usize,
-                    context.total_rounds as usize,
-                    context.phase, // Fix E0382: Clone phase because get_system_message takes value
-                )
-            });
-
         // Construct scratchpad block to be injected into User message
-        let scratchpad_text = format!(
-            "\n\n<scratchpad>\n(This persists across tool calls. Use the `update_scratchpad` tool to store notes.)\n{}\n</scratchpad>",
-            if scratchpad_content.is_empty() {
-                "(Empty)"
-            } else {
-                &scratchpad_content
-            }
-        );
+        let scratchpad_text = scratchpad_block(&scratchpad_content);
 
         // ── Time-aware tool stripping ──────────────────────────────────
         // When remaining phase budget ≤ 3× average iteration time, strip
@@ -3294,6 +3442,26 @@ async fn react_loop(
             tool_schemas.clone()
         };
 
+        let request_tool_schemas = if append_only {
+            tool_schemas.clone()
+        } else {
+            active_tool_schemas.clone()
+        };
+        if append_only
+            && force_finalize
+            && !finalize_noted
+            && let Some(name) = terminal_tool_name
+        {
+            append_user_note(
+                &mut messages,
+                format!(
+                    "Only `{name}` is accepted from now on: this task is out of its step or \
+                     time budget. Submit your answer with `{name}` now."
+                ),
+            );
+            finalize_noted = true;
+        }
+
         // Build active tool name set for gating execution (prevents stripped
         // tools from being called via text-extraction path when force_finalize).
         let active_tool_names: std::collections::HashSet<&str> = active_tool_schemas
@@ -3301,62 +3469,11 @@ async fn react_loop(
             .map(|s| s.function.name.as_str())
             .collect();
 
-        // If native tools are disabled, we must inject tool definitions manually into the system prompt
-        // so the model knows they exist and how to call them.
-        if agent_config.disable_native_tools {
-            if agent_config.tool_format.as_deref() == Some("nous") {
-                // Inject Nous XML format (Qwen style)
-                let mut tool_descs = String::new();
-                for schema in &active_tool_schemas {
-                    let func_schema = serde_json::json!({
-                        "name": schema.function.name,
-                        "description": schema.function.description,
-                        "parameters": schema.function.parameters
-                    });
-                    tool_descs.push_str(&serde_json::to_string(&func_schema).unwrap_or_default());
-                    tool_descs.push('\n');
-                }
-
-                let tool_text = format!(
-                    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>\n",
-                    tool_descs
-                );
-                system_message.push_str(&tool_text);
-            } else {
-                // Default Text format (Python style)
-                let mut tool_text = String::from(
-                    "\n\n<tools>\nYou have access to the following tools. To use them, output a function call in square brackets like:\n[tool_name(arg=\"value\")]\n\n",
-                );
-                for schema in &active_tool_schemas {
-                    tool_text.push_str(&format!(
-                        "- {}: {}\n",
-                        schema.function.name,
-                        schema.function.description.clone().unwrap_or_default()
-                    ));
-                    if let Some(params) = &schema.function.parameters {
-                        let args = serde_json::to_string_pretty(params).unwrap_or_default();
-                        tool_text.push_str(&format!("  Arguments: {args}\n"));
-                    }
-                }
-                tool_text.push_str("</tools>\n");
-                system_message.push_str(&tool_text);
-            }
-        }
-        // Inject user tool awareness only when both tools are defined AND a handler is available
-        if !context.user_tools.is_empty() && context.user_tool_handler.is_some() {
-            system_message.push_str(
-                "\n<external_tools>\n\
-                 Tools prefixed 'user_' are serviced outside this system. Responses may be delayed.\n\
-                 You MUST supply all required parameters defined in the tool schema. \
-                 For messaging tools, always include your question or message in the 'message' parameter — never call with empty arguments.\n\
-                 </external_tools>\n",
-            );
-        }
-
+        let system_message =
+            system_message_for(agent_config, prompt_set, context, &request_tool_schemas);
         last_system_message = Some(system_message.clone());
 
-        // Update the message with system prompt content and scratchpad
-        if agent_config.merge_system_prompt {
+        if !append_only && agent_config.merge_system_prompt {
             if let Some(ChatCompletionRequestMessage::User(user_msg)) = messages.first_mut() {
                 let merged = format!(
                     "{system_message}\n\n{USER_REQUEST_OPEN}\n{original_user_content}\n{USER_REQUEST_CLOSE}{scratchpad_text}"
@@ -3364,7 +3481,7 @@ async fn react_loop(
                 user_msg.content =
                     async_openai::types::ChatCompletionRequestUserMessageContent::Text(merged);
             }
-        } else {
+        } else if !append_only {
             if let Some(ChatCompletionRequestMessage::System(sys_msg)) = messages.first_mut() {
                 sys_msg.content = system_message.into();
             }
@@ -3388,10 +3505,10 @@ async fn react_loop(
         // check could miss the exact failure mode this path is meant
         // to catch.
         let request_tools_for_sizing: Option<&Vec<ChatCompletionTool>> =
-            if active_tool_schemas.is_empty() || agent_config.disable_native_tools {
+            if request_tool_schemas.is_empty() || agent_config.disable_native_tools {
                 None
             } else {
-                Some(&active_tool_schemas)
+                Some(&request_tool_schemas)
             };
         let request_chars = serde_json::to_string(&json!({
             "messages": &messages,
@@ -3502,10 +3619,10 @@ async fn react_loop(
         // Create our "partial" request config, which the AiModel implementation will complete.
         let request_config = RequestConfig {
             messages: messages.clone(),
-            tools: if active_tool_schemas.is_empty() || agent_config.disable_native_tools {
+            tools: if request_tool_schemas.is_empty() || agent_config.disable_native_tools {
                 None
             } else {
-                Some(active_tool_schemas.clone())
+                Some(request_tool_schemas.clone())
             },
             // When a middleware declared a proposal schema, force a tool call each
             // turn (`required`) so the model can't end with prose instead of the
@@ -3514,7 +3631,7 @@ async fn react_loop(
             tool_choice: tool_choice_for(
                 &agent_config.model_name,
                 context.forced_proposal_schema.is_some(),
-                !active_tool_schemas.is_empty(),
+                !request_tool_schemas.is_empty(),
                 agent_config.disable_native_tools,
             ),
             presence_penalty: if context.phase == DeliberationPhase::Evaluating {
@@ -4138,7 +4255,8 @@ async fn react_loop(
                     // responses from the model. Blaming "the current phase" for a
                     // budget strip sent it looking for a phase it could retry in,
                     // when what it actually had to do was answer now.
-                    let known_here = tool_map.contains_key(tool_name.as_str());
+                    let known_here = tool_map.contains_key(tool_name.as_str())
+                        || tool_schemas.iter().any(|t| &t.function.name == tool_name);
                     warn!(
                         tool_name = %tool_name,
                         stripped_for_budget = known_here,
@@ -8358,9 +8476,6 @@ mod tests {
         );
     }
 
-    /// The tool block of every request a seat makes in a job is the same, so
-    /// a provider's prefix cache can serve it: the first round's proposal
-    /// declares the readers a later round's evaluation does.
     #[test]
     fn every_round_and_phase_is_offered_the_same_tools() {
         let block = |round: u32, candidates: usize| -> (Vec<String>, String) {
@@ -9608,3 +9723,6 @@ mod write_contract_tests {
 
 #[cfg(test)]
 mod chat_reported_tests;
+
+#[cfg(test)]
+mod seat_request_tests;
