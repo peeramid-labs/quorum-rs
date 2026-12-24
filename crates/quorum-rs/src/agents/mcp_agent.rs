@@ -232,9 +232,11 @@ impl NsedMcpServer {
         if self.context.user_tool_handler.is_none() {
             return Vec::new();
         }
+        // Write tools only while proposing: there is no ledger otherwise.
         self.context
             .user_tools
             .iter()
+            .filter(|def| !def.is_write() || self.context.write_ledger.is_some())
             .map(|def| {
                 let schema: rmcp::model::JsonObject = def
                     .parameters
@@ -260,13 +262,20 @@ impl NsedMcpServer {
         arguments: &Option<rmcp::model::JsonObject>,
     ) -> Option<String> {
         let handler = self.context.user_tool_handler.as_ref()?;
-        if !self
+        let def = self
             .context
             .user_tools
             .iter()
-            .any(|d| format!("user_{}", d.name) == name)
-        {
-            return None;
+            .find(|d| format!("user_{}", d.name) == name)?;
+        // A write reaches no handler: it is recorded as part of the proposal.
+        if def.is_write() {
+            let arguments = serde_json::Value::Object(arguments.clone().unwrap_or_default());
+            return Some(match &self.context.write_ledger {
+                Some(ledger) => {
+                    super::write_contract::recorded_reply(ledger.record(&def.name, arguments))
+                }
+                None => super::write_contract::WITHHELD_REPLY.to_string(),
+            });
         }
         let args_json = arguments
             .as_ref()
@@ -390,6 +399,30 @@ impl NsedMcpServer {
                      call as a single JSON object with the schema's fields (e.g. \
                      `{{\"reply\": \"…\", \"ops\": [ … ]}}`) — no prose or XML outside the JSON."
                 ))]));
+            }
+        }
+        // Put the proposal together and judge its writes before it is handed
+        // in. A refusal is an error result, so Claude corrects in-session;
+        // after the allowed corrections the proposal ends the phase and the
+        // task fails when the ledger is settled.
+        if let Some(ledger) = self.context.write_ledger.as_ref() {
+            let refusal =
+                match super::write_contract::assemble_and_validate(&self.context, &content, ledger)
+                    .await
+                {
+                    Ok(()) => None,
+                    Err(super::write_contract::Refusal::Reviewer(reason)) => Some((
+                        format!("proposal rejected by reviewer: {reason}"),
+                        Vec::new(),
+                    )),
+                    Err(super::write_contract::Refusal::Contract(violations)) => {
+                        Some((super::write_contract::warning(&violations), violations))
+                    }
+                };
+            if let Some((text, violations)) = refusal
+                && ledger.refuse(violations, ledger.config().retries).is_ok()
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(text)]));
             }
         }
         let result = McpResult::Proposal {
@@ -531,14 +564,15 @@ impl NsedMcpServer {
                 .find(|c| agent_id_match(&c.id, &input.agent_id))
             {
                 let content = &c.proposal.content;
+                let writes = super::write_contract::render_writes(&c.proposal.writes);
                 if ranged {
-                    return lines(content);
+                    return lines(content) + &writes;
                 }
                 let char_count = content.chars().count();
                 if offset >= char_count {
                     return "Offset beyond content length".to_string();
                 }
-                return content.chars().skip(offset).take(limit).collect::<String>();
+                return content.chars().skip(offset).take(limit).collect::<String>() + &writes;
             }
         }
 
@@ -551,14 +585,16 @@ impl NsedMcpServer {
                 for record in &records {
                     if agent_id_match(&record.author_agent_id, &input.agent_id) {
                         let content = &record.proposal.content;
+                        let writes = super::write_contract::render_writes(&record.proposal.writes);
                         if ranged {
-                            return lines(content);
+                            return lines(content) + &writes;
                         }
                         let char_count = content.chars().count();
                         if offset >= char_count {
                             return "Offset beyond content length".to_string();
                         }
-                        return content.chars().skip(offset).take(limit).collect::<String>();
+                        return content.chars().skip(offset).take(limit).collect::<String>()
+                            + &writes;
                     }
                 }
                 format!(
@@ -1073,14 +1109,25 @@ impl McpAgent {
 #[async_trait]
 impl NsedAgent for McpAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
+        // This provider carries no agent config, so its writes are judged by
+        // the default write contract.
+        let ledger =
+            super::write_contract::WriteLedger::for_tools(&context.user_tools, Default::default());
+        let context = context.with_write_ledger(&ledger);
         let result = self
-            .run_mcp_session(ActivePhase::Proposing, context)
+            .run_mcp_session(ActivePhase::Proposing, &context)
             .await?;
         match result {
             McpResult::Proposal {
                 thought_process,
                 content,
             } => Ok(Proposal {
+                writes: match &ledger {
+                    Some(ledger) => {
+                        super::write_contract::settle(&context, &content, ledger).await?
+                    }
+                    None => Vec::new(),
+                },
                 thought_process,
                 content,
                 ..Default::default()
@@ -3129,6 +3176,12 @@ pub(super) fn extract_evaluate_args(
 #[async_trait]
 impl NsedAgent for ClaudeAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
+        let ledger = super::write_contract::WriteLedger::for_tools(
+            &context.user_tools,
+            self.agent_config.write_contract,
+        );
+        let context = context.with_write_ledger(&ledger);
+        let context = &*context;
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase("propose", &prompt, &full_prompt, context)
@@ -3138,6 +3191,12 @@ impl NsedAgent for ClaudeAgent {
                 thought_process,
                 content,
             } => Ok(Proposal {
+                writes: match &ledger {
+                    Some(ledger) => {
+                        super::write_contract::settle(context, &content, ledger).await?
+                    }
+                    None => Vec::new(),
+                },
                 thought_process,
                 content,
                 token_usage_stats: self.take_usage(context),
@@ -6935,6 +6994,213 @@ printf '%s' '{{"type":"result","subtype":"success","result":"ok","cost_usd":0.0,
         assert!(
             !cmd.contains(&"--disallowed-tools".to_string()),
             "writable agent must not get the default git block: {cmd:?}"
+        );
+    }
+
+    // ── Write tools ─────────────────────────────────────────────────────
+
+    #[derive(Debug, Default)]
+    struct DispatchCounter {
+        dispatched: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::agents::UserToolHandlerTrait for DispatchCounter {
+        async fn handle_call(
+            &self,
+            _tool_name: &str,
+            _arguments_json: &str,
+            _round: u32,
+            _phase: crate::agents::DeliberationPhase,
+        ) -> String {
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
+            "dispatched".to_string()
+        }
+    }
+
+    fn write_context(
+        required: bool,
+        handler: Arc<DispatchCounter>,
+    ) -> (
+        AgentContext,
+        Option<crate::agents::write_contract::WriteLedger>,
+    ) {
+        use crate::agents::{ToolEffect, UserToolDefinition, WriteCheck, WriteCheckKind};
+        let mut ctx = minimal_context();
+        ctx.user_tools = vec![
+            UserToolDefinition {
+                name: "commit".into(),
+                description: "Commit a change".into(),
+                effect: Some(ToolEffect::Write {
+                    required,
+                    check: Some(WriteCheck {
+                        kind: WriteCheckKind::Regex,
+                        pattern: "^feat".into(),
+                        argument: Some("message".into()),
+                        case_insensitive: false,
+                        absent: false,
+                    }),
+                }),
+                ..Default::default()
+            },
+            UserToolDefinition {
+                name: "lookup".into(),
+                description: "Look something up".into(),
+                effect: Some(ToolEffect::Read),
+                ..Default::default()
+            },
+        ];
+        ctx.user_tool_handler = Some(handler);
+        let ledger = crate::agents::write_contract::WriteLedger::for_tools(
+            &ctx.user_tools,
+            Default::default(),
+        );
+        let ctx = ctx.with_write_ledger(&ledger).into_owned();
+        (ctx, ledger)
+    }
+
+    fn propose_input() -> Parameters<ProposeInput> {
+        Parameters(ProposeInput {
+            thought_process: "t".into(),
+            content: serde_json::json!("the answer"),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_claude_seat_write_is_recorded_and_reaches_no_handler() {
+        let handler = Arc::new(DispatchCounter::default());
+        let (ctx, ledger) = write_context(false, handler.clone());
+        let (tx, _rx) = oneshot::channel();
+        let server = NsedMcpServer::new(ctx, ActivePhase::Proposing, None, tx);
+
+        let mut args = serde_json::Map::new();
+        args.insert("message".into(), serde_json::json!("feat: a"));
+        let reply = server.dispatch_user_tool("user_commit", &Some(args)).await;
+        assert_eq!(
+            reply,
+            Some(crate::agents::write_contract::recorded_reply(1))
+        );
+        assert_eq!(handler.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.unwrap().writes()[0].tool, "commit");
+
+        let read = server.dispatch_user_tool("user_lookup", &None).await;
+        assert_eq!(read.as_deref(), Some("dispatched"));
+        assert_eq!(handler.dispatched.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_claude_seat_is_not_offered_writes_while_evaluating() {
+        let handler = Arc::new(DispatchCounter::default());
+        let (mut ctx, _) = write_context(false, handler.clone());
+        ctx.write_ledger = None;
+        let (tx, _rx) = oneshot::channel();
+        let server = NsedMcpServer::new(ctx, ActivePhase::Evaluating, None, tx);
+
+        let names: Vec<String> = server
+            .user_tools()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(names, vec!["user_lookup".to_string()]);
+        let reply = server.dispatch_user_tool("user_commit", &None).await;
+        assert_eq!(
+            reply.as_deref(),
+            Some(crate::agents::write_contract::WITHHELD_REPLY)
+        );
+        assert_eq!(handler.dispatched.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn nsed_propose_missing_a_required_write_is_refused_then_accepted() {
+        let handler = Arc::new(DispatchCounter::default());
+        let (ctx, ledger) = write_context(true, handler);
+        let ledger = ledger.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let server = NsedMcpServer::new(ctx.clone(), ActivePhase::Proposing, None, tx);
+
+        let refused = server.nsed_propose(propose_input()).await.unwrap();
+        assert_eq!(refused.is_error, Some(true));
+        let text = format!("{:?}", refused.content);
+        assert!(text.contains("commit") && text.contains("^feat"), "{text}");
+
+        let mut args = serde_json::Map::new();
+        args.insert("message".into(), serde_json::json!("feat: b"));
+        server.dispatch_user_tool("user_commit", &Some(args)).await;
+        let accepted = server.nsed_propose(propose_input()).await.unwrap();
+        assert_ne!(accepted.is_error, Some(true));
+
+        let McpResult::Proposal { content, .. } = rx.await.expect("handed in") else {
+            panic!("expected a proposal");
+        };
+        let writes = crate::agents::write_contract::settle(&ctx, &content, &ledger)
+            .await
+            .expect("the corrected writes settle");
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn nsed_propose_hands_in_after_the_corrections_and_the_task_fails() {
+        use crate::agents::write_contract::{
+            DEFAULT_WRITE_CONTRACT_RETRIES, WriteContractExhausted,
+        };
+        let handler = Arc::new(DispatchCounter::default());
+        let (ctx, ledger) = write_context(true, handler);
+        let ledger = ledger.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let server = NsedMcpServer::new(ctx.clone(), ActivePhase::Proposing, None, tx);
+
+        for attempt in 0..DEFAULT_WRITE_CONTRACT_RETRIES {
+            let res = server.nsed_propose(propose_input()).await.unwrap();
+            assert_eq!(res.is_error, Some(true), "attempt {attempt} is refused");
+        }
+        let last = server.nsed_propose(propose_input()).await.unwrap();
+        assert_ne!(last.is_error, Some(true), "the phase ends at exhaustion");
+
+        let McpResult::Proposal { content, .. } = rx.await.expect("phase ended") else {
+            panic!("expected a proposal");
+        };
+        let err = crate::agents::write_contract::settle(&ctx, &content, &ledger)
+            .await
+            .expect_err("an exhausted ledger fails the task");
+        let exhausted = err
+            .downcast_ref::<WriteContractExhausted>()
+            .expect("typed failure");
+        assert_eq!(exhausted.corrections, DEFAULT_WRITE_CONTRACT_RETRIES);
+    }
+
+    #[tokio::test]
+    async fn read_proposal_shows_a_candidates_writes_after_its_text() {
+        let mut ctx = minimal_context();
+        ctx.candidates = vec![crate::agents::CandidateProposal {
+            id: "Candidate_A".into(),
+            proposal: Proposal {
+                content: "the text".into(),
+                writes: vec![crate::agents::ProposedWrite {
+                    tool: "commit".into(),
+                    arguments: serde_json::json!({"message": "feat: c"}),
+                }],
+                ..Default::default()
+            },
+        }];
+        let (tx, _rx) = oneshot::channel();
+        let server = NsedMcpServer::new(ctx.clone(), ActivePhase::Evaluating, None, tx);
+        let out = server
+            .nsed_read_proposal(Parameters(ReadProposalInput {
+                agent_id: "Candidate_A".into(),
+                round: Some(ctx.round_number),
+                offset: None,
+                limit: None,
+                from_line: None,
+                to_line: None,
+            }))
+            .await;
+        assert_eq!(
+            out,
+            format!(
+                "the text{}",
+                crate::agents::write_contract::render_writes(&ctx.candidates[0].proposal.writes)
+            )
         );
     }
 }

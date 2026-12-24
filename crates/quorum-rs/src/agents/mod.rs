@@ -181,6 +181,13 @@ pub struct AgentContext {
     #[schema(ignore)]
     #[schemars(skip)]
     pub event_store: Option<crate::status::agent_events::AgentEventStore>,
+    /// Runtime-only: where a propose task records the calls it makes to write
+    /// tools. Set by the agent for its own propose task; `None` while
+    /// evaluating, which withholds write tools.
+    #[serde(skip)]
+    #[schema(ignore)]
+    #[schemars(skip)]
+    pub write_ledger: Option<write_contract::WriteLedger>,
 }
 
 impl AgentContext {
@@ -415,6 +422,14 @@ pub struct Proposal {
     /// issued commitments verifying.
     #[serde(default, skip_serializing_if = "ProposalType::is_text")]
     pub proposal_type: ProposalType,
+    /// The writes this proposal makes, in call order: each is a call to a tool
+    /// declared as a write, recorded while proposing. They take effect once,
+    /// and only if this proposal is the settled answer.
+    ///
+    /// Omitted when empty, so a proposal without writes keeps the bytes its
+    /// commitment is computed over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<ProposedWrite>,
     /// Explicit SKIP answer — see `docs/reference/skip.md`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
@@ -1125,6 +1140,18 @@ pub trait ChatCapable: Send + Sync {
 pub trait SubmissionValidator: Send + Sync + Debug {
     /// Return `Some(reason)` to reject `content` (fed back to the model), `None` to accept.
     async fn validate(&self, content: &str) -> Option<String>;
+
+    /// The whole proposal `proposal` stands for: a patch applied, addressed
+    /// parts resolved. An assembler returns the proposal whole, its writes
+    /// included, and the write checks run on what it returns. `Err(reason)`
+    /// rejects it as [`Self::validate`] does. The default judges `content`
+    /// with [`Self::validate`] and returns the proposal unchanged.
+    async fn assemble(&self, proposal: Proposal) -> Result<Proposal, String> {
+        match self.validate(&proposal.content).await {
+            Some(reason) => Err(reason),
+            None => Ok(proposal),
+        }
+    }
 }
 
 #[async_trait]
@@ -2648,6 +2675,7 @@ mod tests {
             telemetry: None,            // serde(skip)
             submission_validator: None, // serde(skip)
             event_store: None,          // serde(skip)
+            write_ledger: None,         // serde(skip)
             agent_id: String::new(),
             task_publish_ts: Some(1_776_790_000_000),
         };

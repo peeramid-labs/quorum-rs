@@ -2425,6 +2425,11 @@ impl NatsNsedWorker {
                 let lowered = err_str.to_lowercase();
                 let failure_class = if is_payment_error {
                     TaskFailureClass::ToolError
+                } else if e
+                    .downcast_ref::<crate::agents::write_contract::WriteContractExhausted>()
+                    .is_some()
+                {
+                    TaskFailureClass::WriteContract
                 } else if lowered.contains("parse") {
                     TaskFailureClass::ParseRetryExhausted
                 } else if lowered.contains("empty") {
@@ -3075,6 +3080,38 @@ impl crate::agents::SubmissionValidator for MiddlewareSubmissionValidator {
             Ok(_) => None,
         }
     }
+
+    /// Runs the pipeline on the proposal content and keeps its output as the
+    /// assembled content; a block rejects with its reason.
+    async fn assemble(
+        &self,
+        mut proposal: crate::agents::Proposal,
+    ) -> Result<crate::agents::Proposal, String> {
+        match run_stage_pipeline(
+            &self.pipeline,
+            &self.agent_id,
+            "propose",
+            &self.session_id,
+            self.round,
+            crate::middleware::MiddlewareStage::ProviderResponse,
+            serde_json::json!(proposal.content),
+            serde_json::json!({}),
+        )
+        .await
+        {
+            Err(e) => match e.downcast_ref::<MiddlewareBlocked>() {
+                Some(blocked) => Err(blocked.reason.clone()),
+                None => Ok(proposal),
+            },
+            Ok((content, _)) => {
+                proposal.content = match content {
+                    serde_json::Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                Ok(proposal)
+            }
+        }
+    }
 }
 
 /// Extract the session id from a result-event subject shaped like
@@ -3402,8 +3439,12 @@ fn availability_probe_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
 /// from its text.
 fn add_failure_reason(payload: &mut serde_json::Value, err: &anyhow::Error, err_str: &str) {
     let unavailable = err.downcast_ref::<crate::agents::limits::Unavailable>();
+    let write_contract = err
+        .downcast_ref::<crate::agents::write_contract::WriteContractExhausted>()
+        .is_some();
     payload["reason"] = match unavailable {
         Some(u) => u.reason().into(),
+        None if write_contract => "write_contract".into(),
         None => classify_abstention_reason(err_str).into(),
     };
     if let Some(at) = unavailable.and_then(|u| u.resets()) {
@@ -3691,6 +3732,49 @@ mod tests {
             v.validate("ok").await,
             None,
             "a passing pipeline accepts the submission (None)"
+        );
+    }
+
+    #[tokio::test]
+    async fn assembling_keeps_the_pipeline_output_and_the_writes() {
+        let v = MiddlewareSubmissionValidator {
+            pipeline: Arc::new(MiddlewarePipeline::new(vec![Box::new(ContentReplaceMock(
+                serde_json::json!("whole"),
+            ))])),
+            agent_id: "AgentA".to_string(),
+            session_id: "job1".to_string(),
+            round: 0,
+        };
+        let writes = vec![crate::agents::ProposedWrite {
+            tool: "commit".into(),
+            arguments: serde_json::json!({"message": "feat: x"}),
+        }];
+        let whole = v
+            .assemble(crate::agents::Proposal {
+                content: "patch".into(),
+                writes: writes.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("a passing pipeline assembles");
+        assert_eq!(whole.content, "whole");
+        assert_eq!(whole.writes, writes);
+    }
+
+    #[tokio::test]
+    async fn assembling_a_blocked_proposal_rejects_with_the_reason() {
+        let v = MiddlewareSubmissionValidator {
+            pipeline: Arc::new(MiddlewarePipeline::new(vec![Box::new(BlockingMock)])),
+            agent_id: "AgentA".to_string(),
+            session_id: "job1".to_string(),
+            round: 0,
+        };
+        assert_eq!(
+            v.assemble(crate::agents::Proposal::default())
+                .await
+                .err()
+                .as_deref(),
+            Some("rejected by mock middleware")
         );
     }
 
@@ -8157,6 +8241,18 @@ mod tests {
             assert!(escalated_cooldown_ms(s) <= escalated_cooldown_ms(s + 1));
             assert!(escalated_cooldown_ms(s) <= 1_800_000);
         }
+    }
+
+    #[test]
+    fn a_write_contract_failure_is_named_in_the_payload() {
+        let err = anyhow::Error::new(crate::agents::write_contract::WriteContractExhausted {
+            corrections: crate::agents::write_contract::DEFAULT_WRITE_CONTRACT_RETRIES,
+            violations: vec![],
+        })
+        .context("propose");
+        let mut payload = serde_json::json!({});
+        add_failure_reason(&mut payload, &err, &format!("{err:#}"));
+        assert_eq!(payload["reason"], "write_contract");
     }
 
     #[test]

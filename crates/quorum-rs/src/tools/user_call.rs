@@ -3,7 +3,11 @@
 //! Each `UserToolDefinition` submitted at job creation is instantiated as a
 //! `UserCallTool` with the `user_` prefix. These tools participate in the
 //! standard tool dispatch pipeline — no special-casing in the react loop.
+//!
+//! A call to a tool declared as a write reaches no handler: it is recorded in
+//! the propose task's [`WriteLedger`] and answered with a fixed line.
 
+use crate::agents::write_contract::{self, WriteLedger};
 use crate::agents::{DeliberationPhase, UserToolDefinition, UserToolHandlerTrait};
 use crate::tools::Tool;
 
@@ -27,6 +31,8 @@ pub struct UserCallTool {
     round: u32,
     /// Current phase (for the PendingToolCall record).
     phase: DeliberationPhase,
+    /// Where a write is recorded; `None` refuses writes.
+    ledger: Option<WriteLedger>,
 }
 
 impl UserCallTool {
@@ -43,7 +49,14 @@ impl UserCallTool {
             handler,
             round,
             phase,
+            ledger: None,
         }
+    }
+
+    /// Record calls to a write tool in `ledger` instead of refusing them.
+    pub fn with_ledger(mut self, ledger: Option<WriteLedger>) -> Self {
+        self.ledger = ledger;
+        self
     }
 }
 
@@ -66,6 +79,14 @@ impl Tool for UserCallTool {
     }
 
     async fn call(&self, args: Value) -> Result<String, Box<dyn Error + Send + Sync>> {
+        if self.definition.is_write() {
+            return Ok(match &self.ledger {
+                Some(ledger) => {
+                    write_contract::recorded_reply(ledger.record(&self.definition.name, args))
+                }
+                None => write_contract::WITHHELD_REPLY.to_string(),
+            });
+        }
         let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
         let result = self
             .handler
@@ -449,5 +470,82 @@ mod tests {
         let cloned = tool.clone();
         assert_eq!(cloned.name(), tool.name());
         assert_eq!(cloned.round, tool.round);
+    }
+
+    // -----------------------------------------------------------------------
+    // Write tools
+    // -----------------------------------------------------------------------
+
+    fn write_tool(
+        handler: Arc<dyn UserToolHandlerTrait>,
+        ledger: Option<WriteLedger>,
+    ) -> UserCallTool {
+        let def = UserToolDefinition {
+            name: "commit".to_string(),
+            description: "Commit a change".to_string(),
+            effect: Some(crate::agents::ToolEffect::Write {
+                required: false,
+                check: None,
+            }),
+            ..Default::default()
+        };
+        UserCallTool::new(def, handler, 1, DeliberationPhase::Proposing).with_ledger(ledger)
+    }
+
+    #[tokio::test]
+    async fn a_write_is_recorded_and_reaches_no_handler() {
+        let handler = Arc::new(MockUserToolHandler::new("dispatched"));
+        let tools = vec![UserToolDefinition {
+            name: "commit".to_string(),
+            effect: Some(crate::agents::ToolEffect::Write {
+                required: false,
+                check: None,
+            }),
+            ..Default::default()
+        }];
+        let ledger = WriteLedger::for_tools(&tools, Default::default());
+        let tool = write_tool(
+            handler.clone() as Arc<dyn UserToolHandlerTrait>,
+            ledger.clone(),
+        );
+
+        let first = tool.call(serde_json::json!({"m": "a"})).await.unwrap();
+        let second = tool.call(serde_json::json!({"m": "b"})).await.unwrap();
+
+        assert_eq!(first, write_contract::recorded_reply(1));
+        assert_eq!(second, write_contract::recorded_reply(2));
+        assert_eq!(handler.call_count(), 0);
+        let writes = ledger.unwrap().writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].tool, "commit");
+        assert_eq!(writes[1].arguments, serde_json::json!({"m": "b"}));
+    }
+
+    #[tokio::test]
+    async fn a_write_without_a_ledger_is_refused_and_reaches_no_handler() {
+        let handler = Arc::new(MockUserToolHandler::new("dispatched"));
+        let tool = write_tool(handler.clone() as Arc<dyn UserToolHandlerTrait>, None);
+        let reply = tool.call(serde_json::json!({})).await.unwrap();
+        assert_eq!(reply, write_contract::WITHHELD_REPLY);
+        assert_eq!(handler.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_tool_dispatches_while_a_ledger_is_open() {
+        let handler = Arc::new(MockUserToolHandler::new("answer"));
+        let def = UserToolDefinition {
+            name: "lookup".to_string(),
+            effect: Some(crate::agents::ToolEffect::Read),
+            ..Default::default()
+        };
+        let tool = UserCallTool::new(
+            def,
+            handler.clone() as Arc<dyn UserToolHandlerTrait>,
+            1,
+            DeliberationPhase::Proposing,
+        )
+        .with_ledger(Some(WriteLedger::default()));
+        assert_eq!(tool.call(serde_json::json!({})).await.unwrap(), "answer");
+        assert_eq!(handler.call_count(), 1);
     }
 }

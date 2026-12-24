@@ -11,9 +11,16 @@
 //!
 //! Matching uses the [`regex`] crate, which runs in time linear in the subject.
 //! Every cap is a field of [`WriteCheckLimits`].
+//!
+//! While a seat proposes, a call to a write tool reaches no handler: a
+//! [`WriteLedger`] records it as part of the proposal. Before the proposal is
+//! handed in, [`assemble_and_validate`] puts the whole proposal together and
+//! judges its writes; a refusal is a warning inside the seat's own tool loop,
+//! bounded by [`WriteContractConfig::retries`].
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
@@ -21,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
-use super::UserToolDefinition;
+use super::{AgentContext, Proposal, UserToolDefinition};
 
 /// Default [`WriteCheckLimits::max_pattern_len`], in bytes.
 pub const DEFAULT_MAX_PATTERN_LEN: usize = 1024;
@@ -34,6 +41,25 @@ pub const DEFAULT_DFA_SIZE_LIMIT: usize = 1 << 20;
 
 /// Default [`WriteCheckLimits::max_subject_bytes`]: 1 MiB.
 pub const DEFAULT_MAX_SUBJECT_BYTES: usize = 1 << 20;
+
+/// Default [`WriteContractConfig::retries`].
+pub const DEFAULT_WRITE_CONTRACT_RETRIES: u32 = 2;
+
+/// Characters of one string argument shown when a proposal's writes are
+/// rendered for evaluators; the rest is clipped.
+pub const DEFAULT_WRITE_RENDER_CLIP_CHARS: usize = 4000;
+
+/// The answer a proposing seat gets for a call to a write tool.
+pub fn recorded_reply(write: usize) -> String {
+    format!(
+        "Recorded as write #{write} of your proposal; it takes effect only if this proposal is \
+         the settled answer."
+    )
+}
+
+/// Answers a write call made while evaluating, which nothing records.
+pub const WITHHELD_REPLY: &str =
+    "This tool writes. A write is part of a proposal, and no proposal is being made here.";
 
 /// Whether a declared tool reads or writes.
 ///
@@ -465,6 +491,340 @@ pub fn validate_definition(
         }
     }
     Ok(())
+}
+
+impl UserToolDefinition {
+    /// Whether the tool is declared as a write.
+    pub fn is_write(&self) -> bool {
+        self.effect.as_ref().is_some_and(ToolEffect::is_write)
+    }
+}
+
+/// How a seat holds its proposal's writes to the declared tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct WriteContractConfig {
+    /// Corrections a proposing seat is asked for when its writes fail, counted
+    /// within the agent's `max_retries`. After them the propose task fails and
+    /// the seat sits out that cycle. Evaluated by the write-contract pass rate,
+    /// on the first attempt and on the final one, and by the corrections spent
+    /// per propose task.
+    pub retries: u32,
+    /// The caps on checks.
+    pub limits: WriteCheckLimits,
+}
+
+impl WriteContractConfig {
+    /// Whether every field holds its default, so a config that sets none is
+    /// written without it.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for WriteContractConfig {
+    fn default() -> Self {
+        Self {
+            retries: DEFAULT_WRITE_CONTRACT_RETRIES,
+            limits: WriteCheckLimits::default(),
+        }
+    }
+}
+
+/// A propose task failed because its writes still broke the contract after
+/// [`WriteContractConfig::retries`] corrections. The proposal is not handed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteContractExhausted {
+    /// Corrections the seat was asked for.
+    pub corrections: u32,
+    /// What the last attempt broke.
+    pub violations: Vec<Violation>,
+}
+
+impl fmt::Display for WriteContractExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "write contract still broken after {} corrections",
+            self.corrections
+        )?;
+        for violation in &self.violations {
+            write!(f, "; {violation}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for WriteContractExhausted {}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    writes: Vec<ProposedWrite>,
+    refusals: u32,
+    accepted: bool,
+    exhausted: Option<WriteContractExhausted>,
+}
+
+/// The writes one propose task records, in call order. Clones share one
+/// record.
+#[derive(Debug, Clone, Default)]
+pub struct WriteLedger {
+    config: WriteContractConfig,
+    state: Arc<Mutex<LedgerState>>,
+}
+
+impl WriteLedger {
+    /// A ledger for a propose task whose declared `tools` include a write;
+    /// `None` when none does.
+    pub fn for_tools(tools: &[UserToolDefinition], config: WriteContractConfig) -> Option<Self> {
+        tools
+            .iter()
+            .any(UserToolDefinition::is_write)
+            .then(|| Self {
+                config,
+                state: Arc::default(),
+            })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The configuration the ledger judges by.
+    pub fn config(&self) -> &WriteContractConfig {
+        &self.config
+    }
+
+    /// Record one call; returns its position, counted from 1.
+    pub fn record(&self, tool: &str, arguments: Value) -> usize {
+        let mut state = self.state();
+        state.writes.push(ProposedWrite {
+            tool: tool.to_string(),
+            arguments,
+        });
+        state.accepted = false;
+        state.writes.len()
+    }
+
+    /// The recorded writes, in call order.
+    pub fn writes(&self) -> Vec<ProposedWrite> {
+        self.state().writes.clone()
+    }
+
+    /// Note that the writes as recorded passed.
+    pub fn accept(&self) {
+        self.state().accepted = true;
+    }
+
+    /// Note a refusal: the writes the violations name are removed, so a
+    /// corrected call replaces them. `Err` once the refusals exceed
+    /// `corrections`; the ledger then stays exhausted.
+    pub fn refuse(
+        &self,
+        violations: Vec<Violation>,
+        corrections: u32,
+    ) -> Result<(), WriteContractExhausted> {
+        let mut state = self.state();
+        let mut position = 0;
+        state.writes.retain(|_| {
+            position += 1;
+            !violations.iter().any(|v| v.write() == Some(position))
+        });
+        state.accepted = false;
+        state.refusals += 1;
+        if state.refusals > corrections {
+            let exhausted = WriteContractExhausted {
+                corrections,
+                violations,
+            };
+            state.exhausted = Some(exhausted.clone());
+            return Err(exhausted);
+        }
+        Ok(())
+    }
+}
+
+/// Why a submission is sent back to the proposing seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The submission validator rejected the proposal, with its reason.
+    Reviewer(String),
+    /// The writes of the assembled proposal break the contract.
+    Contract(Vec<Violation>),
+}
+
+/// Put the proposal together and judge its writes.
+///
+/// The proposal is `content` with the ledger's writes, assembled through the
+/// context's submission validator when one is set (a patch applied, addressed
+/// parts resolved); without one it is judged as it is. Its writes are then
+/// judged against the context's declared tools.
+pub async fn assemble_and_validate(
+    context: &AgentContext,
+    content: &str,
+    ledger: &WriteLedger,
+) -> Result<(), Refusal> {
+    let proposal = Proposal {
+        content: content.to_string(),
+        writes: ledger.writes(),
+        ..Default::default()
+    };
+    let whole = match context.submission_validator.as_deref() {
+        Some(validator) => validator
+            .assemble(proposal)
+            .await
+            .map_err(Refusal::Reviewer)?,
+        None => proposal,
+    };
+    validate(&context.user_tools, &whole.writes, &ledger.config.limits)
+        .map_err(Refusal::Contract)?;
+    ledger.accept();
+    Ok(())
+}
+
+/// The writes a finished propose task hands in.
+///
+/// Fails when the ledger is exhausted. When the submission was never judged
+/// (a terminal call recovered from a transcript), it is judged here once, and a
+/// refusal fails the task.
+pub async fn settle(
+    context: &AgentContext,
+    content: &str,
+    ledger: &WriteLedger,
+) -> anyhow::Result<Vec<ProposedWrite>> {
+    let (accepted, exhausted) = {
+        let state = ledger.state();
+        (state.accepted, state.exhausted.clone())
+    };
+    if let Some(exhausted) = exhausted {
+        return Err(exhausted.into());
+    }
+    if !accepted {
+        match assemble_and_validate(context, content, ledger).await {
+            Ok(()) => {}
+            Err(Refusal::Reviewer(reason)) => {
+                anyhow::bail!("proposal rejected by reviewer: {reason}")
+            }
+            Err(Refusal::Contract(violations)) => {
+                return Err(WriteContractExhausted {
+                    corrections: 0,
+                    violations,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(ledger.writes())
+}
+
+/// Judge the writes of a proposal handed in whole by a seat that has no
+/// session to correct them in.
+///
+/// The proposal is assembled and judged once, as [`settle`] does; a refusal
+/// fails the task with [`WriteContractExhausted`] and no corrections. A
+/// proposal with no writes, where no tool is declared as a write, passes.
+pub async fn judge_handed_in(
+    context: &AgentContext,
+    proposal: &Proposal,
+    config: WriteContractConfig,
+) -> anyhow::Result<()> {
+    if proposal.writes.is_empty() && !context.user_tools.iter().any(UserToolDefinition::is_write) {
+        return Ok(());
+    }
+    let ledger = WriteLedger {
+        config,
+        state: Arc::default(),
+    };
+    for write in &proposal.writes {
+        ledger.record(&write.tool, write.arguments.clone());
+    }
+    settle(context, &proposal.content, &ledger).await.map(drop)
+}
+
+/// The warning a proposing seat gets when its writes break the contract.
+pub fn warning(violations: &[Violation]) -> String {
+    let mut text = String::from(
+        "Your proposal was not handed in: its writes do not meet what the task declares.\n",
+    );
+    for violation in violations {
+        text.push_str("- ");
+        text.push_str(&violation.to_string());
+        if violation.write().is_some() {
+            text.push_str(" (this write was removed from your proposal)");
+        }
+        text.push('\n');
+    }
+    text.push_str(
+        "Call the write tools again with corrected arguments, then submit your proposal again.",
+    );
+    text
+}
+
+impl AgentContext {
+    /// The context with `ledger` attached, borrowed unchanged when there is none.
+    pub fn with_write_ledger(&self, ledger: &Option<WriteLedger>) -> Cow<'_, AgentContext> {
+        match ledger {
+            Some(ledger) => Cow::Owned(AgentContext {
+                write_ledger: Some(ledger.clone()),
+                ..self.clone()
+            }),
+            None => Cow::Borrowed(self),
+        }
+    }
+}
+
+/// The first `max` characters of `text`, and whether more followed.
+fn clip(text: &str, max: usize) -> (&str, bool) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (&text[..at], true),
+        None => (text, false),
+    }
+}
+
+/// The "Writes this proposal makes" section shown to evaluators after a
+/// proposal's text; empty when it makes none.
+///
+/// Each write names its tool and its arguments. A string argument that spans
+/// lines is shown line-numbered; every string argument is clipped at
+/// [`DEFAULT_WRITE_RENDER_CLIP_CHARS`].
+pub fn render_writes(writes: &[ProposedWrite]) -> String {
+    if writes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\nWrites this proposal makes:\n");
+    for (i, write) in writes.iter().enumerate() {
+        out.push_str(&format!("{}. `{}`\n", i + 1, write.tool));
+        let Some(arguments) = write.arguments.as_object() else {
+            out.push_str(&format!("   {}\n", write.arguments));
+            continue;
+        };
+        for (name, value) in arguments {
+            let Some(text) = value.as_str() else {
+                out.push_str(&format!("   {name}: {value}\n"));
+                continue;
+            };
+            let (shown, clipped) = clip(text, DEFAULT_WRITE_RENDER_CLIP_CHARS);
+            if shown.contains('\n') {
+                out.push_str(&format!("   {name}:\n"));
+                for (n, line) in shown.lines().enumerate() {
+                    out.push_str(&format!("   {:>4}| {line}\n", n + 1));
+                }
+            } else {
+                out.push_str(&format!(
+                    "   {name}: {}\n",
+                    Value::String(shown.to_string())
+                ));
+            }
+            if clipped {
+                out.push_str(&format!(
+                    "   ({name} clipped: {} of {} characters shown)\n",
+                    DEFAULT_WRITE_RENDER_CLIP_CHARS,
+                    text.chars().count()
+                ));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -920,5 +1280,163 @@ mod tests {
     #[test]
     fn no_tools_and_no_writes_is_valid() {
         assert_eq!(validate(&[], &[], &limits()), Ok(()));
+    }
+
+    // ── proposals, ledgers and rendering ──────────────────────────────
+
+    #[test]
+    fn a_proposal_without_writes_keeps_its_bytes() {
+        let proposal = Proposal {
+            thought_process: "t".into(),
+            content: "c".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&proposal).unwrap(),
+            r#"{"thought_process":"t","content":"c","published_at_ms":0}"#
+        );
+    }
+
+    #[test]
+    fn a_proposal_with_writes_round_trips_them_in_order() {
+        let proposal = Proposal {
+            content: "c".into(),
+            writes: vec![write("a", json!({"x": 1})), write("b", json!({}))],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&proposal).unwrap();
+        assert!(
+            json.contains(
+                r#""writes":[{"tool":"a","arguments":{"x":1}},{"tool":"b","arguments":{}}]"#
+            ),
+            "{json}"
+        );
+        let back: Proposal = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.writes, proposal.writes);
+    }
+
+    #[test]
+    fn a_ledger_exists_only_where_a_write_is_declared() {
+        let mut read = write_tool("r", false, None);
+        read.effect = Some(ToolEffect::Read);
+        assert!(WriteLedger::for_tools(&[read.clone()], Default::default()).is_none());
+        assert!(
+            WriteLedger::for_tools(&[read, write_tool("w", false, None)], Default::default())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_refusal_drops_the_failed_writes_and_counts_toward_exhaustion() {
+        let ledger = WriteLedger::default();
+        ledger.record("w", json!({"n": 1}));
+        ledger.record("w", json!({"n": 2}));
+        ledger.record("w", json!({"n": 3}));
+        let failed = vec![Violation::NotAWrite {
+            write: 2,
+            tool: "w".into(),
+        }];
+        assert_eq!(
+            ledger.refuse(failed.clone(), DEFAULT_WRITE_CONTRACT_RETRIES),
+            Ok(())
+        );
+        let left: Vec<_> = ledger
+            .writes()
+            .iter()
+            .map(|w| w.arguments["n"].clone())
+            .collect();
+        assert_eq!(left, vec![json!(1), json!(3)]);
+
+        for _ in 1..DEFAULT_WRITE_CONTRACT_RETRIES {
+            assert_eq!(
+                ledger.refuse(vec![], DEFAULT_WRITE_CONTRACT_RETRIES),
+                Ok(())
+            );
+        }
+        let exhausted = ledger
+            .refuse(failed, DEFAULT_WRITE_CONTRACT_RETRIES)
+            .unwrap_err();
+        assert_eq!(exhausted.corrections, DEFAULT_WRITE_CONTRACT_RETRIES);
+    }
+
+    #[tokio::test]
+    async fn settle_judges_an_unjudged_submission_once() {
+        let tools = vec![write_tool(
+            "commit",
+            true,
+            Some(check(WriteCheckKind::Regex, "^feat", Some("message"))),
+        )];
+        let ledger = WriteLedger::for_tools(&tools, Default::default()).unwrap();
+        let ctx = AgentContext {
+            user_tools: tools,
+            write_ledger: Some(ledger.clone()),
+            ..Default::default()
+        };
+        let err = settle(&ctx, "answer", &ledger).await.unwrap_err();
+        assert!(err.downcast_ref::<WriteContractExhausted>().is_some());
+
+        ledger.record("commit", json!({"message": "feat: x"}));
+        assert_eq!(settle(&ctx, "answer", &ledger).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_warning_names_the_tool_the_pattern_and_what_is_missing() {
+        let c = check(WriteCheckKind::Grep, "^Signed-off-by:", Some("message"));
+        let text = warning(&[
+            Violation::CheckFailed {
+                write: 1,
+                tool: "commit".into(),
+                check: c.clone(),
+                reason: CheckFailure::NoMatch,
+            },
+            Violation::RequiredMissing {
+                tool: "publish".into(),
+                check: None,
+            },
+        ]);
+        assert!(text.contains("write #1 to `commit`"), "{text}");
+        assert!(
+            text.contains("grep `^Signed-off-by:` on argument `message`"),
+            "{text}"
+        );
+        assert!(text.contains("nothing matches"), "{text}");
+        assert!(text.contains("removed from your proposal"), "{text}");
+        assert!(
+            text.contains("the required write to `publish` is missing"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn no_writes_render_as_nothing() {
+        assert_eq!(render_writes(&[]), "");
+    }
+
+    #[test]
+    fn writes_render_with_numbered_lines_after_the_text() {
+        let text = render_writes(&[write(
+            "commit",
+            json!({"path": "a.md", "body": "one\ntwo", "mode": 4}),
+        )]);
+        assert_eq!(
+            text,
+            "\n\nWrites this proposal makes:\n1. `commit`\n   path: \"a.md\"\n   body:\n      1| one\n      2| two\n   mode: 4\n"
+        );
+    }
+
+    #[test]
+    fn a_long_string_argument_is_clipped_at_the_cap() {
+        let long = "x".repeat(DEFAULT_WRITE_RENDER_CLIP_CHARS + 1);
+        let text = render_writes(&[write("commit", json!({ "body": long }))]);
+        assert!(text.contains(&"x".repeat(DEFAULT_WRITE_RENDER_CLIP_CHARS)));
+        assert!(!text.contains(&"x".repeat(DEFAULT_WRITE_RENDER_CLIP_CHARS + 1)));
+        assert!(
+            text.contains(&format!(
+                "body clipped: {} of {} characters shown",
+                DEFAULT_WRITE_RENDER_CLIP_CHARS,
+                DEFAULT_WRITE_RENDER_CLIP_CHARS + 1
+            )),
+            "{text}"
+        );
     }
 }

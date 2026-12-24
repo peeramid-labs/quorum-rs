@@ -432,6 +432,8 @@ pub enum RetryReason {
     SchemaError,
     Truncated,
     HallucinatedTool,
+    /// The proposal's writes broke the contract declared for its tools.
+    WriteContract,
 }
 
 /// Terminal failure class on [`TaskFailed`].
@@ -444,6 +446,9 @@ pub enum TaskFailureClass {
     ContextOverflow,
     ParseRetryExhausted,
     EmptyContentAfterRetries,
+    /// The proposal's writes still broke the declared contract after the
+    /// allowed corrections; the proposal was not handed in.
+    WriteContract,
 }
 
 /// State transition on the agent's NATS client (G6).

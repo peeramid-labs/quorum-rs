@@ -245,6 +245,116 @@ async fn propose_tool_delivers_result_via_channel() {
     ct.cancel();
 }
 
+// ─── Write tools over HTTP ───────────────────────────────────────────────────
+
+#[derive(Debug)]
+struct NeverCalled;
+
+#[async_trait::async_trait]
+impl quorum_rs::agents::UserToolHandlerTrait for NeverCalled {
+    async fn handle_call(
+        &self,
+        tool_name: &str,
+        _arguments_json: &str,
+        _round: u32,
+        _phase: DeliberationPhase,
+    ) -> String {
+        panic!("{tool_name} is a write and must reach no handler")
+    }
+}
+
+/// One `tools/call` request; returns the response body.
+async fn call_tool(
+    client: &reqwest::Client,
+    base: &str,
+    session_id: &Option<String>,
+    id: u32,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let mut req = client
+        .post(base)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(body.to_string());
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    let resp = req.send().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), resp.text())
+        .await
+        .expect("the reply arrives")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_write_is_recorded_and_a_missing_required_write_is_refused_over_http() {
+    use quorum_rs::agents::write_contract::{WriteLedger, recorded_reply};
+    use quorum_rs::agents::{ToolEffect, UserToolDefinition};
+
+    let mut ctx = minimal_context();
+    ctx.user_tools = vec![UserToolDefinition {
+        name: "commit".into(),
+        description: "Commit a change".into(),
+        effect: Some(ToolEffect::Write {
+            required: true,
+            check: None,
+        }),
+        ..Default::default()
+    }];
+    ctx.user_tool_handler = Some(std::sync::Arc::new(NeverCalled));
+    let ledger = WriteLedger::for_tools(&ctx.user_tools, Default::default());
+    let ctx = ctx.with_write_ledger(&ledger).into_owned();
+    let ledger = ledger.unwrap();
+
+    let (port, ct, result_rx) = ClaudeAgent::start_http_mcp_server(&ctx, ActivePhase::Proposing)
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}/mcp");
+    let session_id = init_session(&client, &base).await;
+    let proposal = serde_json::json!({"thought_process": "t", "content": "c"});
+
+    let refused = call_tool(
+        &client,
+        &base,
+        &session_id,
+        2,
+        "nsed_propose",
+        proposal.clone(),
+    )
+    .await;
+    assert!(
+        refused.contains("required write to `commit` is missing"),
+        "{refused}"
+    );
+
+    let recorded = call_tool(
+        &client,
+        &base,
+        &session_id,
+        3,
+        "user_commit",
+        serde_json::json!({"message": "feat: x"}),
+    )
+    .await;
+    assert!(recorded.contains(&recorded_reply(1)), "{recorded}");
+
+    call_tool(&client, &base, &session_id, 4, "nsed_propose", proposal).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), result_rx)
+        .await
+        .expect("the proposal is handed in")
+        .expect("result channel open");
+    assert_eq!(ledger.writes().len(), 1);
+    ct.cancel();
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Extract Mcp-Session-Id from HTTP response headers.

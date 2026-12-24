@@ -2,6 +2,7 @@
 use crate::agents::ChatCapable;
 use crate::agents::DeliberationPhase;
 use crate::agents::normalize_score;
+use crate::agents::write_contract::{self, Refusal, WriteLedger};
 use crate::agents::{
     AgentConfig, AgentContext, CategoryScores, ClaimAssessment, DisagreementPoint, Evaluation,
     NsedAgent, Proposal, Stance, TokenUsage,
@@ -1127,12 +1128,16 @@ impl ProposerEvaluatorAgent {
         // Inject user-defined tools if handler is available
         if let Some(ref handler) = context.user_tool_handler {
             for def in &context.user_tools {
+                if def.is_write() && context.write_ledger.is_none() {
+                    continue;
+                }
                 let user_tool = UserCallTool::new(
                     def.clone(),
                     handler.clone(),
                     context.round_number,
                     context.phase,
-                );
+                )
+                .with_ledger(context.write_ledger.clone());
                 all_tools.push(Box::new(user_tool));
             }
             if !context.user_tools.is_empty() {
@@ -1272,6 +1277,9 @@ impl NsedAgent for ProposerEvaluatorAgent {
     #[instrument(skip(self, context), fields(agent_name = %self.config.name))]
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
         info!("🤖 Agent is starting the proposal generation process.");
+        let ledger = WriteLedger::for_tools(&context.user_tools, self.config.write_contract);
+        let context = context.with_write_ledger(&ledger);
+        let context = &*context;
 
         let prompt = self.prompt_set.get_proposer_prompt(
             &context.task_description,
@@ -1406,6 +1414,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 .as_deref()
                 .map(normalize_finish_reason),
             served_by: agent_response.served_by.clone(),
+            writes: ledger.map(|l| l.writes()).unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -2279,6 +2288,58 @@ where
             }
         }
 
+        // With write tools declared, the proposal is put together whole and its
+        // writes judged before it is handed in. A reviewer rejection takes the
+        // retry below like any other; broken writes take their own bounded
+        // corrections, inside `max_retries`.
+        let mut write_rejected = false;
+        if parse_result.is_ok()
+            && terminal_tool_name == "submit_proposal"
+            && let Some(ledger) = context.write_ledger.as_ref()
+        {
+            match write_contract::assemble_and_validate(context, &agent_response.content, ledger)
+                .await
+            {
+                Ok(()) => {}
+                Err(Refusal::Reviewer(reason)) => {
+                    warn!(
+                        agent_name = %agent_config.name,
+                        attempt = attempts,
+                        "submission validator rejected the proposal; triggering retry."
+                    );
+                    cleaned_json = format!("proposal rejected by reviewer: {reason}");
+                    rejected_by_check = true;
+                    let synth_err: serde_json::Error =
+                        serde_json::from_str::<serde_json::Value>("not-json-reviewer-block")
+                            .expect_err("invalid JSON always errors");
+                    parse_result = Err(synth_err);
+                }
+                Err(Refusal::Contract(violations)) => {
+                    warn!(
+                        agent_name = %agent_config.name,
+                        attempt = attempts,
+                        violations = violations.len(),
+                        "proposal writes broke the declared contract; asking for a correction."
+                    );
+                    cleaned_json = write_contract::warning(&violations);
+                    let corrections = if attempts > max_retries {
+                        0
+                    } else {
+                        ledger.config().retries
+                    };
+                    ledger
+                        .refuse(violations, corrections)
+                        .map_err(anyhow::Error::new)?;
+                    rejected_by_check = true;
+                    write_rejected = true;
+                    let synth_err: serde_json::Error =
+                        serde_json::from_str::<serde_json::Value>("not-json-write-contract")
+                            .expect_err("invalid JSON always errors");
+                    parse_result = Err(synth_err);
+                }
+            }
+        }
+
         // Submission validator — a reviewer (patch-deliberation provider_response,
         // injected by the worker) inspects the parsed proposal's content and may
         // reject it (e.g. ops that applied ZERO changes). A rejection converts the
@@ -2289,6 +2350,7 @@ where
         // `Proposal.content`. Extracting `solution_content` here (absent for forced
         // schema) made this a no-op, so blocks bypassed the in-loop retry.
         if parse_result.is_ok()
+            && context.write_ledger.is_none()
             && let Some(reason) = run_submission_validator(
                 &agent_response.content,
                 terminal_tool_name,
@@ -2509,12 +2571,16 @@ where
                 // Append the error message as a User message to the conversation history
                 current_history.as_mut().unwrap().push(
                     ChatCompletionRequestUserMessage {
-                        content: format!(
-                            "SYSTEM ERROR (Attempt {attempts}/{max_retries}): Your last response failed validation. \
-                            Issue: {error_msg}. \
-                            You MUST use the `{terminal_tool_name}` tool with valid JSON arguments. Example format: \n{example_json}\n\
-                            Do not return raw text. Please try again."
-                        )
+                        content: if write_rejected {
+                            format!("WRITE CHECK (Attempt {attempts}/{max_retries}): {cleaned_json}")
+                        } else {
+                            format!(
+                                "SYSTEM ERROR (Attempt {attempts}/{max_retries}): Your last response failed validation. \
+                                Issue: {error_msg}. \
+                                You MUST use the `{terminal_tool_name}` tool with valid JSON arguments. Example format: \n{example_json}\n\
+                                Do not return raw text. Please try again."
+                            )
+                        }
                         .into(),
                         ..Default::default()
                     }
@@ -2523,7 +2589,9 @@ where
 
                 if context.telemetry.is_some() {
                     let cumulative_latency_ms = loop_start.elapsed().as_millis() as u64;
-                    let reason = if cleaned_json.trim().is_empty() {
+                    let reason = if write_rejected {
+                        RetryReason::WriteContract
+                    } else if cleaned_json.trim().is_empty() {
                         RetryReason::EmptyContent
                     } else if finish_reason == "Length" {
                         RetryReason::Truncated
@@ -9062,6 +9130,433 @@ mod tests {
         assert!(
             feedback.contains("expected value at line 1 column 1"),
             "{feedback}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod write_contract_tests {
+    //! A proposing seat's write calls, on a scripted model: each reply is one
+    //! tool call, and every request the agent sends is kept.
+
+    use crate::agents::config::AgentConfig;
+    use crate::agents::write_contract::{
+        self, DEFAULT_WRITE_CONTRACT_RETRIES, WriteContractConfig, WriteContractExhausted,
+        WriteLedger,
+    };
+    use crate::agents::{
+        AgentContext, DeliberationPhase, NsedAgent, Proposal, ProposedWrite, SubmissionValidator,
+        ToolEffect, UserToolDefinition, UserToolHandlerTrait, WriteCheck, WriteCheckKind,
+    };
+    use crate::llms::{AiModel, ChatCompletionResult, RequestConfig, TimingMetadata};
+    use crate::telemetry::LlmError;
+    use async_openai::types::{
+        ChatChoice, ChatCompletionMessageToolCall, ChatCompletionResponseMessage,
+        ChatCompletionToolType, CompletionUsage, CreateChatCompletionResponse,
+        FinishReason as OAFinishReason, FunctionCall, Role,
+    };
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const PROPOSAL: &str = r#"{"thought_process": "t", "solution_content": "s"}"#;
+
+    /// A scripted reply: the tool called and its arguments as JSON.
+    type ScriptedReply = (&'static str, String);
+
+    /// A request the model received: the names of the tools it offered and
+    /// its messages as JSON.
+    type SentRequest = (Vec<String>, String);
+
+    /// One scripted tool call per reply; every request is kept.
+    #[derive(Debug, Clone, Default)]
+    struct ScriptedCalls {
+        replies: Arc<Mutex<VecDeque<ScriptedReply>>>,
+        requests: Arc<Mutex<Vec<SentRequest>>>,
+    }
+
+    impl ScriptedCalls {
+        fn new(replies: Vec<ScriptedReply>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                requests: Arc::default(),
+            }
+        }
+
+        fn requests(&self) -> Vec<SentRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AiModel for ScriptedCalls {
+        async fn chat_completion(
+            &self,
+            _agent: &AgentConfig,
+            request: RequestConfig,
+        ) -> Result<ChatCompletionResult, LlmError> {
+            let tools = request
+                .tools
+                .unwrap_or_default()
+                .iter()
+                .map(|t| t.function.name.clone())
+                .collect();
+            let messages = serde_json::to_string(&request.messages).unwrap_or_default();
+            self.requests.lock().unwrap().push((tools, messages));
+            let (name, arguments) = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the script has a reply for every call");
+            Ok(ChatCompletionResult {
+                response: CreateChatCompletionResponse {
+                    id: "scripted".into(),
+                    object: "chat.completion".into(),
+                    created: 0,
+                    model: "scripted".into(),
+                    choices: vec![ChatChoice {
+                        index: 0,
+                        message: ChatCompletionResponseMessage {
+                            role: Role::Assistant,
+                            content: None,
+                            tool_calls: Some(vec![ChatCompletionMessageToolCall {
+                                id: format!("call_{name}"),
+                                r#type: ChatCompletionToolType::Function,
+                                function: FunctionCall {
+                                    name: name.into(),
+                                    arguments,
+                                },
+                            }]),
+                            #[allow(deprecated)]
+                            function_call: None,
+                            refusal: None,
+                            audio: None,
+                        },
+                        finish_reason: Some(OAFinishReason::ToolCalls),
+                        logprobs: None,
+                    }],
+                    usage: Some(CompletionUsage {
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        total_tokens: 2,
+                        prompt_tokens_details: None,
+                        completion_tokens_details: None,
+                    }),
+                    service_tier: None,
+                    system_fingerprint: None,
+                },
+                raw_request: String::new(),
+                timing: TimingMetadata {
+                    ttft_ms: None,
+                    generation_ms: None,
+                },
+                provider_backend: None,
+                shrink_info: None,
+                provider_usage: Default::default(),
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct DispatchCounter {
+        dispatched: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UserToolHandlerTrait for DispatchCounter {
+        async fn handle_call(
+            &self,
+            _tool_name: &str,
+            _arguments_json: &str,
+            _round: u32,
+            _phase: DeliberationPhase,
+        ) -> String {
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
+            "dispatched".to_string()
+        }
+    }
+
+    fn commit_tool(required: bool, check: Option<WriteCheck>) -> UserToolDefinition {
+        UserToolDefinition {
+            name: "commit".into(),
+            description: "Commit a change".into(),
+            effect: Some(ToolEffect::Write { required, check }),
+            ..Default::default()
+        }
+    }
+
+    fn message_check() -> WriteCheck {
+        WriteCheck {
+            kind: WriteCheckKind::Regex,
+            pattern: "^feat".into(),
+            argument: Some("message".into()),
+            case_insensitive: false,
+            absent: false,
+        }
+    }
+
+    fn agent(
+        model: &ScriptedCalls,
+        write_contract: WriteContractConfig,
+    ) -> super::ProposerEvaluatorAgent {
+        super::ProposerEvaluatorAgent::new(
+            AgentConfig {
+                name: "Scribe".into(),
+                max_retries: Some(5),
+                write_contract,
+                ..Default::default()
+            },
+            Box::new(model.clone()),
+            Box::new(crate::prompts::defaults::DefaultPromptSet::default()),
+            vec![],
+            vec![],
+        )
+    }
+
+    fn context(tools: Vec<UserToolDefinition>, handler: Arc<DispatchCounter>) -> AgentContext {
+        AgentContext {
+            task_description: "Write the change".into(),
+            round_number: 1,
+            total_rounds: 3,
+            session_id: Some("room-1".into()),
+            user_tools: tools,
+            user_tool_handler: Some(handler),
+            ..Default::default()
+        }
+    }
+
+    fn commit(message: &str) -> (&'static str, String) {
+        ("user_commit", json!({ "message": message }).to_string())
+    }
+
+    fn submit() -> (&'static str, String) {
+        ("submit_proposal", PROPOSAL.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_write_mid_proposal_reaches_no_handler_and_lands_in_the_proposal() {
+        let model = ScriptedCalls::new(vec![commit("feat: a"), submit()]);
+        let handler = Arc::new(DispatchCounter::default());
+        let ctx = context(vec![commit_tool(false, None)], handler.clone());
+
+        let proposal = agent(&model, Default::default())
+            .propose(&ctx)
+            .await
+            .expect("the proposal is handed in");
+
+        assert_eq!(handler.dispatched.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            proposal.writes,
+            vec![ProposedWrite {
+                tool: "commit".into(),
+                arguments: json!({"message": "feat: a"}),
+            }]
+        );
+        let requests = model.requests();
+        assert!(requests[1].1.contains(&write_contract::recorded_reply(1)));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_without_write_tools_carries_no_writes() {
+        let model = ScriptedCalls::new(vec![submit()]);
+        let handler = Arc::new(DispatchCounter::default());
+        let proposal = agent(&model, Default::default())
+            .propose(&context(vec![], handler))
+            .await
+            .expect("handed in");
+        assert!(proposal.writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_tools_are_offered_while_proposing_and_withheld_while_evaluating() {
+        let model = ScriptedCalls::new(vec![]);
+        let handler = Arc::new(DispatchCounter::default());
+        let lookup = UserToolDefinition {
+            name: "lookup".into(),
+            effect: Some(ToolEffect::Read),
+            ..Default::default()
+        };
+        let mut ctx = context(vec![commit_tool(false, None), lookup], handler);
+        let agent = agent(&model, Default::default());
+        let names = |ctx: &AgentContext| -> Vec<String> {
+            let mut names: Vec<String> = agent
+                .aggregate_tools(ctx)
+                .iter()
+                .map(|t| t.name())
+                .filter(|n| n.starts_with("user_"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        ctx.phase = DeliberationPhase::Evaluating;
+        assert_eq!(names(&ctx), vec!["user_lookup".to_string()]);
+
+        ctx.phase = DeliberationPhase::Proposing;
+        ctx.write_ledger = WriteLedger::for_tools(&ctx.user_tools, Default::default());
+        assert_eq!(
+            names(&ctx),
+            vec!["user_commit".to_string(), "user_lookup".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_required_write_is_warned_inside_the_loop_and_corrected() {
+        let model = ScriptedCalls::new(vec![submit(), commit("feat: b"), submit()]);
+        let handler = Arc::new(DispatchCounter::default());
+        let ctx = context(vec![commit_tool(true, Some(message_check()))], handler);
+
+        let proposal = agent(&model, Default::default())
+            .propose(&ctx)
+            .await
+            .expect("the corrected proposal is handed in");
+
+        assert_eq!(proposal.writes.len(), 1);
+        let warned = &model.requests()[1].1;
+        assert!(
+            warned.contains("WRITE CHECK") && warned.contains("commit") && warned.contains("^feat"),
+            "{warned}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_write_is_dropped_and_its_correction_replaces_it() {
+        let model = ScriptedCalls::new(vec![commit("wip"), submit(), commit("feat: c"), submit()]);
+        let handler = Arc::new(DispatchCounter::default());
+        let ctx = context(vec![commit_tool(false, Some(message_check()))], handler);
+
+        let proposal = agent(&model, Default::default())
+            .propose(&ctx)
+            .await
+            .expect("handed in");
+
+        assert_eq!(
+            proposal.writes,
+            vec![ProposedWrite {
+                tool: "commit".into(),
+                arguments: json!({"message": "feat: c"}),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_corrections_fail_the_task_with_write_contract() {
+        let replies = (0..=DEFAULT_WRITE_CONTRACT_RETRIES)
+            .map(|_| submit())
+            .collect();
+        let model = ScriptedCalls::new(replies);
+        let handler = Arc::new(DispatchCounter::default());
+        let ctx = context(vec![commit_tool(true, None)], handler);
+
+        let err = agent(&model, Default::default())
+            .propose(&ctx)
+            .await
+            .expect_err("the proposal is not handed in");
+
+        let exhausted = err
+            .downcast_ref::<WriteContractExhausted>()
+            .expect("typed as a write-contract failure");
+        assert_eq!(exhausted.corrections, DEFAULT_WRITE_CONTRACT_RETRIES);
+        assert_eq!(
+            model.requests().len() as u32,
+            DEFAULT_WRITE_CONTRACT_RETRIES + 1
+        );
+    }
+
+    /// Applies a patch envelope carried by a write: `{"path", "patch": {"base",
+    /// "append"}}` becomes `{"path", "content": base + append}`.
+    #[derive(Debug)]
+    struct PatchAssembler;
+
+    #[async_trait]
+    impl SubmissionValidator for PatchAssembler {
+        async fn validate(&self, _content: &str) -> Option<String> {
+            None
+        }
+
+        async fn assemble(&self, mut proposal: Proposal) -> Result<Proposal, String> {
+            for write in &mut proposal.writes {
+                let Some(patch) = write.arguments.get("patch").cloned() else {
+                    continue;
+                };
+                let whole = format!(
+                    "{}{}",
+                    patch["base"].as_str().unwrap_or_default(),
+                    patch["append"].as_str().unwrap_or_default()
+                );
+                write.arguments = json!({ "path": write.arguments["path"], "content": whole });
+            }
+            Ok(proposal)
+        }
+    }
+
+    fn patched_write(append: &str) -> (&'static str, String) {
+        (
+            "user_commit",
+            json!({"path": "a.md", "patch": {"base": "# Title\n", "append": append}}).to_string(),
+        )
+    }
+
+    fn signed_off_context() -> AgentContext {
+        let check = WriteCheck {
+            kind: WriteCheckKind::Grep,
+            pattern: "^Signed: yes$".into(),
+            argument: Some("content".into()),
+            case_insensitive: false,
+            absent: false,
+        };
+        let mut ctx = context(
+            vec![commit_tool(true, Some(check))],
+            Arc::new(DispatchCounter::default()),
+        );
+        ctx.submission_validator = Some(Arc::new(PatchAssembler));
+        ctx
+    }
+
+    #[tokio::test]
+    async fn a_patched_write_is_checked_on_its_assembled_whole() {
+        let model = ScriptedCalls::new(vec![patched_write("Signed: yes\n"), submit()]);
+        let proposal = agent(&model, Default::default())
+            .propose(&signed_off_context())
+            .await
+            .expect("the assembled whole passes");
+
+        assert_eq!(model.requests().len(), 2, "no correction was asked for");
+        assert!(
+            proposal.writes[0].arguments.get("patch").is_some(),
+            "the proposal keeps the write as it was called"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_patched_write_whose_whole_fails_is_refused() {
+        let model = ScriptedCalls::new(vec![patched_write("unsigned\n"), submit()]);
+        let config = WriteContractConfig {
+            retries: 0,
+            ..Default::default()
+        };
+        let err = agent(&model, config)
+            .propose(&signed_off_context())
+            .await
+            .expect_err("the assembled whole fails its check");
+        assert!(
+            err.downcast_ref::<WriteContractExhausted>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn the_retry_reason_is_named_on_the_wire() {
+        assert_eq!(
+            serde_json::to_value(crate::telemetry::RetryReason::WriteContract).unwrap(),
+            Value::String("write_contract".into())
+        );
+        assert_eq!(
+            serde_json::to_value(crate::telemetry::TaskFailureClass::WriteContract).unwrap(),
+            Value::String("write_contract".into())
         );
     }
 }
