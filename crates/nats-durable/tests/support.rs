@@ -35,13 +35,18 @@ pub fn database_url() -> Option<String> {
     }
 }
 
-/// A name unique to this run, so parallel tests never share a bucket or stream.
+/// A name unique to each call, so parallel tests never share a bucket, stream or schema. The
+/// process id and a process-wide counter make it unique within a run and across runs at once;
+/// the seconds only keep a leftover from an earlier run apart and readable. The clock alone
+/// collides: it resolves to microseconds on macOS.
 pub fn unique(tag: &str) -> String {
-    let nanos = std::time::SystemTime::now()
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_nanos();
-    format!("t_{tag}_{nanos}")
+        .as_secs();
+    format!("t_{tag}_{secs}_{}_{n}", std::process::id())
 }
 
 pub async fn drop_bucket(js: &jetstream::Context, bucket: &str) {

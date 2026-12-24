@@ -95,7 +95,14 @@ jobs:
           else
             TAG_PATTERN="${CRATE}-v[0-9]*"
           fi
-          PREV_TAG=$(git tag --list --sort=-version:refname "$TAG_PATTERN" | head -1)
+          PREV_TAG=$(git tag --merged HEAD --list --sort=-version:refname "$TAG_PATTERN" \
+            | grep -E 'v[0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)\.[0-9]+)?$' | head -1 || true)
+          # Mirrors release-prepare.yml: commits above a changelog-base/* tag
+          # replace the history below it.
+          CHANGELOG_BASE=$(git tag --merged HEAD --list 'changelog-base/*' --sort=-creatordate | head -1 || true)
+          if [ -n "$CHANGELOG_BASE" ] && { [ -z "$PREV_TAG" ] || git merge-base --is-ancestor "$PREV_TAG" "$CHANGELOG_BASE"; }; then
+            PREV_TAG="$CHANGELOG_BASE"
+          fi
 
           # `%B` captures full commit message so `BREAKING CHANGE:`
           # footers in the body trigger the major-bump path. `%s`
@@ -171,9 +178,14 @@ jobs:
           # tags so a long RC cycle doesn't truncate the preview. Mirrors
           # release-prepare.yml. Falls back to full history before the first
           # stable tag exists.
-          LAST_STABLE=$(git tag --list --sort=-version:refname \
-            | grep -E '^([a-z0-9_-]+-)?v?[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          if [ "$CRATE" = "all" ]; then STABLE_PATTERN='v[0-9]*'; else STABLE_PATTERN="${CRATE}-v[0-9]*"; fi
+          LAST_STABLE=$(git tag --merged HEAD --list --sort=-version:refname "$STABLE_PATTERN" \
+            | grep -E 'v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
           if [ -n "$LAST_STABLE" ]; then RANGE="${LAST_STABLE}..HEAD"; else RANGE="HEAD"; fi
+          CHANGELOG_BASE=$(git tag --merged HEAD --list 'changelog-base/*' --sort=-creatordate | head -1 || true)
+          if [ -n "$CHANGELOG_BASE" ] && { [ -z "$LAST_STABLE" ] || git merge-base --is-ancestor "$LAST_STABLE" "$CHANGELOG_BASE"; }; then
+            RANGE="${CHANGELOG_BASE}..HEAD"
+          fi
           {
             echo ""
             echo "### Changelog dry-run (${TAG}, range ${RANGE})"

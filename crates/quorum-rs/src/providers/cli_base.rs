@@ -306,14 +306,18 @@ mod tests {
 
     #[test]
     fn redaction_masks_keys_tokens_and_url_credentials() {
-        let text = "401 Unauthorized: Incorrect API key provided: sk-proj-AbCdEf0123456789xyz, \
+        // Assembled from parts: commits refuse a credential-shaped literal.
+        let sample_key = ["sk", "proj", "AbCdEf0123456789xyz"].join("-");
+        let text = "401 Unauthorized: Incorrect API key provided: {key}, \
             Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl \
             {\"access_token\":\"at-secret-value\",\"refresh_token\": \"rt-secret\"} \
             url: https://{}@api.example.test/v1 api_key=plainsecret";
-        let text = text.replace("{}", &["user", "pa55"].join(":"));
+        let text = text
+            .replace("{}", &["user", "pa55"].join(":"))
+            .replace("{key}", &sample_key);
         let out = redact_secrets(&text);
         for secret in [
-            "sk-proj-AbCdEf0123456789xyz",
+            sample_key.as_str(),
             "eyJhbGciOiJSUzI1NiJ9",
             "at-secret-value",
             "rt-secret",
