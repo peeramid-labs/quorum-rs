@@ -1077,52 +1077,29 @@ impl ProposerEvaluatorAgent {
             )));
         }
 
-        // Automatically inject Context Tools if store is available.
-        //
-        // Only the ones that have something to read. Offering a history reader in
-        // the first round advertises a capability with no data behind it: the
-        // model spends a turn calling it, gets nothing, and the tool definitions
-        // cost prompt tokens in every request of that round.
+        // The deliberation readers, whenever a store is attached: in every round
+        // and phase, so every request of a job carries the same tool block and a
+        // provider's prefix cache can serve it. A reader with nothing to read yet
+        // answers so in a line. Each is built with the current round and
+        // candidates; that is what it reads, and its schema is the same.
         if let Some(store) = &context.store {
-            // `read_proposal` serves the current round's anonymized candidates
-            // during evaluation, and prior rounds' proposals from history — so it
-            // is useful whenever either exists.
-            let has_history = context.round_number > 1;
-            if has_history || !context.candidates.is_empty() {
-                let read_tool = ReadProposalTool::new(store.clone(), context.round_number)
-                    .with_candidates(context.candidates.clone());
-                all_tools.push(Box::new(read_tool));
-            }
-
-            // Critiques and one's own earlier proposal only exist once a round has
-            // been through evaluation.
-            if has_history {
-                let critiques_tool = ReadCritiquesTool::new(store.clone(), context.round_number);
-                all_tools.push(Box::new(critiques_tool));
-
-                let own_tool = ReadOwnProposalTool::new(
-                    store.clone(),
-                    context.round_number,
-                    self.config.name.clone(),
-                );
-                all_tools.push(Box::new(own_tool));
-            }
-
-            // Search spans the whole deliberation including the current round, so
-            // it is offered as soon as there is anything to search.
-            if has_history || !context.candidates.is_empty() {
-                let search_tool = SearchDeliberationTool::new(store.clone(), context.round_number)
-                    .with_candidates(context.candidates.clone());
-                all_tools.push(Box::new(search_tool));
-            }
-
-            debug!(
-                agent = %self.config.name,
-                round = context.round_number,
-                candidates = context.candidates.len(),
-                tools = all_tools.len(),
-                "Injected the NSED protocol tools that have data to serve."
-            );
+            all_tools.push(Box::new(
+                ReadProposalTool::new(store.clone(), context.round_number)
+                    .with_candidates(context.candidates.clone()),
+            ));
+            all_tools.push(Box::new(ReadCritiquesTool::new(
+                store.clone(),
+                context.round_number,
+            )));
+            all_tools.push(Box::new(ReadOwnProposalTool::new(
+                store.clone(),
+                context.round_number,
+                self.config.name.clone(),
+            )));
+            all_tools.push(Box::new(
+                SearchDeliberationTool::new(store.clone(), context.round_number)
+                    .with_candidates(context.candidates.clone()),
+            ));
         }
 
         // Inject user-defined tools if handler is available
@@ -1332,32 +1309,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             )
         );
 
-        // A `before_prompt` middleware may constrain the submission to its own
-        // JSON schema (structured output); otherwise the default thought/solution.
         let forced_schema = context.forced_proposal_schema.clone();
-        let submit_tool_schema = ChatCompletionTool {
-            r#type: ChatCompletionToolType::Function,
-            function: FunctionObject {
-                name: "submit_proposal".to_string(),
-                description: Some("Submit the final proposal.".to_string()),
-                parameters: Some(forced_schema.clone().unwrap_or_else(|| {
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "thought_process": { "type": "string" },
-                            "solution_content": { "type": "string" }
-                        },
-                        "required": ["thought_process", "solution_content"],
-                        "additionalProperties": false
-                    })
-                })),
-                // Strict only for the built-in simple schema; a middleware-declared
-                // schema may use unions/optionals that OpenAI strict mode rejects —
-                // the forced tool call + lenient parse carry it instead.
-                strict: Some(forced_schema.is_none()),
-            },
-        };
-
         let all_tools = self.aggregate_tools(context);
 
         let (response, agent_response): (StructuredProposalResponse, AgentResponse) =
@@ -1369,7 +1321,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 prompt,
                 None,
                 &all_tools,
-                submit_tool_schema,
+                &submission_tools(context),
                 "submit_proposal",
                 self.output_guard.as_deref(),
             )
@@ -1453,36 +1405,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
         info!("🕵️ Agent is starting the batch proposal evaluation process.");
 
-        let eval_item_properties = eval_item_properties_schema();
-
-        let batch_evaluation_tool = ChatCompletionTool {
-            r#type: ChatCompletionToolType::Function,
-            function: FunctionObject {
-                name: "submit_batch_evaluation".to_string(),
-                description: Some(
-                    "Submit batch evaluations with structured claim-level analysis.".to_string(),
-                ),
-                parameters: Some(json!({
-                    "type": "object",
-                    "properties": {
-                        "evaluations": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": eval_item_properties,
-                                "required": ["agent_id", "endorsement_weight", "justification", "is_final_solution",
-                                             "stance", "claim_assessments", "disagreements", "category_scores"],
-                                "additionalProperties": false
-                            }
-                        }
-                    },
-                    "required": ["evaluations"],
-                    "additionalProperties": false
-                })),
-                strict: Some(true),
-            },
-        };
-
         let prompt = self.prompt_set.get_batch_evaluator_prompt(
             &context.task_description,
             &context.candidates,
@@ -1534,7 +1456,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     prompt.clone(),
                     requote_history.take(),
                     &all_tools,
-                    batch_evaluation_tool.clone(),
+                    &submission_tools(context),
                     "submit_batch_evaluation",
                     self.output_guard.as_deref(),
                 )
@@ -1701,6 +1623,75 @@ impl NsedAgent for ProposerEvaluatorAgent {
     fn name(&self) -> String {
         self.config.name.clone()
     }
+}
+
+/// The tool a seat submits its proposal with: the job's own schema when a
+/// `before_prompt` middleware declared one (structured output), else thought
+/// process and solution.
+fn submit_proposal_tool(forced_schema: Option<&serde_json::Value>) -> ChatCompletionTool {
+    ChatCompletionTool {
+        r#type: ChatCompletionToolType::Function,
+        function: FunctionObject {
+            name: "submit_proposal".to_string(),
+            description: Some("Submit the final proposal.".to_string()),
+            parameters: Some(forced_schema.cloned().unwrap_or_else(|| {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "thought_process": { "type": "string" },
+                        "solution_content": { "type": "string" }
+                    },
+                    "required": ["thought_process", "solution_content"],
+                    "additionalProperties": false
+                })
+            })),
+            strict: Some(forced_schema.is_none()),
+        },
+    }
+}
+
+/// The tool a seat submits its evaluations of the candidates with.
+fn submit_batch_evaluation_tool() -> ChatCompletionTool {
+    ChatCompletionTool {
+        r#type: ChatCompletionToolType::Function,
+        function: FunctionObject {
+            name: "submit_batch_evaluation".to_string(),
+            description: Some(
+                "Submit batch evaluations with structured claim-level analysis.".to_string(),
+            ),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "evaluations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": eval_item_properties_schema(),
+                            "required": ["agent_id", "endorsement_weight", "justification", "is_final_solution",
+                                         "stance", "claim_assessments", "disagreements", "category_scores"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["evaluations"],
+                "additionalProperties": false
+            })),
+            strict: Some(true),
+        },
+    }
+}
+
+/// The names of the submission tools, in the order a request declares them.
+const SUBMISSION_TOOLS: [&str; 2] = ["submit_proposal", "submit_batch_evaluation"];
+
+/// Both submission tools, declared in every phase so the tool block of a
+/// seat's requests is the same in every phase of a job. The phase's turn
+/// names the one it accepts.
+fn submission_tools(context: &AgentContext) -> Vec<ChatCompletionTool> {
+    vec![
+        submit_proposal_tool(context.forced_proposal_schema.as_ref()),
+        submit_batch_evaluation_tool(),
+    ]
 }
 
 /// The re-quote instruction fed back to the model, naming the exact cites that
@@ -1939,7 +1930,7 @@ async fn generate_structured_output<T>(
     // A conversation to continue instead of starting from `initial_prompt`.
     initial_history: Option<Vec<ChatCompletionRequestMessage>>,
     tools: &[Box<dyn Tool>],
-    terminal_tool_schema: ChatCompletionTool,
+    submission_tool_schemas: &[ChatCompletionTool],
     terminal_tool_name: &str,
     output_guard: Option<&dyn crate::agents::OutputLeakDetector>,
 ) -> Result<(T, AgentResponse)>
@@ -1979,7 +1970,7 @@ where
             current_prompt.clone(),
             current_history.clone(),
             tools,
-            vec![terminal_tool_schema.clone()],
+            submission_tool_schemas.to_vec(),
             Some(terminal_tool_name),
             attempts as u32,
             &mut running_tool_output_bytes,
@@ -4130,6 +4121,17 @@ async fn react_loop(
                             format!("compact_history failed: {e}")
                         }
                     }
+                } else if SUBMISSION_TOOLS.contains(&tool_name.as_str())
+                    && active_tool_names.contains(tool_name.as_str())
+                {
+                    // The other phase's submission tool: declared in every
+                    // request, accepted only in its own phase.
+                    tool_success = false;
+                    format!(
+                        "Error: `{tool_name}` is not accepted in this phase. Submit your \
+                         result with `{}`.",
+                        terminal_tool_name.unwrap_or("the terminal tool")
+                    )
                 } else if refused_by_active_set(
                     &active_tool_names,
                     &agent_config.provider_executed_tools,
@@ -8219,6 +8221,30 @@ mod tests {
     }
 
     fn tool_names_for_config(config: AgentConfig, round: u32, candidates: usize) -> Vec<String> {
+        let mut names: Vec<String> = tools_for_config(config, round, candidates)
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn tools_for(round: u32, candidates: usize) -> Vec<Box<dyn crate::tools::Tool>> {
+        tools_for_config(
+            AgentConfig {
+                name: "ALPHA".to_string(),
+                ..Default::default()
+            },
+            round,
+            candidates,
+        )
+    }
+
+    fn tools_for_config(
+        config: AgentConfig,
+        round: u32,
+        candidates: usize,
+    ) -> Vec<Box<dyn crate::tools::Tool>> {
         let agent = super::ProposerEvaluatorAgent::new(
             config,
             Box::new(CannedSummaryModel {
@@ -8239,13 +8265,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mut names: Vec<String> = agent
-            .aggregate_tools(&context)
-            .iter()
-            .map(|t| t.name())
-            .collect();
-        names.sort();
-        names
+        agent.aggregate_tools(&context)
     }
 
     #[test]
@@ -8341,43 +8361,34 @@ mod tests {
         );
     }
 
+    /// The tool block of every request a seat makes in a job is the same, so
+    /// a provider's prefix cache can serve it: the first round's proposal
+    /// declares the readers a later round's evaluation does.
     #[test]
-    fn the_first_round_is_not_offered_history_readers() {
-        // Round 1 proposing: nothing has been proposed or critiqued yet. Offering
-        // a reader here advertises data that does not exist — the model spends a
-        // turn discovering that, and every request of the round pays for the tool
-        // definitions.
-        let names = tool_names_for(1, 0);
-        for absent in ["read_proposal", "read_critiques", "read_own_proposal"] {
+    fn every_round_and_phase_is_offered_the_same_tools() {
+        let block = |round: u32, candidates: usize| -> (Vec<String>, String) {
+            let tools = tools_for(round, candidates);
+            let schemas: Vec<_> = tools.iter().map(|t| t.schema()).collect();
+            (
+                tools.iter().map(|t| t.name()).collect(),
+                serde_json::to_string(&schemas).expect("schemas serialise"),
+            )
+        };
+        let first_proposal = block(1, 0);
+        for name in [
+            "read_proposal",
+            "read_critiques",
+            "read_own_proposal",
+            "search_deliberation",
+        ] {
             assert!(
-                !names.contains(&absent.to_string()),
-                "{absent} should not be offered in round 1 with no candidates: {names:?}"
+                first_proposal.0.iter().any(|n| n == name),
+                "{name} is offered from the first request: {:?}",
+                first_proposal.0
             );
         }
-    }
-
-    #[test]
-    fn the_first_round_evaluation_can_still_read_its_candidates() {
-        // Same round, but candidates are in hand: `read_proposal` serves those, so
-        // withholding it would remove the evaluator's only way to read past the
-        // truncation of an inlined candidate.
-        let names = tool_names_for(1, 2);
-        assert!(names.contains(&"read_proposal".to_string()), "{names:?}");
-        assert!(
-            !names.contains(&"read_critiques".to_string()),
-            "no critiques exist in the first round: {names:?}"
-        );
-    }
-
-    #[test]
-    fn later_rounds_are_offered_the_full_set() {
-        let names = tool_names_for(2, 0);
-        for present in ["read_proposal", "read_critiques", "read_own_proposal"] {
-            assert!(
-                names.contains(&present.to_string()),
-                "{present} missing once history exists: {names:?}"
-            );
-        }
+        assert_eq!(first_proposal, block(1, 2), "first round, evaluating");
+        assert_eq!(first_proposal, block(3, 2), "a later round");
     }
 
     /// An event store over a throwaway JetStream, or `None` when NATS is absent.

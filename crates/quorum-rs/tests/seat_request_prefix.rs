@@ -307,16 +307,13 @@ fn system_message(body: &Value) -> Option<String> {
         .map(|m| m["content"].to_string())
 }
 
-#[tokio::test]
-async fn native_tool_requests_repeat_the_system_message() {
-    let sent = run_job(Path::NativeTools).await;
-    report(Path::NativeTools, &sent);
+fn assert_system_message_repeats(sent: &[Sent]) {
     assert!(
         sent.len() > 2 * CYCLES as usize,
         "every phase reached the model"
     );
     let first = system_message(&sent[0].body).expect("a system message");
-    for request in &sent {
+    for request in sent {
         assert_eq!(
             system_message(&request.body).as_deref(),
             Some(first.as_str()),
@@ -329,22 +326,89 @@ async fn native_tool_requests_repeat_the_system_message() {
 }
 
 #[tokio::test]
+async fn native_tool_requests_repeat_the_system_message() {
+    let sent = run_job(Path::NativeTools).await;
+    report(Path::NativeTools, &sent);
+    assert_system_message_repeats(&sent);
+}
+
+#[tokio::test]
 async fn merged_system_prompt_requests_are_measured() {
     let sent = run_job(Path::MergedSystemPrompt).await;
     report(Path::MergedSystemPrompt, &sent);
     assert!(sent.iter().all(|r| system_message(&r.body).is_none()));
 }
 
+/// A seat that calls tools as text has the tool list in its system message,
+/// so the same tools in every request keep that message the same.
 #[tokio::test]
-async fn text_tool_requests_are_measured() {
+async fn text_tool_requests_repeat_the_system_message() {
     let sent = run_job(Path::TextTools).await;
     report(Path::TextTools, &sent);
     assert!(sent.iter().all(|r| serialised(&r.body, "tools").is_empty()));
+    assert_system_message_repeats(&sent);
 }
 
 #[tokio::test]
-async fn nous_tool_requests_are_measured() {
+async fn nous_tool_requests_repeat_the_system_message() {
     let sent = run_job(Path::NousTools).await;
     report(Path::NousTools, &sent);
     assert!(sent.iter().all(|r| serialised(&r.body, "tools").is_empty()));
+    assert_system_message_repeats(&sent);
+}
+
+#[tokio::test]
+async fn a_seat_s_proposal_and_evaluation_requests_carry_the_same_system_message_and_tool_block() {
+    let sent = run_job(Path::NativeTools).await;
+    let proposal = sent
+        .iter()
+        .find(|r| r.phase == "propose")
+        .expect("a proposal request");
+    for evaluation in sent.iter().filter(|r| r.phase == "evaluate") {
+        assert_eq!(
+            system_message(&evaluation.body),
+            system_message(&proposal.body),
+            "cycle {} step {}",
+            evaluation.cycle,
+            evaluation.step
+        );
+        assert_eq!(
+            serialised(&evaluation.body, "tools"),
+            serialised(&proposal.body, "tools"),
+            "cycle {} step {}",
+            evaluation.cycle,
+            evaluation.step
+        );
+    }
+}
+
+/// Every request of a job declares the same tools: the readers from the
+/// first round on and both submission tools in every phase.
+#[tokio::test]
+async fn tool_definitions_are_identical_in_every_request_of_a_job() {
+    let sent = run_job(Path::NativeTools).await;
+    let first = serialised(&sent[0].body, "tools");
+    for name in [
+        "submit_proposal",
+        "submit_batch_evaluation",
+        "read_proposal",
+        "read_critiques",
+        "read_own_proposal",
+        "search_deliberation",
+    ] {
+        assert!(
+            first.contains(&format!("\"name\":\"{name}\"")),
+            "{name} is declared in the first request"
+        );
+    }
+    for request in &sent {
+        assert_eq!(
+            serialised(&request.body, "tools"),
+            first,
+            "cycle {} {} step {}",
+            request.cycle,
+            request.phase,
+            request.step
+        );
+    }
 }
