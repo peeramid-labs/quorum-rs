@@ -8,6 +8,7 @@ pub mod mcp_agent;
 pub mod mcp_tools;
 pub mod nsed_agent;
 pub mod output_guard;
+pub mod seat_conversation;
 pub mod session_store;
 pub mod user_tools;
 

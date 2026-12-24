@@ -2,6 +2,7 @@
 use crate::agents::ChatCapable;
 use crate::agents::DeliberationPhase;
 use crate::agents::normalize_score;
+use crate::agents::seat_conversation::SeatConversation;
 use crate::agents::{
     AgentConfig, AgentContext, CategoryScores, ClaimAssessment, DisagreementPoint, Evaluation,
     NsedAgent, Proposal, Stance, TokenUsage,
@@ -1000,6 +1001,7 @@ pub struct ProposerEvaluatorAgent {
     /// `None` disables guarding; attach any `OutputLeakDetector` impl
     /// via [`ProposerEvaluatorAgent::with_output_guard`].
     output_guard: Option<std::sync::Arc<dyn crate::agents::OutputLeakDetector>>,
+    conversations: super::seat_conversation::SeatConversations,
 }
 
 impl ProposerEvaluatorAgent {
@@ -1171,6 +1173,7 @@ impl ProposerEvaluatorAgent {
             extra_context_tools: context_tools,
             sandbox_tools,
             output_guard: None,
+            conversations: Default::default(),
         }
     }
 
@@ -1187,6 +1190,79 @@ impl ProposerEvaluatorAgent {
     ) -> Self {
         self.output_guard = Some(detector);
         self
+    }
+
+    /// The conversation this seat holds for the job of `context`, when its
+    /// requests are append-only and the job has an id.
+    fn held_conversation(&self, context: &AgentContext) -> Option<SeatConversation> {
+        let job = self.conversation_job(context)?;
+        self.conversations.get(job, &self.config.name)
+    }
+
+    fn conversation_job<'a>(&self, context: &'a AgentContext) -> Option<&'a str> {
+        self.config
+            .conversation
+            .append_only_requests
+            .then_some(context.session_id.as_deref())
+            .flatten()
+            .filter(|job| !job.is_empty())
+    }
+
+    /// Keeps what a phase ended with as the job's conversation.
+    fn keep_conversation(
+        &self,
+        context: &AgentContext,
+        mut conversation: SeatConversation,
+        response: &AgentResponse,
+        tool_block: String,
+    ) {
+        let Some(job) = self.conversation_job(context) else {
+            return;
+        };
+        conversation.record(
+            response.history.clone(),
+            tool_block,
+            response.final_scratchpad.clone().unwrap_or_default(),
+        );
+        self.conversations.keep(
+            job,
+            &self.config.name,
+            conversation,
+            self.config.conversation.retained_conversations,
+        );
+    }
+
+    /// The turn a later phase adds to a held conversation: the phase's
+    /// prompt, the stored scratchpad when it differs from what the
+    /// conversation shows, then the turn footer.
+    async fn continued_turn(
+        &self,
+        context: &AgentContext,
+        held: &SeatConversation,
+        prompt: &str,
+    ) -> String {
+        let stored = match &context.store {
+            Some(store) => store
+                .get(&self.config.name)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let scratchpad = if stored == held.shown_scratchpad {
+            String::new()
+        } else {
+            scratchpad_block(&stored)
+        };
+        format!(
+            "{prompt}{scratchpad}{}",
+            self.prompt_set.get_turn_footer(
+                context.round_number as usize,
+                context.total_rounds as usize,
+                context.phase,
+            )
+        )
     }
 
     /// A phase's prompt as the seat sends it: the date the task was issued,
@@ -1275,10 +1351,27 @@ impl NsedAgent for ProposerEvaluatorAgent {
             &context.user_injections,
             context.structured_feedback.as_ref(),
         );
-        let prompt = self.framed_turn(context, &prompt);
+        let held = self.held_conversation(context);
+        let (prompt, history) = match &held {
+            Some(conversation) => {
+                let delta = self.prompt_set.get_proposer_delta_prompt(
+                    &context.task_description,
+                    context.previous_round_matrix.clone(),
+                    context.previous_own_proposal.as_ref(),
+                    context.previous_own_score,
+                    context.previous_critiques.clone(),
+                    &context.user_injections,
+                    context.structured_feedback.as_ref(),
+                );
+                let turn = self.continued_turn(context, conversation, &delta).await;
+                (String::new(), Some(conversation.next_request(&turn)))
+            }
+            None => (self.framed_turn(context, &prompt), None),
+        };
 
         let forced_schema = context.forced_proposal_schema.clone();
         let all_tools = self.aggregate_tools(context);
+        let submission = submission_tools(context);
 
         let (response, agent_response): (StructuredProposalResponse, AgentResponse) =
             generate_structured_output(
@@ -1287,13 +1380,19 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 &*self.prompt_set,
                 context,
                 prompt,
-                None,
+                history,
                 &all_tools,
-                &submission_tools(context),
+                &submission,
                 "submit_proposal",
                 self.output_guard.as_deref(),
             )
             .await?;
+        self.keep_conversation(
+            context,
+            held.unwrap_or_default(),
+            &agent_response,
+            tool_block_of(&all_tools, &submission),
+        );
 
         info!("🧠 Agent Reasoning: {}", response.thought_process);
 
@@ -1308,7 +1407,14 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     }
                 }
             }
-
+        }
+        // The proposal stays in an append-only conversation as the seat's
+        // own submission; elsewhere it is noted in the scratchpad.
+        if let Some(store) = context
+            .store
+            .as_ref()
+            .filter(|_| !self.config.conversation.append_only_requests)
+        {
             let max_len = self.config.scratchpad_limit as usize;
             let mut note = format!(
                 "Round {} Proposal:\nThought Process: {}\nContent: {}\n",
@@ -1379,9 +1485,33 @@ impl NsedAgent for ProposerEvaluatorAgent {
             context.round_number as usize,
             &context.user_injections,
         );
-        let prompt = self.framed_turn(context, &prompt);
+        let held = self.held_conversation(context);
+        let (prompt, mut requote_history) = match &held {
+            Some(conversation) => {
+                let body = if conversation.has_evaluated {
+                    self.prompt_set.get_evaluator_delta_prompt(
+                        &context.task_description,
+                        &context.candidates,
+                        None,
+                        context.round_number as usize,
+                        &context.user_injections,
+                    )
+                } else {
+                    self.prompt_set.get_first_evaluator_turn(
+                        &context.task_description,
+                        &context.candidates,
+                        context.round_number as usize,
+                        &context.user_injections,
+                    )
+                };
+                let turn = self.continued_turn(context, conversation, &body).await;
+                (String::new(), Some(conversation.next_request(&turn)))
+            }
+            None => (self.framed_turn(context, &prompt), None),
+        };
 
         let all_tools = self.aggregate_tools(context);
+        let submission = submission_tools(context);
 
         // Generate, then ground the batch's claim citations. An unresolvable
         // cite goes back to the model as an error it can act on — the same
@@ -1394,7 +1524,6 @@ impl NsedAgent for ProposerEvaluatorAgent {
         // genuinely malformed batch needs to recover, turning a cosmetic fault
         // into a lost evaluation.
         let mut cite_attempts: u32 = 0;
-        let mut requote_history: Option<Vec<ChatCompletionRequestMessage>> = None;
         // Retries re-run generation, so tokens must accumulate across attempts
         // or the discarded attempts bill as free.
         let mut requote_input_tokens: u32 = 0;
@@ -1414,7 +1543,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     prompt.clone(),
                     requote_history.take(),
                     &all_tools,
-                    &submission_tools(context),
+                    &submission,
                     "submit_batch_evaluation",
                     self.output_guard.as_deref(),
                 )
@@ -1458,6 +1587,16 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 requote_feedback(&unresolved),
             ));
         };
+
+        self.keep_conversation(
+            context,
+            SeatConversation {
+                has_evaluated: true,
+                ..held.unwrap_or_default()
+            },
+            &agent_response,
+            tool_block_of(&all_tools, &submission),
+        );
 
         // Token usage for this entire evaluation batch (one LLM call produces all evals)
         let batch_provider_usage = {
@@ -1641,6 +1780,22 @@ fn submit_batch_evaluation_tool() -> ChatCompletionTool {
 
 /// The names of the submission tools, in the order a request declares them.
 const SUBMISSION_TOOLS: [&str; 2] = ["submit_proposal", "submit_batch_evaluation"];
+
+/// Whether `name` is one of the submission tools.
+pub(crate) fn is_submission_tool(name: &str) -> bool {
+    SUBMISSION_TOOLS.contains(&name)
+}
+
+/// The tool block a phase declares, serialised: what a changed tool set is
+/// told by.
+fn tool_block_of(tools: &[Box<dyn Tool>], submission: &[ChatCompletionTool]) -> String {
+    let schemas: Vec<ChatCompletionTool> = tools
+        .iter()
+        .map(|t| t.schema())
+        .chain(submission.iter().cloned())
+        .collect();
+    serde_json::to_string(&schemas).unwrap_or_default()
+}
 
 /// Both submission tools, declared in every phase so the tool block of a
 /// seat's requests is the same in every phase of a job. The phase's turn

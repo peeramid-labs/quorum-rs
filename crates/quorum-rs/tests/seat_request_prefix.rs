@@ -208,8 +208,11 @@ fn evaluate_context(cycle: u32, store: &Arc<common::JobStore>, own: &Proposal) -
 
 /// Drives one seat through the whole job and returns every request it sent.
 async fn run_job(path: Path) -> Vec<Sent> {
+    run_job_with(path.config(), path).await
+}
+
+async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
     let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
-    let config = path.config();
     let seat = ProposerEvaluatorAgent::new(
         config.clone(),
         Box::new(OpenAICompatibleModel::new(
@@ -389,12 +392,14 @@ async fn tool_definitions_are_identical_in_every_request_of_a_job() {
     }
 }
 
-/// The first user turn of each phase opens with the date and the task and
-/// closes with the round and phase, so the proposals of every cycle share
-/// their start up to the end of the task.
+/// A seat that starts each phase afresh opens the first user turn with the
+/// date and the task and closes it with the round and phase, so the
+/// proposals of every cycle share their start up to the end of the task.
 #[tokio::test]
-async fn every_proposal_turn_opens_with_the_same_task() {
-    let sent = run_job(Path::NativeTools).await;
+async fn every_fresh_proposal_turn_opens_with_the_same_task() {
+    let mut config = Path::NativeTools.config();
+    config.conversation.append_only_requests = false;
+    let sent = run_job_with(config, Path::NativeTools).await;
     let first_turn = |request: &Sent| -> String {
         messages(&request.body)
             .iter()
@@ -536,4 +541,46 @@ async fn the_last_steps_keep_every_tool_and_accept_only_the_submission() {
         refused,
         "a non-submission call in the last steps is refused"
     );
+}
+
+/// Across the whole job, phases and cycles included, each request is the
+/// previous one plus new messages at its end.
+async fn assert_job_is_append_only(path: Path) -> Vec<Sent> {
+    let sent = run_job(path).await;
+    report(path, &sent);
+    for pair in sent.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+    sent
+}
+
+#[tokio::test]
+async fn native_tool_requests_extend_the_previous_request() {
+    assert_job_is_append_only(Path::NativeTools).await;
+}
+
+#[tokio::test]
+async fn merged_system_prompt_requests_extend_the_previous_request() {
+    assert_job_is_append_only(Path::MergedSystemPrompt).await;
+}
+
+/// Seats that call tools as text often run chat templates that require
+/// user and assistant turns to alternate.
+fn assert_turns_alternate(sent: &[Sent]) {
+    let last = messages(&sent.last().expect("requests").body);
+    for pair in last.windows(2) {
+        assert_ne!(pair[0]["role"], pair[1]["role"], "{pair:?}");
+    }
+}
+
+#[tokio::test]
+async fn text_tool_requests_extend_the_previous_request() {
+    let sent = assert_job_is_append_only(Path::TextTools).await;
+    assert_turns_alternate(&sent);
+}
+
+#[tokio::test]
+async fn nous_tool_requests_extend_the_previous_request() {
+    let sent = assert_job_is_append_only(Path::NousTools).await;
+    assert_turns_alternate(&sent);
 }

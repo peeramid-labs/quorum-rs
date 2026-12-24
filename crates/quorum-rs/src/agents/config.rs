@@ -105,6 +105,11 @@ where
 /// cached share of a seat's input tokens per job.
 pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = false;
 
+/// How many job conversations a seat holds before it drops the least recently
+/// used. Judged by how often a seat restarts a job's conversation from the
+/// full prompt.
+pub const DEFAULT_RETAINED_CONVERSATIONS: usize = 256;
+
 /// How a hosted seat builds the requests of one job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
@@ -115,12 +120,17 @@ pub struct SeatConversationConfig {
     /// steps, which accept only the submission tool. A provider's prefix cache
     /// then serves everything a request repeats.
     pub append_only_requests: bool,
+    /// How many job conversations the seat holds at once. A seat whose
+    /// conversation was dropped, or that runs in a new process, starts the
+    /// job's conversation again from the full prompt.
+    pub retained_conversations: usize,
 }
 
 impl Default for SeatConversationConfig {
     fn default() -> Self {
         Self {
             append_only_requests: DEFAULT_APPEND_ONLY_REQUESTS,
+            retained_conversations: DEFAULT_RETAINED_CONVERSATIONS,
         }
     }
 }
