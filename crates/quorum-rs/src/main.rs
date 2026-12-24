@@ -91,6 +91,29 @@ enum Commands {
         #[arg(long = "continue")]
         continue_thread: bool,
 
+        /// How the server picks the agents. `sphera` lets it pick them when
+        /// no `--policy` is given.
+        #[arg(long, value_name = "MODE")]
+        router_mode: Option<String>,
+
+        /// A capability pattern every agent must match (`lang:rust`,
+        /// `tool:*`). Repeat for more.
+        #[arg(long = "capability", value_name = "PATTERN")]
+        capabilities: Vec<String>,
+
+        /// A region the job may be processed in (`eu`). Repeat for more.
+        #[arg(long = "region", value_name = "REGION")]
+        regions: Vec<String>,
+
+        /// The predicted cost in USD above which the job waits for approval.
+        #[arg(long, value_name = "USD", value_parser = commands::run::parse_cost_ceiling)]
+        cost_ceiling: Option<f64>,
+
+        /// How the server weighs cost, accuracy and speed when it picks the
+        /// agents, as three weights: `1,0.5,0`.
+        #[arg(long, value_name = "COST,ACCURACY,SPEED", value_parser = commands::run::parse_priorities)]
+        priorities: Option<quorum_rs::cli::request::Priorities>,
+
         /// Launch an interactive TUI for live deliberation view.
         #[cfg(feature = "tui")]
         #[arg(long, conflicts_with = "files")]
@@ -428,6 +451,11 @@ async fn run_cli(cli: Cli) -> ExitCode {
             force_output,
             ref resume,
             continue_thread,
+            ref router_mode,
+            ref capabilities,
+            ref regions,
+            cost_ceiling,
+            priorities,
             #[cfg(feature = "tui")]
             tui,
         } => {
@@ -471,6 +499,16 @@ async fn run_cli(cli: Cli) -> ExitCode {
                 output_file.as_deref(),
                 force_output,
                 resume_mode,
+                &commands::run::JobOptions {
+                    router_mode: router_mode.clone(),
+                    requirements: quorum_rs::cli::request::Requirements {
+                        capabilities: capabilities.clone(),
+                        regions: regions.clone(),
+                        cost_ceiling,
+                        ..Default::default()
+                    },
+                    priorities,
+                },
             )
             .await
         }
@@ -715,5 +753,61 @@ mod version_tests {
     fn version_carries_pkg_and_git_fields() {
         assert!(QUORUM_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
         assert!(QUORUM_VERSION.contains('(') && QUORUM_VERSION.ends_with(')'));
+    }
+}
+
+#[cfg(test)]
+mod run_flag_tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn run_takes_the_job_options() {
+        let cli = Cli::try_parse_from([
+            "quorum",
+            "run",
+            "task",
+            "--router-mode",
+            "sphera",
+            "--capability",
+            "lang:rust",
+            "--region",
+            "eu",
+            "--region",
+            "us",
+            "--cost-ceiling",
+            "0.05",
+            "--priorities",
+            "1,0.5,0",
+        ])
+        .unwrap();
+        let Commands::Run {
+            router_mode,
+            capabilities,
+            regions,
+            cost_ceiling,
+            priorities,
+            ..
+        } = cli.command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(router_mode.as_deref(), Some("sphera"));
+        assert_eq!(capabilities, ["lang:rust"]);
+        assert_eq!(regions, ["eu", "us"]);
+        assert_eq!(cost_ceiling, Some(0.05));
+        assert_eq!(
+            priorities,
+            Some(quorum_rs::cli::request::Priorities {
+                cost: 1.0,
+                accuracy: 0.5,
+                speed: 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn run_refuses_a_ceiling_of_zero() {
+        assert!(Cli::try_parse_from(["quorum", "run", "task", "--cost-ceiling", "0"]).is_err());
     }
 }

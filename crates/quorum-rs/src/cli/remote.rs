@@ -267,9 +267,22 @@ pub enum RemoteError {
     ParseError(String),
 }
 
-#[derive(Debug, Deserialize)]
-struct SubmitResponse {
-    job_id: String,
+/// The answer to `POST /deliberation`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SubmitAnswer {
+    /// The job's id.
+    pub job_id: String,
+    /// `true` when the job waits for approval because its predicted cost is
+    /// above its cost ceiling; nothing runs until it is approved.
+    #[serde(default)]
+    pub awaiting_approval: bool,
+    /// The predicted cost in USD, sent with a job that waits for approval.
+    #[serde(default)]
+    pub predicted_cost: Option<f64>,
+    /// The ceiling in USD the predicted cost is above, sent with a job that
+    /// waits for approval.
+    #[serde(default)]
+    pub cost_ceiling: Option<f64>,
 }
 
 /// Response from `POST /deliberation/{job_id}/inject`.
@@ -621,6 +634,12 @@ impl RemoteOrchestrator {
 
     /// Submit a deliberation job. Returns the job ID on success.
     pub async fn submit(&self, req: &DeliberationRequest) -> Result<String, RemoteError> {
+        Ok(self.submit_job(req).await?.job_id)
+    }
+
+    /// Submit a deliberation job and return the server's whole answer,
+    /// including whether the job waits for approval.
+    pub async fn submit_job(&self, req: &DeliberationRequest) -> Result<SubmitAnswer, RemoteError> {
         let url = format!("{}/deliberation", self.base_url);
         let resp = self
             .client
@@ -640,11 +659,9 @@ impl RemoteOrchestrator {
             });
         }
 
-        let parsed: SubmitResponse = resp.json().await.map_err(|e| {
-            RemoteError::ParseError(format!("failed to parse submit response: {e}"))
-        })?;
-
-        Ok(parsed.job_id)
+        resp.json()
+            .await
+            .map_err(|e| RemoteError::ParseError(format!("failed to parse submit response: {e}")))
     }
 
     /// Inject a message into a running deliberation — `POST /deliberation/{job_id}/inject`.
@@ -919,11 +936,10 @@ impl RemoteOrchestrator {
     }
 
     /// List policies — `GET /policies` with optional tag filter.
-    #[cfg(feature = "tui")]
     pub async fn policies(
         &self,
         tag: Option<&str>,
-    ) -> Result<Vec<crate::cli::tui::event::PolicyInfo>, RemoteError> {
+    ) -> Result<Vec<crate::cli::job_events::PolicyInfo>, RemoteError> {
         let url = format!("{}/policies", self.base_url);
         let mut request = self
             .client
@@ -950,13 +966,12 @@ impl RemoteOrchestrator {
     }
 
     /// Open an SSE event stream for a job, returning parsed events via channel.
-    #[cfg(feature = "tui")]
     pub async fn open_sse_stream(
         &self,
         job_id: &str,
-    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::cli::tui::event::SseEvent>, RemoteError>
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<crate::cli::job_events::SseEvent>, RemoteError>
     {
-        use crate::cli::tui::event::{EvaluationEntry, ProposalScore, SseEvent};
+        use crate::cli::job_events::{EvaluationEntry, ProposalScore, SseEvent};
 
         let url = format!("{}/job/{}/stream", self.base_url, job_id);
 
@@ -1328,7 +1343,6 @@ impl RemoteOrchestrator {
 
 // ── SSE data structs for TUI (richer parsing) ─────────────────────────
 
-#[cfg(feature = "tui")]
 #[derive(Deserialize)]
 struct SseProposalData {
     round: u32,
@@ -1339,7 +1353,6 @@ struct SseProposalData {
     thought_process: String,
 }
 
-#[cfg(feature = "tui")]
 #[derive(Deserialize)]
 struct SseEvaluationData {
     round: u32,
@@ -1348,7 +1361,6 @@ struct SseEvaluationData {
     evaluations: Vec<SseEvalEntry>,
 }
 
-#[cfg(feature = "tui")]
 #[derive(Deserialize)]
 struct SseEvalEntry {
     target_id: String,
@@ -1357,7 +1369,6 @@ struct SseEvalEntry {
     justification: String,
 }
 
-#[cfg(feature = "tui")]
 #[derive(Deserialize)]
 struct SseRoundSummaryData {
     round: u32,
@@ -1557,10 +1568,74 @@ mod tests {
             effort: None,
             scope: None,
             timeout_seconds: None,
+            ..Default::default()
         };
 
         let job_id = client.submit(&req).await.unwrap();
         assert_eq!(job_id, "job-123");
+    }
+
+    #[tokio::test]
+    async fn submit_job_sends_the_requirements_and_reads_a_job_that_waits() {
+        use wiremock::matchers::body_partial_json;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .and(body_partial_json(serde_json::json!({
+                "router_mode": "sphera",
+                "requirements": {"regions": ["eu"], "cost_ceiling": 0.01},
+                "priorities": {"cost": 1.0, "accuracy": 0.5, "speed": 0.0}
+            })))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "job_id": "job-9",
+                "awaiting_approval": true,
+                "predicted_cost": 0.03,
+                "cost_ceiling": 0.01
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = RemoteOrchestrator::new(&server.uri(), "test-token").unwrap();
+        let req = DeliberationRequest {
+            room_id: "room".into(),
+            user_query: "test".into(),
+            deliberation_rounds: 3,
+            router_mode: Some("sphera".into()),
+            requirements: crate::cli::request::Requirements {
+                regions: vec!["eu".into()],
+                cost_ceiling: Some(0.01),
+                ..Default::default()
+            },
+            priorities: Some(crate::cli::request::Priorities {
+                cost: 1.0,
+                accuracy: 0.5,
+                speed: 0.0,
+            }),
+            ..Default::default()
+        };
+
+        let answer = client.submit_job(&req).await.unwrap();
+        assert_eq!(
+            answer,
+            SubmitAnswer {
+                job_id: "job-9".into(),
+                awaiting_approval: true,
+                predicted_cost: Some(0.03),
+                cost_ceiling: Some(0.01),
+            }
+        );
+    }
+
+    #[test]
+    fn a_plain_submit_answer_does_not_wait() {
+        let answer: SubmitAnswer = serde_json::from_value(
+            serde_json::json!({"job_id": "job-1", "cost": {"min_units": 1}}),
+        )
+        .unwrap();
+        assert!(!answer.awaiting_approval);
+        assert_eq!(answer.predicted_cost, None);
+        assert_eq!(answer.cost_ceiling, None);
     }
 
     #[tokio::test]
@@ -1587,6 +1662,7 @@ mod tests {
             effort: None,
             scope: None,
             timeout_seconds: None,
+            ..Default::default()
         };
 
         let err = client.submit(&req).await.unwrap_err();
@@ -1622,6 +1698,7 @@ mod tests {
             effort: None,
             scope: None,
             timeout_seconds: None,
+            ..Default::default()
         };
 
         let err = client.submit(&req).await.unwrap_err();
@@ -1657,6 +1734,7 @@ mod tests {
             effort: None,
             scope: None,
             timeout_seconds: None,
+            ..Default::default()
         };
 
         let err = client.submit(&req).await.unwrap_err();

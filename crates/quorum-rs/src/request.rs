@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::scheduling::PolicyConfig;
 
@@ -21,8 +21,65 @@ pub fn room_id_with_nonce(prefix: &str) -> String {
     format!("{prefix}_{:016x}", rand_u64())
 }
 
+/// What a job's agents and spending must meet, as `requirements` on
+/// `POST /deliberation`. An empty field restricts nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Requirements {
+    /// Policies, by id or name, the job may take its agents from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
+    /// Capability patterns every seat must match (`lang:rust`, `tool:*`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Regions the job may be processed in (`eu`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<String>,
+    /// Predicted cost in USD above which the job waits for approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_ceiling: Option<f64>,
+    /// Seats the job around the caller's own agents first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_first: bool,
+    /// Models a seat may run, any one of them, by model name or by the value
+    /// of an agent's `model:` tag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Agents, by id, every council for the job holds; the server fills the
+    /// other seats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+}
+
+impl Requirements {
+    /// Whether nothing is required.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// How much a caller weighs cost, accuracy and speed when the server picks
+/// the agents, as `priorities` on `POST /deliberation`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Priorities {
+    /// The weight on a low cost.
+    pub cost: f32,
+    /// The weight on an accurate answer.
+    pub accuracy: f32,
+    /// The weight on a fast answer.
+    pub speed: f32,
+}
+
+/// One turn of a conversation, as `messages` on `POST /deliberation` carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    /// `user`, `assistant` or `tool`.
+    pub role: String,
+    /// The turn's text.
+    pub content: String,
+}
+
 /// Deliberation request matching the orchestrator's POST /deliberation JSON contract.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct DeliberationRequest {
     pub room_id: String,
     /// Stable conversation key (the thread id) shared across a thread's turns —
@@ -62,6 +119,19 @@ pub struct DeliberationRequest {
     /// code, never by this client.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub variables: std::collections::BTreeMap<String, String>,
+    /// How the server picks the agents: `sphera` lets it pick them for a
+    /// request that names no policy or agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router_mode: Option<String>,
+    /// What the job's agents and spending must meet.
+    #[serde(skip_serializing_if = "Requirements::is_empty")]
+    pub requirements: Requirements,
+    /// How the server weighs cost, accuracy and speed when it picks the agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priorities: Option<Priorities>,
+    /// The conversation as structured turns, the newest user turn last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<ConversationTurn>>,
 }
 
 /// The `ask_user` HITL tool: an agent asks the operator a clarifying question,
@@ -122,6 +192,20 @@ pub fn build_request_raw_policy_id(policy_id: &str, task: &str) -> DeliberationR
         user_tools: Some(vec![ask_user_tool()]),
         new_turn: None,
         parent_job_id: None,
+        ..Default::default()
+    }
+}
+
+/// Build a `DeliberationRequest` that names no policy or agents: the server
+/// picks them as `router_mode` says.
+pub fn build_request_routed(router_mode: &str, task: &str) -> DeliberationRequest {
+    DeliberationRequest {
+        room_id: room_id_with_nonce("adhoc"),
+        user_query: task.to_string(),
+        deliberation_rounds: 3,
+        user_tools: Some(vec![ask_user_tool()]),
+        router_mode: Some(router_mode.to_string()),
+        ..Default::default()
     }
 }
 
@@ -181,6 +265,7 @@ pub fn build_request(
         new_turn: None,
         parent_job_id: None,
         variables: policy.defaults.variables.clone().unwrap_or_default(),
+        ..Default::default()
     })
 }
 
@@ -446,5 +531,115 @@ mod tests {
 
         let unset = build_request("room", &static_policy(), "task").expect("valid");
         assert!(unset.variables.is_empty());
+    }
+
+    fn request_without_new_fields() -> DeliberationRequest {
+        DeliberationRequest {
+            room_id: "room_1".into(),
+            conversation_id: Some("room".into()),
+            user_query: "task".into(),
+            deliberation_rounds: 3,
+            agent_names: Some(vec!["a".into(), "b".into()]),
+            effort: Some(0.5),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_without_requirements_serialises_as_before() {
+        let json = serde_json::to_string(&request_without_new_fields()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"room_id":"room_1","conversation_id":"room","user_query":"task","deliberation_rounds":3,"agent_names":["a","b"],"effort":0.5}"#
+        );
+    }
+
+    #[test]
+    fn requirements_priorities_router_mode_and_messages_serialise_as_the_api_documents() {
+        let req = DeliberationRequest {
+            router_mode: Some("sphera".into()),
+            requirements: Requirements {
+                policies: vec!["p".into()],
+                capabilities: vec!["lang:rust".into(), "tool:*".into()],
+                regions: vec!["eu".into()],
+                cost_ceiling: Some(0.5),
+                own_first: true,
+                models: vec!["deepseek_v4_flash_eu".into()],
+                agents: vec!["hosted--op_ann--peer-01".into()],
+            },
+            priorities: Some(Priorities {
+                cost: 1.0,
+                accuracy: 0.5,
+                speed: 0.0,
+            }),
+            messages: Some(vec![
+                ConversationTurn {
+                    role: "user".into(),
+                    content: "first".into(),
+                },
+                ConversationTurn {
+                    role: "assistant".into(),
+                    content: "answer".into(),
+                },
+            ]),
+            ..request_without_new_fields()
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["router_mode"], "sphera");
+        assert_eq!(
+            json["requirements"],
+            serde_json::json!({
+                "policies": ["p"],
+                "capabilities": ["lang:rust", "tool:*"],
+                "regions": ["eu"],
+                "cost_ceiling": 0.5,
+                "own_first": true,
+                "models": ["deepseek_v4_flash_eu"],
+                "agents": ["hosted--op_ann--peer-01"]
+            })
+        );
+        assert_eq!(
+            json["priorities"],
+            serde_json::json!({"cost": 1.0, "accuracy": 0.5, "speed": 0.0})
+        );
+        assert_eq!(
+            json["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer"}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_requirement_sends_only_its_own_fields() {
+        let req = DeliberationRequest {
+            requirements: Requirements {
+                regions: vec!["eu".into()],
+                ..Default::default()
+            },
+            ..request_without_new_fields()
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["requirements"], serde_json::json!({"regions": ["eu"]}));
+        assert!(Requirements::default().is_empty());
+        assert!(
+            !Requirements {
+                own_first: true,
+                ..Default::default()
+            }
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_routed_request_names_no_policy_or_agents() {
+        let req = build_request_routed("sphera", "task");
+        assert!(req.room_id.starts_with("adhoc_"), "{}", req.room_id);
+        assert_eq!(req.router_mode.as_deref(), Some("sphera"));
+        assert!(req.policy_id.is_none());
+        assert!(req.agent_names.is_none());
+        assert_eq!(req.user_query, "task");
+        assert!(req.user_tools.is_some_and(|t| t[0].name == "ask_user"));
     }
 }

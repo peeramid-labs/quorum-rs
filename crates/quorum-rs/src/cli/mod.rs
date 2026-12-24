@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod endpoint;
+pub mod job_events;
 pub mod local_tools;
 pub mod pending_files;
 pub mod remote;
