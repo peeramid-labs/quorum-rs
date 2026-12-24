@@ -103,7 +103,7 @@ where
 
 /// Whether a hosted seat's requests are append-only by default. Judged by the
 /// cached share of a seat's input tokens per job.
-pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = false;
+pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = true;
 
 /// How many job conversations a seat holds before it drops the least recently
 /// used. Judged by how often a seat restarts a job's conversation from the

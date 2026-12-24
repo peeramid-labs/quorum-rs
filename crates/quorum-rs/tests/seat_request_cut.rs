@@ -29,7 +29,7 @@ const FIRST_TURN_END: usize = 2;
 const PEER_CHARS: usize = 4000;
 
 fn seat_config(context_window: i32) -> AgentConfig {
-    let mut config = AgentConfig {
+    AgentConfig {
         name: "Seat_Cut".to_string(),
         provider_id: "scripted".to_string(),
         model_name: "scripted-model".to_string(),
@@ -38,9 +38,7 @@ fn seat_config(context_window: i32) -> AgentConfig {
         context_window,
         chars_per_token: Some(common::CHARS_PER_TOKEN as f64),
         ..Default::default()
-    };
-    config.conversation.append_only_requests = true;
-    config
+    }
 }
 
 fn seat(endpoint: &ScriptedEndpoint, config: AgentConfig) -> ProposerEvaluatorAgent {
