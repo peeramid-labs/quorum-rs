@@ -841,6 +841,8 @@ pub struct AgentResponse {
     /// provider reports one. Recorded so a completed deliberation can answer
     /// where it ran, rather than only which endpoints it was allowed to use.
     pub served_by: Option<String>,
+    /// The prompt-cache use of the requests behind this response, summed.
+    pub cache_usage: crate::providers::cache_tracker::CacheUsage,
 }
 
 /// Emit a [`DeliberationContextAssembled`](crate::telemetry::DeliberationContextAssembled)
@@ -850,7 +852,9 @@ fn emit_context_assembled(
     context: &AgentContext,
     final_scratchpad: Option<&str>,
     candidates_count: u32,
+    cache_usage: &crate::providers::cache_tracker::CacheUsage,
 ) {
+    let tracked = (cache_usage.requests > 0).then_some(cache_usage);
     let written = final_scratchpad.filter(|s| !s.is_empty());
     let chars = |s: &str| s.chars().count() as u32;
     emit_for!(
@@ -864,6 +868,12 @@ fn emit_context_assembled(
             prior_critiques_count: context.previous_critiques.len() as u32,
             candidates_count,
             previous_round_matrix_included: context.previous_round_matrix.is_some(),
+            requests: tracked.map(|u| u.requests),
+            cache_reads_expected: tracked.map(|u| u.reads_expected),
+            cache_reads: tracked.map(|u| u.reads),
+            longest_request_gap_ms: tracked
+                .and_then(|u| u.longest_gap_secs)
+                .map(|secs| (secs * 1000.0).round() as u64),
         }
     );
 }
@@ -1387,7 +1397,12 @@ impl NsedAgent for ProposerEvaluatorAgent {
             }
         }
 
-        emit_context_assembled(context, agent_response.final_scratchpad.as_deref(), 0);
+        emit_context_assembled(
+            context,
+            agent_response.final_scratchpad.as_deref(),
+            0,
+            &agent_response.cache_usage,
+        );
 
         Ok(Proposal {
             thought_process: response.thought_process,
@@ -1456,6 +1471,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
         let mut requote_input_tokens: u32 = 0;
         let mut requote_output_tokens: u32 = 0;
         let mut requote_provider_usage = crate::llms::ProviderUsage::default();
+        let mut requote_cache_usage = crate::providers::cache_tracker::CacheUsage::default();
 
         let (structured_response, agent_response): (
             StructuredBatchEvaluationResponse,
@@ -1503,6 +1519,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             requote_output_tokens =
                 requote_output_tokens.saturating_add(resp_meta.output_tokens.take().unwrap_or(0));
             requote_provider_usage.accumulate(&resp_meta.provider_usage);
+            requote_cache_usage.accumulate(&resp_meta.cache_usage);
             warn!(
                 agent_name = %self.config.name,
                 attempt = cite_attempts,
@@ -1537,10 +1554,16 @@ impl NsedAgent for ProposerEvaluatorAgent {
             ..Default::default()
         });
 
+        let cache_usage = {
+            let mut total = requote_cache_usage;
+            total.accumulate(&agent_response.cache_usage);
+            total
+        };
         emit_context_assembled(
             context,
             agent_response.final_scratchpad.as_deref(),
             context.candidates.len() as u32,
+            &cache_usage,
         );
 
         // Build the set of valid candidate IDs so we can filter out
@@ -1982,6 +2005,7 @@ where
     let mut cumulative_output_tokens: u32 = 0;
     // And their cost, so a retried answer bills every attempt, not the last.
     let mut cumulative_provider_usage = crate::llms::ProviderUsage::default();
+    let mut cumulative_cache_usage = crate::providers::cache_tracker::CacheUsage::default();
     // Owned here so schema retries inherit prior tool-output bloat.
     let mut running_tool_output_bytes: u64 = 0;
 
@@ -2046,6 +2070,7 @@ where
         cumulative_input_tokens += agent_response.input_tokens.unwrap_or(0);
         cumulative_output_tokens += agent_response.output_tokens.unwrap_or(0);
         cumulative_provider_usage.accumulate(&agent_response.provider_usage);
+        cumulative_cache_usage.accumulate(&agent_response.cache_usage);
 
         let mut cleaned_json = clean_json_string(
             &agent_response.content,
@@ -2437,6 +2462,7 @@ where
                 final_response.input_tokens = Some(cumulative_input_tokens);
                 final_response.output_tokens = Some(cumulative_output_tokens);
                 final_response.provider_usage = cumulative_provider_usage;
+                final_response.cache_usage = cumulative_cache_usage;
                 return Ok((response, final_response));
             }
             Err(e) => {
@@ -3431,6 +3457,7 @@ async fn react_loop(
     let loop_start = std::time::Instant::now();
     let mut iteration_durations: Vec<std::time::Duration> = Vec::new();
     let mut finalize_noted = false;
+    let mut cache_usage = crate::providers::cache_tracker::CacheUsage::default();
 
     for iteration_index in 0..max_iterations {
         let iter_start = std::time::Instant::now();
@@ -3774,11 +3801,14 @@ async fn react_loop(
             (completed, _) => completed,
         };
 
-        span.cache_report(
-            agent_config.cache_session.as_deref().and_then(|session| {
-                crate::providers::cache_tracker::tracker().take_report(session)
-            }),
-        );
+        let report = agent_config
+            .cache_session
+            .as_deref()
+            .and_then(|session| crate::providers::cache_tracker::tracker().take_report(session));
+        if let Some(report) = &report {
+            cache_usage.add(report);
+        }
+        span.cache_report(report);
         let mut completion = match completed {
             Ok(res) => res,
             Err(e) => {
@@ -4080,6 +4110,7 @@ async fn react_loop(
                         output_tokens: Some(total_output_tokens),
                         provider_usage: total_provider_usage,
                         served_by,
+                        cache_usage,
                         system_prompt: last_system_message.clone(),
                         request_body: last_request_body.clone(),
                         history: messages.clone(),
@@ -4474,6 +4505,7 @@ async fn react_loop(
                 output_tokens: Some(total_output_tokens),
                 provider_usage: total_provider_usage,
                 served_by,
+                cache_usage,
                 system_prompt: last_system_message,
                 request_body: last_request_body,
                 history: messages.clone(),
@@ -4524,6 +4556,7 @@ async fn react_loop(
         output_tokens: Some(total_output_tokens),
         provider_usage: total_provider_usage,
         served_by,
+        cache_usage,
         system_prompt: last_system_message,
         request_body: last_request_body,
         history: messages.clone(),

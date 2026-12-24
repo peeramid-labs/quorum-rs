@@ -77,6 +77,45 @@ pub struct CacheExpectation {
 pub struct CacheReport {
     pub expectation: CacheExpectation,
     pub outcome: CacheOutcome,
+    /// Whether the provider reported cached tokens for the request.
+    pub read: bool,
+}
+
+/// The cache use of a seat's requests in one phase, summed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CacheUsage {
+    pub requests: u32,
+    pub reads_expected: u32,
+    pub reads: u32,
+    pub longest_gap_secs: Option<f64>,
+}
+
+impl CacheUsage {
+    /// Counts one more request's report.
+    pub fn add(&mut self, report: &CacheReport) {
+        self.requests += 1;
+        self.reads_expected += u32::from(report.expectation.expected);
+        self.reads += u32::from(report.read);
+        self.longest_gap_secs = max_gap(
+            self.longest_gap_secs,
+            report.expectation.seconds_since_previous,
+        );
+    }
+
+    /// Folds in the requests of another attempt of the same phase.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.requests += other.requests;
+        self.reads_expected += other.reads_expected;
+        self.reads += other.reads;
+        self.longest_gap_secs = max_gap(self.longest_gap_secs, other.longest_gap_secs);
+    }
+}
+
+fn max_gap(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 struct Seen {
@@ -212,6 +251,7 @@ impl CacheTracker {
         let report = CacheReport {
             expectation,
             outcome,
+            read: cached_tokens.is_some_and(|n| n > 0),
         };
         if let Ok(mut state) = self.state.lock() {
             if state.reports.len() > TRACKED_CONVERSATIONS {

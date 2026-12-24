@@ -670,6 +670,21 @@ pub struct DeliberationContextAssembled {
     pub candidates_count: u32,
     #[serde(default)]
     pub previous_round_matrix_included: bool,
+    /// Model requests behind this call whose prompt cache the seat tracks.
+    /// `None` when it tracked none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Of those requests, how many were expected to read the seat's stable
+    /// opening from the provider's cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_reads_expected: Option<u32>,
+    /// Of those requests, how many the provider reported cached tokens for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_reads: Option<u32>,
+    /// The longest time between two consecutive requests of the seat in the
+    /// job, up to and including this call, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_request_gap_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1967,6 +1982,10 @@ mod tests {
             prior_critiques_count: 2,
             candidates_count: 3,
             previous_round_matrix_included: true,
+            requests: None,
+            cache_reads_expected: None,
+            cache_reads: None,
+            longest_request_gap_ms: None,
         });
         let json = serde_json::to_string(&evt).unwrap();
         let back: TelemetryEvent = serde_json::from_str(&json).unwrap();
@@ -2207,6 +2226,10 @@ mod tests {
                 prior_critiques_count: 0,
                 candidates_count: 0,
                 previous_round_matrix_included: false,
+                requests: None,
+                cache_reads_expected: None,
+                cache_reads: None,
+                longest_request_gap_ms: None,
             }),
             TelemetryEvent::RetryLoopAttempt(RetryLoopAttempt {
                 common: sample_agent_common(),

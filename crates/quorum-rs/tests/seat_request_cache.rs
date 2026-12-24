@@ -349,3 +349,115 @@ mod tracking {
         );
     }
 }
+
+/// The NATS server the tests run against, or `None` to skip when none is
+/// reachable and `REQUIRE_NATS` is unset.
+async fn nats() -> Option<async_nats::Client> {
+    let url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
+    match async_nats::connect(&url).await {
+        Ok(client) => Some(client),
+        Err(e) if std::env::var_os("REQUIRE_NATS").is_some() => panic!("NATS at {url}: {e}"),
+        Err(_) => None,
+    }
+}
+
+/// The cache counters of `deliberation_context_assembled`.
+const COUNTERS: &[&str] = &[
+    "requests",
+    "cache_reads_expected",
+    "cache_reads",
+    "longest_request_gap_ms",
+];
+
+/// A propose phase of three requests on a caching route, with the seat's
+/// telemetry on or off. Returns the proposal and every
+/// `deliberation_context_assembled` event the seat's id was seen on.
+async fn propose_three_requests(
+    client: &async_nats::Client,
+    name: &str,
+    telemetry: bool,
+) -> (Proposal, Vec<Value>) {
+    use futures::StreamExt;
+    use quorum_rs::telemetry::{TelemetryEmitter, TelemetryEmitterMux, TelemetrySource};
+
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let seat = seat(&endpoint, &ROUTES[3], name);
+    endpoint.script([
+        Reply::Call(
+            "update_scratchpad",
+            json!({"content": "note", "mode": "append"}).to_string(),
+        ),
+        Reply::Call(
+            "update_scratchpad",
+            json!({"content": "more", "mode": "append"}).to_string(),
+        ),
+        Reply::Call(
+            "submit_proposal",
+            json!({"thought_process": "t", "solution_content": "Five minutes."}).to_string(),
+        ),
+    ]);
+    let prefix = format!("test_seat_cache_{}", uuid::Uuid::new_v4().simple());
+    let mut events = client.subscribe(">").await.expect("subscribe");
+    let mut context = context(1, DeliberationPhase::Proposing);
+    context.agent_id = name.to_string();
+    context.session_id = Some(format!("job-{name}"));
+    if telemetry {
+        let source = TelemetrySource::agent(name).expect("a valid agent id");
+        let emitter = TelemetryEmitter::new(client.clone(), source).with_prefix(&prefix);
+        context.telemetry = Some(
+            TelemetryEmitterMux::new(vec![("test".to_string(), emitter)]).expect("one endpoint"),
+        );
+    }
+    let proposal = seat.propose(&context).await.expect("propose");
+    client.flush().await.expect("flush");
+    let wanted = format!(".{name}.deliberation_context_assembled");
+    let mut seen = Vec::new();
+    while let Ok(Some(msg)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), events.next()).await
+    {
+        if msg.subject.as_str().ends_with(&wanted) {
+            seen.push(serde_json::from_slice(&msg.payload).expect("an event"));
+        }
+    }
+    (proposal, seen)
+}
+
+#[tokio::test]
+async fn a_phase_reports_the_cache_use_of_its_requests() {
+    let Some(client) = nats().await else {
+        return;
+    };
+    let (proposal, events) = propose_three_requests(&client, "Seat_Usage", true).await;
+    let [event] = events.as_slice() else {
+        panic!("one event per propose call: {events:?}");
+    };
+    assert_eq!(event["requests"], 3);
+    assert_eq!(
+        event["cache_reads_expected"], 2,
+        "every request after the first"
+    );
+    assert_eq!(
+        event["cache_reads"], 2,
+        "the endpoint counts the shared prefix"
+    );
+    assert!(event["longest_request_gap_ms"].is_u64());
+    let usage = proposal.token_usage_stats.expect("usage");
+    assert!(usage.cached_tokens.is_some_and(|n| n > 0));
+}
+
+/// With telemetry off (`telemetry.enabled: false` builds no emitter), the
+/// seat emits no event and the work it submits carries none of the counters.
+#[tokio::test]
+async fn with_telemetry_off_the_cache_use_is_sent_nowhere() {
+    let Some(client) = nats().await else {
+        return;
+    };
+    let (proposal, events) = propose_three_requests(&client, "Seat_Quiet", false).await;
+    assert!(events.is_empty(), "{events:?}");
+    let work = serde_json::to_value(&proposal).expect("the work serialises");
+    let usage = &work["token_usage_stats"];
+    assert!(usage.is_object(), "{work}");
+    for counter in COUNTERS {
+        assert!(usage.get(counter).is_none(), "{counter} in {usage}");
+    }
+}
