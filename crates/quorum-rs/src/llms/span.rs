@@ -338,11 +338,13 @@ impl LlmRequestSpan {
                             .and_then(|d| d.reasoning_tokens)
                     })
                     .unwrap_or(0),
-                cached_tokens: usage
-                    .as_ref()
-                    .and_then(|u| {
-                        u.prompt_tokens_details
+                cached_tokens: result
+                    .provider_usage
+                    .cached_tokens
+                    .or_else(|| {
+                        usage
                             .as_ref()
+                            .and_then(|u| u.prompt_tokens_details.as_ref())
                             .and_then(|d| d.cached_tokens)
                     })
                     .unwrap_or(0),

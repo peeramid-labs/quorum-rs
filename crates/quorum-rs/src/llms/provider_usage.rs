@@ -39,8 +39,8 @@ impl ProviderUsage {
                 .get("cost")
                 .and_then(Value::as_f64)
                 .filter(|c| c.is_finite() && *c >= 0.0),
-            cached_tokens: token_count(usage, "cached_tokens"),
-            cache_write_tokens: token_count(usage, "cache_write_tokens"),
+            cached_tokens: first_count(usage, CACHE_READ_FIELDS),
+            cache_write_tokens: first_count(usage, CACHE_WRITE_FIELDS),
             estimated_cost_usd: None,
         }
     }
@@ -115,15 +115,33 @@ fn add<T: Copy>(acc: &mut Option<T>, next: Option<T>, sum: impl Fn(T, T) -> T) {
     }
 }
 
-/// A cache counter from `prompt_tokens_details`, or from the `usage` root when
-/// a provider hoists it there.
-fn token_count(usage: &Value, field: &str) -> Option<u32> {
-    usage
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get(field))
-        .or_else(|| usage.get(field))
-        .and_then(Value::as_u64)
-        .map(|n| n.min(u32::MAX as u64) as u32)
+const CACHE_READ_FIELDS: &[(Option<&str>, &str)] = &[
+    (Some("prompt_tokens_details"), "cached_tokens"),
+    (Some("input_tokens_details"), "cached_tokens"),
+    (None, "cached_tokens"),
+    (None, "prompt_cache_hit_tokens"),
+    (None, "cache_read_input_tokens"),
+];
+
+/// Where providers report prompt tokens written into their cache, first match
+/// wins.
+const CACHE_WRITE_FIELDS: &[(Option<&str>, &str)] = &[
+    (Some("prompt_tokens_details"), "cache_write_tokens"),
+    (Some("input_tokens_details"), "cache_write_tokens"),
+    (Some("prompt_tokens_details"), "caching_tokens"),
+    (None, "cache_write_tokens"),
+    (None, "cache_creation_input_tokens"),
+];
+
+/// The first of `fields` the usage object carries, as a token count.
+fn first_count(usage: &Value, fields: &[(Option<&str>, &str)]) -> Option<u32> {
+    fields.iter().find_map(|(within, field)| {
+        within
+            .map_or(Some(usage), |w| usage.get(w))
+            .and_then(|d| d.get(*field))
+            .and_then(Value::as_u64)
+            .map(|n| n.min(u32::MAX as u64) as u32)
+    })
 }
 
 #[cfg(test)]
