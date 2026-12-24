@@ -267,6 +267,7 @@ impl LocalTools {
                 "required": ["pattern"]
             })),
             strict: Some(false),
+            ..Default::default()
         })
     }
 

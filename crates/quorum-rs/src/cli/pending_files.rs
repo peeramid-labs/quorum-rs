@@ -285,6 +285,7 @@ impl WriteGrant {
                 "required": ["path", "content"]
             })),
             strict: Some(false),
+            ..Default::default()
         }
     }
 

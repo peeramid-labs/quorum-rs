@@ -867,6 +867,7 @@ mod tests {
                 "required": ["message"]
             })),
             strict: Some(true),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&def).unwrap();

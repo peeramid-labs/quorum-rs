@@ -5729,6 +5729,7 @@ mod tests {
                 "required": ["question"]
             })),
             strict: Some(false),
+            ..Default::default()
         }];
         ctx.user_tool_handler = Some(std::sync::Arc::new(H));
 
@@ -5846,6 +5847,7 @@ mod tests {
                 "required": ["question"]
             })),
             strict: Some(false),
+            ..Default::default()
         }];
         ctx.user_tool_handler = Some(std::sync::Arc::new(MockHandler));
 
@@ -5883,6 +5885,7 @@ mod tests {
             description: "x".into(),
             parameters: None,
             strict: None,
+            ..Default::default()
         }];
         ctx.user_tool_handler = None; // declared but no handler → inert
         let (tx, _rx) = tokio::sync::oneshot::channel();

@@ -10,10 +10,12 @@ pub mod nsed_agent;
 pub mod output_guard;
 pub mod session_store;
 pub mod user_tools;
+pub mod write_contract;
 
 pub use nsed_agent::{AgentResponse, ProposerEvaluatorAgent};
 pub use output_guard::{OutputLeakDetector, OutputScanResult};
 pub use user_tools::{NatsUserToolHandlerFactory, UserToolHandler, toolcalls_bucket_name};
+pub use write_contract::{ProposedWrite, ToolEffect, WriteCheck, WriteCheckKind};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -1016,7 +1018,7 @@ pub struct ToolChanges {
 
 /// A user-defined tool that agents can call during deliberation.
 /// The schema follows the OpenAI function calling format.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
 pub struct UserToolDefinition {
     /// Tool name as provided by the user (e.g., "dm_user", "read_user_file").
     /// Will be presented to the LLM with a "user_" prefix.
@@ -1030,6 +1032,10 @@ pub struct UserToolDefinition {
     /// Whether the LLM must strictly match the schema. Mirrors OpenAI's `strict` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
+    /// Whether the tool reads or writes, and the check a write must pass.
+    /// `None` is a tool declared without an effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<ToolEffect>,
 }
 
 /// A pending, responded, or expired tool call from an agent to a user-defined tool.
@@ -2620,6 +2626,7 @@ mod tests {
                 description: "Send a DM".to_string(),
                 parameters: Some(serde_json::json!({"type": "object", "properties": {}})),
                 strict: Some(true),
+                ..Default::default()
             }],
             phase_budget_remaining_secs: 42.5,
             service_tier: Some("flex".to_string()),
@@ -3147,6 +3154,7 @@ mod tests {
                     description: "A new tool".to_string(),
                     parameters: Some(serde_json::json!({"type": "object"})),
                     strict: None,
+                    ..Default::default()
                 }],
                 remove: vec!["old_tool".to_string()],
             }),
@@ -3428,6 +3436,7 @@ mod tests {
                 "required": ["query"]
             })),
             strict: Some(true),
+            ..Default::default()
         };
         let json = serde_json::to_string(&tool).unwrap();
         let deserialized: UserToolDefinition = serde_json::from_str(&json).unwrap();
@@ -3447,6 +3456,7 @@ mod tests {
             description: "Ping the server".to_string(),
             parameters: None,
             strict: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&tool).unwrap();
         let val: serde_json::Value = serde_json::from_str(&json).unwrap();

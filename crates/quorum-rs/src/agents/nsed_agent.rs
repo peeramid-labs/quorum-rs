@@ -8810,6 +8810,7 @@ mod tests {
                     description: "exposed by the front end".to_string(),
                     parameters: None,
                     strict: None,
+                    ..Default::default()
                 })
                 .collect(),
             user_tool_handler: Some(std::sync::Arc::new(SilentUserToolHandler)),

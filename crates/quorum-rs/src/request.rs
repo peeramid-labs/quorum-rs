@@ -97,6 +97,7 @@ pub fn ask_user_tool() -> crate::agents::UserToolDefinition {
             "required": ["question"]
         })),
         strict: Some(false),
+        ..Default::default()
     }
 }
 

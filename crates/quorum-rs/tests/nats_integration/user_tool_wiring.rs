@@ -30,6 +30,7 @@ fn ask_user_def() -> UserToolDefinition {
         description: "Ask the operator and wait.".to_string(),
         parameters: None,
         strict: None,
+        ..Default::default()
     }
 }
 
