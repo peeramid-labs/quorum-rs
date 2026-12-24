@@ -146,6 +146,26 @@ pub trait PromptSet: Send + Sync + Debug + DynClone {
         user_injections: &[UserInjection],
     ) -> String;
 
+    /// The first evaluation turn of a conversation that already holds the
+    /// task and the seat's own proposal: the rubric, the instructions and the
+    /// candidates. The default is the full evaluator prompt without the own
+    /// proposal.
+    fn get_first_evaluator_turn(
+        &self,
+        task_description: &str,
+        candidates: &[CandidateProposal],
+        current_round: usize,
+        user_injections: &[UserInjection],
+    ) -> String {
+        self.get_batch_evaluator_prompt(
+            task_description,
+            candidates,
+            None,
+            current_round,
+            user_injections,
+        )
+    }
+
     /// Returns a delta prompt for the Proposer on resumed sessions (round 2+).
     ///
     /// Omits task description and general instructions that are already in the

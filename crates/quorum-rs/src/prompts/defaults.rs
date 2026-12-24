@@ -541,6 +541,23 @@ impl PromptSet for DefaultPromptSet {
         )
     }
 
+    fn get_first_evaluator_turn(
+        &self,
+        task_description: &str,
+        candidates: &[crate::agents::CandidateProposal],
+        current_round: usize,
+        user_injections: &[UserInjection],
+    ) -> String {
+        self.get_batch_evaluator_prompt(
+            task_description,
+            candidates,
+            None,
+            current_round,
+            user_injections,
+        )
+        .replacen(&format!("<task>\"{task_description}\"</task>\n"), "", 1)
+    }
+
     fn get_proposer_delta_prompt(
         &self,
         _task_description: &str,
@@ -946,6 +963,31 @@ mod tests {
         let c = ps.get_turn_footer(5, 5, DeliberationPhase::ConsensusCheck);
         assert!(c.contains("phase=\"evaluating\""));
         assert!(c.contains("`submit_batch_evaluation`"));
+    }
+
+    #[test]
+    fn the_first_evaluation_turn_is_the_evaluator_prompt_without_task_or_own_proposal() {
+        use crate::agents::{CandidateProposal, Proposal};
+        let ps = DefaultPromptSet::new();
+        let candidates = vec![CandidateProposal {
+            id: "Candidate_A".to_string(),
+            proposal: Proposal {
+                content: "Cont1".to_string(),
+                ..Default::default()
+            },
+        }];
+        let own = Proposal {
+            content: "Mine".to_string(),
+            ..Default::default()
+        };
+        let full = ps.get_batch_evaluator_prompt("Task", &candidates, Some(&own), 2, &[]);
+        let turn = ps.get_first_evaluator_turn("Task", &candidates, 2, &[]);
+        assert!(full.contains("<task>\"Task\"</task>") && full.contains("own_current_proposal"));
+        assert!(!turn.contains("<task>"), "{turn}");
+        assert!(!turn.contains("own_current_proposal"), "{turn}");
+        assert!(
+            turn.contains("endorsement_weight") && turn.contains("<candidate id=\"Candidate_A\"")
+        );
     }
 
     #[test]
