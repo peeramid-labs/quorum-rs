@@ -533,6 +533,18 @@ pub struct LlmRequestComplete {
     /// keeps a seat's prefix cached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds_since_previous_request: Option<f64>,
+    /// Whether the route should have read this request's opening from cache:
+    /// the seat sent the same opening before, within the route's cache
+    /// lifetime, at or above its minimum length. `None` for a request that
+    /// names no seat conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_expected: Option<bool>,
+    /// How the cache read turned out against that expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_outcome: Option<crate::providers::cache_tracker::CacheOutcome>,
+    /// Why no cached read was expected, when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss_reason: Option<crate::providers::cache_tracker::CacheMissReason>,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backend: Option<String>,
@@ -2079,6 +2091,9 @@ mod tests {
             reported_cost_usd: Some(0.0039),
             cache_write_tokens: Some(64),
             seconds_since_previous_request: None,
+            cache_read_expected: None,
+            cache_outcome: None,
+            cache_miss_reason: None,
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),
@@ -2141,6 +2156,9 @@ mod tests {
                 reported_cost_usd: None,
                 cache_write_tokens: None,
                 seconds_since_previous_request: None,
+                cache_read_expected: None,
+                cache_outcome: None,
+                cache_miss_reason: None,
                 finish_reason: FinishReason::Stop,
                 provider_backend: None,
                 claim_assessments_emitted: None,

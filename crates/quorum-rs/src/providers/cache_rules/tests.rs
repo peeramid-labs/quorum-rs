@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn a_route_s_lifetime_is_its_offer_and_others_get_the_default() {
+    let anthropic = CacheRules::for_route("https://openrouter.ai/api/v1", "anthropic/claude");
+    assert_eq!(
+        Some(anthropic.lifetime_secs(None)),
+        lifetime_in_secs(ANTHROPIC_LIFETIME)
+    );
+    assert_eq!(
+        Some(anthropic.lifetime_secs(Some(ANTHROPIC_LONG_LIFETIME))),
+        lifetime_in_secs(ANTHROPIC_LONG_LIFETIME)
+    );
+    assert_eq!(
+        CacheRules::default().lifetime_secs(Some("1h")),
+        crate::providers::cache_tracker::DEFAULT_CACHE_LIFETIME_SECS
+    );
+}
+
+#[test]
 fn a_route_without_rules_caches_by_itself_and_adds_nothing() {
     let rules = CacheRules::for_route("https://inference.phala.com/v1", "openai/gpt-oss-120b");
     assert_eq!(rules, CacheRules::default());

@@ -201,3 +201,151 @@ async fn a_one_shot_chat_carries_no_marker_and_no_session() {
         json!({"cache_control": null, "requesty": null, "session_id": null})
     );
 }
+
+mod tracking {
+    use async_openai::types::{
+        ChatCompletionRequestMessage, ChatCompletionRequestSystemMessage,
+        ChatCompletionRequestUserMessage,
+    };
+    use quorum_rs::agents::config::AgentConfig;
+    use quorum_rs::llms::{AiModel, OpenAICompatibleModel, RequestConfig};
+    use quorum_rs::providers::cache_tracker::{
+        CacheMissReason, CacheOutcome, CacheReport, DEFAULT_MIN_CACHEABLE_TOKENS, tracker,
+    };
+    use serde_json::{Value, json};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A route whose rules are left at the default: it still tracks.
+    const AUTOMATIC_ROUTE: &str = "https://inference.phala.com/v1";
+
+    /// A provider answering every request with this recorded usage block.
+    async fn provider(usage: Value) -> (MockServer, OpenAICompatibleModel) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "recorded", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}],
+                "usage": usage
+            })))
+            .mount(&server)
+            .await;
+        let model = OpenAICompatibleModel::new(server.uri(), "scripted-key".to_string(), None)
+            .with_cache_rules_of(AUTOMATIC_ROUTE);
+        (server, model)
+    }
+
+    fn usage(cached: Option<u32>) -> Value {
+        let mut usage =
+            json!({"prompt_tokens": 2000, "completion_tokens": 5, "total_tokens": 2005});
+        if let Some(cached) = cached {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+        }
+        usage
+    }
+
+    /// An opening long enough for the route to cache it.
+    fn cacheable(task: &str) -> String {
+        format!("<task>{task}</task> ").repeat(DEFAULT_MIN_CACHEABLE_TOKENS as usize)
+    }
+
+    async fn send(
+        model: &OpenAICompatibleModel,
+        session: &str,
+        opening: &str,
+        working: &str,
+    ) -> CacheReport {
+        let agent = AgentConfig {
+            name: "Seat_Track".to_string(),
+            model_name: "m".to_string(),
+            use_streaming: false,
+            cache_session: Some(session.to_string()),
+            ..Default::default()
+        };
+        let messages: Vec<ChatCompletionRequestMessage> = vec![
+            ChatCompletionRequestSystemMessage {
+                content: "system".to_string().into(),
+                ..Default::default()
+            }
+            .into(),
+            ChatCompletionRequestUserMessage {
+                content: opening.to_string().into(),
+                ..Default::default()
+            }
+            .into(),
+            ChatCompletionRequestUserMessage {
+                content: working.to_string().into(),
+                ..Default::default()
+            }
+            .into(),
+        ];
+        model
+            .chat_completion(
+                &agent,
+                RequestConfig {
+                    messages,
+                    tools: None,
+                    tool_choice: None,
+                    presence_penalty: None,
+                    service_tier: None,
+                },
+            )
+            .await
+            .expect("the provider answers");
+        tracker()
+            .take_report(session)
+            .expect("every request is reported")
+    }
+
+    #[tokio::test]
+    async fn the_outcomes_and_reasons_on_recorded_usage() {
+        let ((_a, read), (_b, unread), (_c, silent)) = (
+            provider(usage(Some(2048))).await,
+            provider(usage(Some(0))).await,
+            provider(usage(None)).await,
+        );
+        let session = "tracking-outcomes";
+        let opening = cacheable("sort");
+
+        let first = send(&unread, session, &opening, "round 1").await;
+        assert_eq!(first.outcome, CacheOutcome::NotExpected);
+        assert_eq!(
+            first.expectation.reason,
+            Some(CacheMissReason::FirstRequest)
+        );
+
+        let again = send(&read, session, &opening, "round 2").await;
+        assert_eq!(
+            again.outcome,
+            CacheOutcome::ReadAsExpected,
+            "only the working content changed"
+        );
+        assert!(again.expectation.seconds_since_previous.is_some());
+
+        let missed = send(&unread, session, &opening, "round 3").await;
+        assert_eq!(missed.outcome, CacheOutcome::ExpectedNotRead);
+
+        let changed = send(&read, session, &cacheable("search"), "round 3").await;
+        assert_eq!(changed.outcome, CacheOutcome::NotExpected);
+        assert_eq!(
+            changed.expectation.reason,
+            Some(CacheMissReason::OpeningChanged)
+        );
+
+        let unreported = send(&silent, session, &cacheable("search"), "round 4").await;
+        assert_eq!(unreported.outcome, CacheOutcome::NotReported);
+    }
+
+    #[tokio::test]
+    async fn an_opening_below_the_route_s_minimum_is_not_expected_to_read() {
+        let (_server, model) = provider(usage(Some(0))).await;
+        let session = "tracking-short";
+        send(&model, session, "<task>short</task>", "round 1").await;
+        let short = send(&model, session, "<task>short</task>", "round 2").await;
+        assert_eq!(
+            short.expectation.reason,
+            Some(CacheMissReason::BelowMinimum)
+        );
+    }
+}

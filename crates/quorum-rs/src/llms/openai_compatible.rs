@@ -206,6 +206,7 @@ impl AiModel for OpenAICompatibleModel {
         let mut attempts = 0;
         let loop_start = std::time::Instant::now();
 
+        let mut cache_expectation = None;
         let (response, request_body_out, _request_json, provider_backend) = loop {
             attempts += 1;
 
@@ -225,11 +226,23 @@ impl AiModel for OpenAICompatibleModel {
             // followed by another that repeats its prefix, which is what a
             // cache write pays for.
             if let Some(session) = agent.cache_session.as_deref() {
-                crate::providers::cache_rules::CacheRules::for_route(
+                let rules = crate::providers::cache_rules::CacheRules::for_route(
                     self.cache_route.as_deref().unwrap_or(&self.base_url),
                     &agent.model_name,
-                )
-                .apply(&mut request_json, session, self.cache_lifetime.as_deref());
+                );
+                rules.apply(&mut request_json, session, self.cache_lifetime.as_deref());
+                if cache_expectation.is_none() {
+                    let opening = crate::providers::cache_tracker::opening_of(
+                        &request_json,
+                        agent.chars_per_token.unwrap_or(4.0),
+                    );
+                    cache_expectation = Some(crate::providers::cache_tracker::tracker().expect(
+                        session,
+                        &opening,
+                        rules.limits(self.cache_lifetime.as_deref()),
+                        std::time::Instant::now(),
+                    ));
+                }
             }
 
             let request_body =
@@ -489,6 +502,7 @@ impl AiModel for OpenAICompatibleModel {
             // first-token-to-finish split are unobservable. The span emits
             // the total `latency_ms` separately so dashboards still get
             // wall-clock duration; ttft / generation_ms stay `None`.
+            settle_cache(agent, cache_expectation, &provider_usage, &chat_response);
             return Ok(ChatCompletionResult {
                 response: chat_response,
                 raw_request: request_body_out,
@@ -727,6 +741,7 @@ impl AiModel for OpenAICompatibleModel {
             (Some(first), Some(last)) => Some(last.duration_since(first).as_millis() as u64),
             _ => None,
         };
+        settle_cache(agent, cache_expectation, &provider_usage, &final_response);
         Ok(ChatCompletionResult {
             response: final_response,
             raw_request: request_body_out,
@@ -824,6 +839,27 @@ fn refuses_tools_on_this_endpoint(body: &str) -> bool {
 }
 
 /// Shape a prepared request the way this model has said it wants one.
+/// Sets a request's cache expectation against the cached tokens the provider
+/// reported, for the seat's conversation to read back.
+fn settle_cache(
+    agent: &AgentConfig,
+    expectation: Option<crate::providers::cache_tracker::CacheExpectation>,
+    usage: &ProviderUsage,
+    response: &CreateChatCompletionResponse,
+) {
+    let (Some(session), Some(expectation)) = (agent.cache_session.as_deref(), expectation) else {
+        return;
+    };
+    let cached = usage.cached_tokens.or_else(|| {
+        response
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .and_then(|d| d.cached_tokens)
+    });
+    crate::providers::cache_tracker::tracker().settle(session, expectation, cached);
+}
+
 fn apply_quirks(request_json: &mut serde_json::Value, quirks: ModelQuirks) {
     if quirks.renames_ceiling {
         rename_max_tokens_key(request_json);

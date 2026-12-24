@@ -1712,23 +1712,6 @@ pub(crate) fn cache_session_id(job: &str, seat: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-/// Seconds since the previous request of the conversation `session`, and
-/// notes this one. Process-local; entries older than a day are dropped once
-/// many are held.
-fn seconds_since_previous_request(session: &str) -> Option<f64> {
-    static SENT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    const HELD: usize = 4096;
-    const KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-    let now = std::time::Instant::now();
-    let mut sent = SENT.get_or_init(Default::default).lock().ok()?;
-    if sent.len() > HELD {
-        sent.retain(|_, at| now.duration_since(*at) < KEPT);
-    }
-    sent.insert(session.to_string(), now)
-        .map(|previous| now.duration_since(previous).as_secs_f64())
-}
-
 /// The names of the submission tools, in the order a request declares them.
 const SUBMISSION_TOOLS: [&str; 2] = ["submit_proposal", "submit_batch_evaluation"];
 
@@ -3756,12 +3739,6 @@ async fn react_loop(
         // refuse the request outright rather than ignore the parameter. Keep a
         // copy without it, so a refusal costs one retry instead of the turn.
         let relaxed_retry = relaxed_without_forced_choice(&request_config);
-        span.after_previous_request(
-            agent_config
-                .cache_session
-                .as_deref()
-                .and_then(seconds_since_previous_request),
-        );
 
         let completed = llm_client
             .chat_completion(agent_config, request_config)
@@ -3797,6 +3774,11 @@ async fn react_loop(
             (completed, _) => completed,
         };
 
+        span.cache_report(
+            agent_config.cache_session.as_deref().and_then(|session| {
+                crate::providers::cache_tracker::tracker().take_report(session)
+            }),
+        );
         let mut completion = match completed {
             Ok(res) => res,
             Err(e) => {

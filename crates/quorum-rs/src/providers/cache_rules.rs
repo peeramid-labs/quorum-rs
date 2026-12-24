@@ -148,6 +148,27 @@ impl CacheRules {
             .or_else(|| self.lifetimes.first().copied())
     }
 
+    /// The cache lifetime a request gets, in seconds: `configured` when the
+    /// route offers it, else the route's default, else
+    /// [`DEFAULT_CACHE_LIFETIME_SECS`].
+    ///
+    /// [`DEFAULT_CACHE_LIFETIME_SECS`]: crate::providers::cache_tracker::DEFAULT_CACHE_LIFETIME_SECS
+    pub fn lifetime_secs(&self, configured: Option<&str>) -> u64 {
+        self.lifetime(configured)
+            .and_then(lifetime_in_secs)
+            .unwrap_or(crate::providers::cache_tracker::DEFAULT_CACHE_LIFETIME_SECS)
+    }
+
+    /// The route's lifetime for `configured` and its shortest cached prefix.
+    pub fn limits(&self, configured: Option<&str>) -> crate::providers::cache_tracker::RouteLimits {
+        crate::providers::cache_tracker::RouteLimits {
+            lifetime_secs: self.lifetime_secs(configured),
+            min_tokens: self
+                .min_cacheable_tokens
+                .unwrap_or(crate::providers::cache_tracker::DEFAULT_MIN_CACHEABLE_TOKENS),
+        }
+    }
+
     /// Adds to a request body what this route needs to cache the prefix of
     /// a conversation that `session` names: the marker, with `lifetime` when
     /// it is not the route's default, and the session field.
@@ -170,6 +191,18 @@ impl CacheRules {
         if let Some(field) = self.session_field {
             object.insert(field.to_string(), json!(session));
         }
+    }
+}
+
+/// `5m`, `1h`, `30s` in seconds.
+fn lifetime_in_secs(lifetime: &str) -> Option<u64> {
+    let (number, unit) = lifetime.split_at(lifetime.len().checked_sub(1)?);
+    let number: u64 = number.parse().ok()?;
+    match unit {
+        "s" => Some(number),
+        "m" => Some(number * 60),
+        "h" => Some(number * 3600),
+        _ => None,
     }
 }
 

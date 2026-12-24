@@ -83,8 +83,7 @@ pub struct LlmRequestSpan {
     /// terminal event. `None` when the request has no emitter (the
     /// task is never spawned in that case).
     stalled_handle: Option<JoinHandle<()>>,
-    /// Seconds since the seat's previous request in the same job.
-    seconds_since_previous_request: Option<f64>,
+    cache: Option<crate::providers::cache_tracker::CacheReport>,
 }
 
 impl LlmRequestSpan {
@@ -221,14 +220,14 @@ impl LlmRequestSpan {
             terminated: false,
             stalled_cancel,
             stalled_handle,
-            seconds_since_previous_request: None,
+            cache: None,
         }
     }
 
-    /// Notes the gap since the seat's previous request in this job, which
-    /// the request-complete event carries.
-    pub fn after_previous_request(&mut self, seconds: Option<f64>) {
-        self.seconds_since_previous_request = seconds;
+    /// Records what the cache tracker expected of this request and how it
+    /// turned out, which the request-complete event carries.
+    pub fn cache_report(&mut self, report: Option<crate::providers::cache_tracker::CacheReport>) {
+        self.cache = report;
     }
 
     /// Cancel the heartbeat task and **await** its exit. Used by the
@@ -360,7 +359,12 @@ impl LlmRequestSpan {
                 cost_usd,
                 reported_cost_usd: result.provider_usage.cost_usd,
                 cache_write_tokens: result.provider_usage.cache_write_tokens,
-                seconds_since_previous_request: self.seconds_since_previous_request,
+                seconds_since_previous_request: self
+                    .cache
+                    .and_then(|c| c.expectation.seconds_since_previous),
+                cache_read_expected: self.cache.map(|c| c.expectation.expected),
+                cache_outcome: self.cache.map(|c| c.outcome),
+                cache_miss_reason: self.cache.and_then(|c| c.expectation.reason),
                 finish_reason,
                 provider_backend: result.provider_backend.clone(),
                 claim_assessments_emitted: None,
