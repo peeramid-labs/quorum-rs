@@ -261,6 +261,12 @@ pub struct AgentConfig {
     /// How a hosted seat's requests grow across the phases of a job.
     #[serde(default)]
     pub conversation: SeatConversationConfig,
+    /// The opaque id of one seat's conversation in one job, which a route's
+    /// cache rules may send to keep the conversation on one upstream. Set by
+    /// the seat for its deliberation requests; never configured.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub cache_session: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -1260,6 +1266,7 @@ impl Default for AgentConfig {
             disable_native_tools: false,
             context_window: default_context_window(),
             conversation: SeatConversationConfig::default(),
+            cache_session: None,
             reasoning_effort: None,
             tool_format: None,
             input_price_per_mtok: None,

@@ -457,7 +457,8 @@ impl ProviderFactory for OpenAiCompatibleFactory {
 
         let throttle = self.throttle_for(&base_url, provider);
         let mut llm =
-            OpenAICompatibleModel::new(base_url, provider.api_key.clone(), provider.engine.clone());
+            OpenAICompatibleModel::new(base_url, provider.api_key.clone(), provider.engine.clone())
+                .with_cache_lifetime(provider.cache_lifetime.clone());
         if let Some(sem) = throttle.semaphore {
             llm = llm.with_semaphore(sem);
         }

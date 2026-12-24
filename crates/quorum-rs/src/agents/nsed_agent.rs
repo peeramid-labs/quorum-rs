@@ -314,7 +314,7 @@ pub async fn compact_message_history(
     };
 
     let result = llm_client
-        .chat_completion(agent_config, request_config)
+        .chat_completion(&one_shot(agent_config), request_config)
         .await
         .map_err(|e| anyhow::anyhow!("compact_history summariser call failed: {e}"))?;
     let summary = result
@@ -486,7 +486,7 @@ pub async fn squeeze_scratchpad_if_full(
         service_tier: None,
     };
     let result = llm_client
-        .chat_completion(agent_config, request_config)
+        .chat_completion(&one_shot(agent_config), request_config)
         .await
         .map_err(|e| anyhow::anyhow!("scratchpad squeeze summariser call failed: {e}"))?;
     let compressed = result
@@ -1287,6 +1287,20 @@ impl ProposerEvaluatorAgent {
         )
     }
 
+    /// The seat's config for a deliberation request of this job: it names the
+    /// seat's conversation in the job, so a route that keeps a conversation
+    /// on one upstream can do so.
+    fn deliberation_config(&self, context: &AgentContext) -> AgentConfig {
+        AgentConfig {
+            cache_session: context
+                .session_id
+                .as_deref()
+                .filter(|job| !job.is_empty())
+                .map(|job| cache_session_id(job, &self.config.name)),
+            ..self.config.clone()
+        }
+    }
+
     /// A phase's prompt as the seat sends it: the date the task was issued,
     /// the prompt, then the turn footer with the round, the phase and the
     /// submission tool. The date is the same through a job and leads; the
@@ -1404,11 +1418,12 @@ impl NsedAgent for ProposerEvaluatorAgent {
         let forced_schema = context.forced_proposal_schema.clone();
         let all_tools = self.aggregate_tools(context);
         let submission = submission_tools(context);
+        let request_config = self.deliberation_config(context);
 
         let (response, agent_response): (StructuredProposalResponse, AgentResponse) =
             generate_structured_output(
                 &*self.llm,
-                &self.config,
+                &request_config,
                 &*self.prompt_set,
                 context,
                 prompt,
@@ -1550,6 +1565,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
 
         let all_tools = self.aggregate_tools(context);
         let submission = submission_tools(context);
+        let request_config = self.deliberation_config(context);
 
         // Generate, then ground the batch's claim citations. An unresolvable
         // cite goes back to the model as an error it can act on — the same
@@ -1575,7 +1591,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             let (mut response, mut resp_meta): (StructuredBatchEvaluationResponse, AgentResponse) =
                 generate_structured_output(
                     &*self.llm,
-                    &self.config,
+                    &request_config,
                     &*self.prompt_set,
                     context,
                     prompt.clone(),
@@ -1815,6 +1831,40 @@ fn submit_batch_evaluation_tool() -> ChatCompletionTool {
             strict: Some(true),
         },
     }
+}
+
+/// The config of a call no further request of the seat follows: it names no
+/// conversation, so a route asks for no cache write on it.
+fn one_shot(agent_config: &AgentConfig) -> AgentConfig {
+    AgentConfig {
+        cache_session: None,
+        ..agent_config.clone()
+    }
+}
+
+/// The opaque id of `seat`'s conversation in `job`: a hash, the same on every
+/// request of that seat in that job and different for any other pair.
+pub(crate) fn cache_session_id(job: &str, seat: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{job}\u{0}{seat}").as_bytes());
+    hex::encode(&digest[..16])
+}
+
+/// Seconds since the previous request of the conversation `session`, and
+/// notes this one. Process-local; entries older than a day are dropped once
+/// many are held.
+fn seconds_since_previous_request(session: &str) -> Option<f64> {
+    static SENT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    const HELD: usize = 4096;
+    const KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::Instant::now();
+    let mut sent = SENT.get_or_init(Default::default).lock().ok()?;
+    if sent.len() > HELD {
+        sent.retain(|_, at| now.duration_since(*at) < KEPT);
+    }
+    sent.insert(session.to_string(), now)
+        .map(|previous| now.duration_since(previous).as_secs_f64())
 }
 
 /// The names of the submission tools, in the order a request declares them.
@@ -3768,6 +3818,12 @@ async fn react_loop(
         // refuse the request outright rather than ignore the parameter. Keep a
         // copy without it, so a refusal costs one retry instead of the turn.
         let relaxed_retry = relaxed_without_forced_choice(&request_config);
+        span.after_previous_request(
+            agent_config
+                .cache_session
+                .as_deref()
+                .and_then(seconds_since_previous_request),
+        );
 
         let completed = llm_client
             .chat_completion(agent_config, request_config)
@@ -9068,6 +9124,22 @@ mod tests {
             "{estimated} vs {expected}"
         );
         assert_eq!(usage.cached_tokens, Some(1500));
+    }
+
+    /// The gap is measured per conversation: the first request of each has
+    /// none, a later one the time since that conversation's previous one.
+    #[test]
+    fn the_gap_before_a_request_is_measured_per_conversation() {
+        let (one, two) = (
+            super::cache_session_id("job-gap", "Seat_A"),
+            super::cache_session_id("job-gap", "Seat_B"),
+        );
+        assert_ne!(one, two);
+        assert_eq!(one, super::cache_session_id("job-gap", "Seat_A"));
+        assert_eq!(super::seconds_since_previous_request(&one), None);
+        assert_eq!(super::seconds_since_previous_request(&two), None);
+        let gap = super::seconds_since_previous_request(&one).expect("a previous request");
+        assert!(gap >= 0.0);
     }
 
     /// With no price on file a silent call cannot be valued: the seat says so
