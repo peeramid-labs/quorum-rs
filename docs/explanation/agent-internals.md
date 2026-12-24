@@ -117,6 +117,34 @@ The `ProposerEvaluatorAgent` implements the `NsedAgent` trait with two main meth
    - Accepts a full conversation history (`Vec<ChatCompletionRequestMessage>`)
    - Used by the dashboard chat interface (`POST /api/chat`)
 
+### Read tools and write tools
+
+A declared tool may state that it reads or writes (`agents::write_contract`). A read is answered during the cycles. A write is part of the proposal: it takes effect once, and only if that proposal is the settled answer.
+
+```mermaid
+sequenceDiagram
+    participant Model
+    participant Loop as Tool loop
+    participant Ledger as Write ledger
+    Model->>Loop: call a write tool
+    Loop->>Ledger: record the call
+    Loop-->>Model: "Recorded as write #n of your proposal"
+    Model->>Loop: submit the proposal
+    Loop->>Loop: assemble the whole proposal, check every write
+    alt a write fails or a required write is missing
+        Loop-->>Model: warning naming the tool, the pattern and what is missing
+    else the writes pass
+        Loop-->>Loop: hand the proposal in with its writes
+    end
+```
+
+- While proposing, a call to a write tool reaches no handler; the propose task's ledger records it.
+- While evaluating, write tools are not offered. Evaluators see a proposal's writes after its text.
+- Before a proposal is handed in, it is assembled whole (through the submission validator, when one is set) and each write is checked. A failed write is removed so the corrected call replaces it.
+- After `write_contract.retries` corrections the task fails with the class `write_contract`, and the seat sits out that cycle.
+- An exec seat runs once and answers once, so it has no session to correct its writes in: it hands them in as the proposal's `writes`, they are checked once, and a failure fails the task with the class `write_contract`.
+- A tool declared without an effect is dispatched as a read.
+
 ## NATS Worker Lifecycle
 
 1. **Connect** -- `NatsNsedWorker::new()` connects to NATS and creates per-agent KV buckets for idempotency and scratchpad storage.

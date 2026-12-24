@@ -421,9 +421,12 @@ impl PromptSet for DefaultPromptSet {
             // A structured proposal is stored compactly on one line. Show it
             // the way it was measured, or the outline's line anchors point at
             // lines the reader was never given.
-            let rendered_content =
+            let rendered_content = format!(
+                "{}{}",
                 crate::prompts::shape::json::readable_form(&candidate.proposal.content)
-                    .unwrap_or_else(|| candidate.proposal.content.clone());
+                    .unwrap_or_else(|| candidate.proposal.content.clone()),
+                crate::agents::write_contract::render_writes(&candidate.proposal.writes)
+            );
             candidates_text.push_str(&format!(
                 "<candidate id=\"{}\" chars=\"{}\" lines=\"{}\" lead_chars=\"{}\" prose_chars=\"{}\" headings=\"{}\" code_blocks=\"{}\" list_items=\"{}\" table_rows=\"{}\">\n<outline>{}</outline>\nFINAL SOLUTION: {}\nTHOUGHT PROCESS: {}{}\n</candidate>\n\n",
                 candidate.id,
@@ -675,9 +678,12 @@ impl PromptSet for DefaultPromptSet {
             // A structured proposal is stored compactly on one line. Show it
             // the way it was measured, or the outline's line anchors point at
             // lines the reader was never given.
-            let rendered_content =
+            let rendered_content = format!(
+                "{}{}",
                 crate::prompts::shape::json::readable_form(&candidate.proposal.content)
-                    .unwrap_or_else(|| candidate.proposal.content.clone());
+                    .unwrap_or_else(|| candidate.proposal.content.clone()),
+                crate::agents::write_contract::render_writes(&candidate.proposal.writes)
+            );
             candidates_text.push_str(&format!(
                 "<candidate id=\"{}\" chars=\"{}\" lines=\"{}\" lead_chars=\"{}\" prose_chars=\"{}\" headings=\"{}\" code_blocks=\"{}\" list_items=\"{}\" table_rows=\"{}\">\n<outline>{}</outline>\nFINAL SOLUTION: {}\nTHOUGHT PROCESS: {}{}\n</candidate>\n\n",
                 candidate.id,

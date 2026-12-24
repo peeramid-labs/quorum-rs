@@ -795,6 +795,12 @@ impl Drop for CancelOnDrop {
 #[async_trait]
 impl NsedAgent for CodexAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
+        let ledger = super::write_contract::WriteLedger::for_tools(
+            &context.user_tools,
+            self.agent_config.write_contract,
+        );
+        let context = context.with_write_ledger(&ledger);
+        let context = &*context;
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let usage_key = Self::usage_key(context);
         match self
@@ -805,6 +811,12 @@ impl NsedAgent for CodexAgent {
                 thought_process,
                 content,
             } => Ok(Proposal {
+                writes: match &ledger {
+                    Some(ledger) => {
+                        super::write_contract::settle(context, &content, ledger).await?
+                    }
+                    None => Vec::new(),
+                },
                 thought_process,
                 content,
                 token_usage_stats: self.run_usage.take(&usage_key),
@@ -1155,6 +1167,46 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         assert_eq!(args[args.len() - 3..], ["resume", "T-1", "-"]);
         assert!(fake.read("stdin.2").contains("only the new turn"));
         assert!(!fake.read("stdin.2").contains("the full task"));
+    }
+
+    fn ctx_with_commit(required: bool) -> AgentContext {
+        use crate::agents::{ToolEffect, UserToolDefinition};
+        AgentContext {
+            user_tools: vec![UserToolDefinition {
+                name: "commit".into(),
+                effect: Some(ToolEffect::Write {
+                    required,
+                    check: None,
+                }),
+                ..Default::default()
+            }],
+            ..ctx()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_codex_seat_hands_in_its_recorded_writes() {
+        let fake = Fake::new();
+        fake.set("out.1", PROPOSED);
+        let agent = fake.agent(fake.config());
+
+        let proposal = agent.propose(&ctx_with_commit(false)).await.unwrap();
+        assert_eq!(proposal.content, "the answer");
+        assert!(proposal.writes.is_empty(), "no write was called");
+    }
+
+    #[tokio::test]
+    async fn a_codex_seat_missing_a_required_write_fails_with_write_contract() {
+        let fake = Fake::new();
+        fake.set("out.1", PROPOSED);
+        let agent = fake.agent(fake.config());
+
+        let err = agent.propose(&ctx_with_commit(true)).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::agents::write_contract::WriteContractExhausted>()
+                .is_some(),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

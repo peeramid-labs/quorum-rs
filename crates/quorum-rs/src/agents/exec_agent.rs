@@ -336,9 +336,9 @@ fn extract_json(raw: &str) -> Result<&str> {
 
 // ─── NsedAgent implementation ────────────────────────────────────────────────
 
-#[async_trait]
-impl NsedAgent for ExecAgent {
-    async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
+impl ExecAgent {
+    /// The proposal the subprocess wrote to stdout.
+    async fn parse_proposal(&self, context: &AgentContext) -> Result<Proposal> {
         let raw = self.run_subprocess("propose", context).await?;
         let json = extract_json(&raw).with_context(|| {
             format!(
@@ -376,6 +376,18 @@ impl NsedAgent for ExecAgent {
                 self.name, preview,
             )
         })
+    }
+}
+
+#[async_trait]
+impl NsedAgent for ExecAgent {
+    /// The subprocess runs once and answers once, so there is no session to
+    /// correct its writes in: the writes it hands in are judged once, and a
+    /// refusal fails the task.
+    async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
+        let proposal = self.parse_proposal(context).await?;
+        super::write_contract::judge_handed_in(context, &proposal, Default::default()).await?;
+        Ok(proposal)
     }
 
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
@@ -1196,5 +1208,78 @@ echo '{"thought_process":"ok","content":"survived"}'
             2,
             "Repair never drops a claim"
         );
+    }
+
+    // ── Writes handed in ─────────────────────────────────────────────────
+
+    fn write_seat(stdout: &str) -> ExecAgent {
+        ExecAgent::new(
+            "test".into(),
+            default_config(vec![
+                "bash".into(),
+                "-c".into(),
+                format!("cat >/dev/null; echo '{stdout}'"),
+            ]),
+        )
+    }
+
+    fn write_context(required: bool) -> AgentContext {
+        use crate::agents::{ToolEffect, UserToolDefinition, WriteCheck, WriteCheckKind};
+        let mut ctx = minimal_context();
+        ctx.user_tools = vec![UserToolDefinition {
+            name: "commit".into(),
+            effect: Some(ToolEffect::Write {
+                required,
+                check: Some(WriteCheck {
+                    kind: WriteCheckKind::Regex,
+                    pattern: "^feat".into(),
+                    argument: Some("message".into()),
+                    case_insensitive: false,
+                    absent: false,
+                }),
+            }),
+            ..Default::default()
+        }];
+        ctx
+    }
+
+    fn exhausted(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<crate::agents::write_contract::WriteContractExhausted>()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn an_exec_seat_hands_in_writes_that_pass() {
+        let agent = write_seat(
+            r#"{"thought_process":"t","content":"c","writes":[{"tool":"commit","arguments":{"message":"feat: x"}}]}"#,
+        );
+        let proposal = agent.propose(&write_context(true)).await.unwrap();
+        assert_eq!(proposal.writes.len(), 1);
+        assert_eq!(proposal.writes[0].tool, "commit");
+    }
+
+    #[tokio::test]
+    async fn an_exec_seat_whose_write_fails_its_check_fails_the_task() {
+        let agent = write_seat(
+            r#"{"thought_process":"t","content":"c","writes":[{"tool":"commit","arguments":{"message":"wip"}}]}"#,
+        );
+        let err = agent.propose(&write_context(false)).await.unwrap_err();
+        assert!(exhausted(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_exec_seat_missing_a_required_write_fails_the_task() {
+        let agent = write_seat(r#"{"thought_process":"t","content":"c"}"#);
+        let err = agent.propose(&write_context(true)).await.unwrap_err();
+        assert!(exhausted(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn an_exec_seat_writing_to_an_undeclared_tool_fails_the_task() {
+        let agent = write_seat(
+            r#"{"thought_process":"t","content":"c","writes":[{"tool":"commit","arguments":{}}]}"#,
+        );
+        let err = agent.propose(&minimal_context()).await.unwrap_err();
+        assert!(exhausted(&err), "{err:#}");
     }
 }

@@ -101,11 +101,14 @@ fn render_proposal(
     let snippet: String = thoughts.chars().skip(offset).take(limit).collect();
     let snippet_len = snippet.chars().count();
     let remaining = total_chars.saturating_sub(offset + snippet_len);
-    let solution = if from_line.is_some() || to_line.is_some() {
+    let mut solution = if from_line.is_some() || to_line.is_some() {
         render_content_lines(&proposal.content, from_line, to_line)
     } else {
         proposal.content.clone()
     };
+    solution.push_str(&crate::agents::write_contract::render_writes(
+        &proposal.writes,
+    ));
     let mut output = format!(
         "<proposal round=\"{}\" agent=\"{}\">\n<final_solution>{}</final_solution>\n\n<thought_process offset=\"{}\" length=\"{}\" total=\"{}\">\n{}\n",
         round, agent_id, solution, offset, snippet_len, total_chars, snippet

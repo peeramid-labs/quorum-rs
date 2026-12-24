@@ -81,6 +81,7 @@ The subprocess receives a single JSON object on stdin, then stdin is closed (EOF
 |-------|------|----------|-------------|
 | `thought_process` | `string` | Yes | Internal reasoning (visible to evaluators) |
 | `content` | `string` | Yes | The proposal content |
+| `writes` | `array` of `{tool, arguments}` | No | Calls to tools `context.user_tools` declares as writes, in order. They are checked once before the proposal is handed in; a write that fails, or a required write that is missing, fails the task with the reason `write_contract` |
 
 ### Evaluate Phase
 

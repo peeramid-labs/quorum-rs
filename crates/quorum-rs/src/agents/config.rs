@@ -372,6 +372,14 @@ pub struct AgentConfig {
     #[serde(default)]
     pub prompt_exposure_guard: bool,
 
+    /// How the agent holds its proposals' writes to the tools a task declares
+    /// as writes: the corrections it is asked for and the caps on checks.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::agents::write_contract::WriteContractConfig::is_default"
+    )]
+    pub write_contract: crate::agents::write_contract::WriteContractConfig,
+
     /// Agent middleware pipelines (`before_prompt` / `on_provider_response` /
     /// `on_completion` / `before_release`). Inert unless configured — the worker
     /// only runs a pipeline when it's non-empty, so existing agents are
@@ -1219,6 +1227,7 @@ impl Default for AgentConfig {
             provider_executed_tools: Vec::new(),
             delegated_search: None,
             prompt_exposure_guard: false,
+            write_contract: Default::default(),
             read_file_roots: Vec::new(),
             middleware: Default::default(),
             limits: None,
@@ -1921,6 +1930,10 @@ provider_config:
         assert_eq!(
             from_default.prompt_exposure_guard, from_serde.prompt_exposure_guard,
             "prompt_exposure_guard"
+        );
+        assert_eq!(
+            from_default.write_contract, from_serde.write_contract,
+            "write_contract"
         );
     }
 
