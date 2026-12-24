@@ -117,6 +117,42 @@ The `ProposerEvaluatorAgent` implements the `NsedAgent` trait with two main meth
    - Accepts a full conversation history (`Vec<ChatCompletionRequestMessage>`)
    - Used by the dashboard chat interface (`POST /api/chat`)
 
+### What a seat sends on each request
+
+A provider bills input it has read before at a lower rate when a request
+starts with the same bytes as an earlier one. A hosted seat builds its
+requests so that each one is the previous request plus new messages at its
+end, for the whole job:
+
+- **One conversation per job.** The first phase starts it with the system
+  message and the task turn. Each later phase answers the seat's last
+  submission and adds one turn: the new feedback for a proposal, the
+  candidates for an evaluation. The task, the rubric and the seat's own
+  proposals are already in the conversation and are not sent again.
+- **The same tools in every request.** The deliberation readers and both
+  submission tools are declared in every round and phase; the turn names the
+  submission tool the phase accepts. In the last steps of a tool loop the
+  tools stay, and a note says only the submission is accepted.
+- **The round at the end of the turn.** The date the task was issued opens
+  the first turn; the round, the phase and the submission tool close each
+  turn in a `<turn>` block.
+- **The scratchpad where it was written.** Notes stay as the
+  `update_scratchpad` calls that made them. A turn shows the stored scratchpad
+  again only when it differs from what the conversation holds.
+- **A cut when the window fills.** A conversation that outgrows its share of
+  the context window loses its oldest cycles at a cycle boundary to one summary
+  turn, as [compact history](compact-history-and-scratchpad-squeeze.md#in-an-append-only-conversation)
+  describes.
+- **The route's cache rules.** Where a route needs a marker to cache, or
+  keeps a conversation on one upstream by a session field, each deliberation
+  request carries them; the session field holds an opaque id of the seat and
+  the job.
+
+`AgentConfig.conversation` holds the switch and its limits. A seat whose
+conversation is gone, after a restart or in another process, starts again from
+the full prompt. To see the requests themselves, [dump the outgoing
+prompts](../how-to/dump-outgoing-prompts.md).
+
 ## NATS Worker Lifecycle
 
 1. **Connect** -- `NatsNsedWorker::new()` connects to NATS and creates per-agent KV buckets for idempotency and scratchpad storage.
