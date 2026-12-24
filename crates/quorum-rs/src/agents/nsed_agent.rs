@@ -1189,6 +1189,22 @@ impl ProposerEvaluatorAgent {
         self
     }
 
+    /// A phase's prompt as the seat sends it: the date the task was issued,
+    /// the prompt, then the turn footer with the round, the phase and the
+    /// submission tool. The date is the same through a job and leads; the
+    /// footer is what changes from one phase to the next and closes the turn.
+    fn framed_turn(&self, context: &AgentContext, prompt: &str) -> String {
+        format!(
+            "{}{prompt}{}",
+            crate::prompts::clock_block(context.issued_at.as_deref()),
+            self.prompt_set.get_turn_footer(
+                context.round_number as usize,
+                context.total_rounds as usize,
+                context.phase,
+            )
+        )
+    }
+
     /// Direct chat with the agent's LLM, using the agent's persona but
     /// bypassing NSED deliberation constraints via an "internal voice" wrapper.
     ///
@@ -1259,17 +1275,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             &context.user_injections,
             context.structured_feedback.as_ref(),
         );
-        // Dynamic round + phase go in the user message; the system message is static
-        // for prompt-cache reuse.
-        let prompt = format!(
-            "{}{}{prompt}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
+        let prompt = self.framed_turn(context, &prompt);
 
         let forced_schema = context.forced_proposal_schema.clone();
         let all_tools = self.aggregate_tools(context);
@@ -1373,16 +1379,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             context.round_number as usize,
             &context.user_injections,
         );
-        // Dynamic round + phase → user message (static system prompt for cache reuse).
-        let prompt = format!(
-            "{}{}{prompt}",
-            crate::prompts::clock_block(context.issued_at.as_deref()),
-            self.prompt_set.get_turn_header(
-                context.round_number as usize,
-                context.total_rounds as usize,
-                context.phase,
-            )
-        );
+        let prompt = self.framed_turn(context, &prompt);
 
         let all_tools = self.aggregate_tools(context);
 

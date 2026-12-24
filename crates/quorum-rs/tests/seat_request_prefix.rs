@@ -387,3 +387,47 @@ async fn tool_definitions_are_identical_in_every_request_of_a_job() {
         );
     }
 }
+
+/// The first user turn of each phase opens with the date and the task and
+/// closes with the round and phase, so the proposals of every cycle share
+/// their start up to the end of the task.
+#[tokio::test]
+async fn every_proposal_turn_opens_with_the_same_task() {
+    let sent = run_job(Path::NativeTools).await;
+    let first_turn = |request: &Sent| -> String {
+        messages(&request.body)
+            .iter()
+            .find(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let opening: Vec<String> = sent
+        .iter()
+        .filter(|r| r.phase == "propose" && r.step == 0)
+        .map(first_turn)
+        .collect();
+    assert_eq!(opening.len(), CYCLES as usize);
+    let task_end = opening[0]
+        .find("</task>")
+        .expect("the turn carries the task")
+        + "</task>".len();
+    for turn in &opening[1..] {
+        assert!(
+            common_prefix(&opening[0], turn) >= task_end,
+            "the task is not at the shared start:\n{turn}"
+        );
+    }
+    for request in sent.iter().filter(|r| r.step == 0) {
+        let turn = first_turn(request);
+        let footer = turn.find("<turn>").expect("a turn footer");
+        assert!(
+            turn[footer..].contains(&format!("Round {} of {CYCLES}.", request.cycle)),
+            "the footer states the round: {turn}"
+        );
+        assert!(
+            turn.find("<task>").is_none_or(|task| task < footer),
+            "the footer follows the task: {turn}"
+        );
+    }
+}

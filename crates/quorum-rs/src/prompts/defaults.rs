@@ -127,8 +127,8 @@ impl DefaultPromptSet {
 
 impl PromptSet for DefaultPromptSet {
     // The system message is deliberately 100% static across a session: the current
-    // round + phase (the only per-turn variance) are NOT here — they go at the top of
-    // each user message (`get_turn_header`). This keeps the system-prompt prefix
+    // round + phase (the only per-turn variance) are NOT here — they go in each user
+    // message (`get_turn_header`, `get_turn_footer`). This keeps the system-prompt prefix
     // byte-identical every turn so the KV / prompt cache is reused instead of
     // re-billed. `round_numbers` (total rounds) is fixed for a session, so it is
     // safe to keep; `_current_round` / `_phase` are ignored on purpose.
@@ -165,12 +165,12 @@ impl PromptSet for DefaultPromptSet {
         message.push_str("</identity>\n");
 
         // 3. Protocol & Rules — structure only. The current round + phase are stated
-        //    at the top of each user message (see `get_turn_header`), keeping this
+        //    in each user message (`get_turn_header`, `get_turn_footer`), keeping this
         //    prefix static; follow the `<strategy>` block matching the phase named there.
         message.push_str(&format!(
             "\n<protocol>\n\
             - **Structure**: The deliberation has {round_numbers} rounds. Each round has two phases: Proposing (submit a solution via `nsed_propose`) and Evaluating (critique peers via `nsed_evaluate`).\n\
-            - **Your current round and phase are stated at the top of each user message** — follow the matching `<strategy>` block below and call the tool named there.\n\
+            - **Your current round and phase are stated in the `<turn>` block of each user message** — follow the matching `<strategy>` block below and call the tool named there.\n\
             </protocol>\n"
         ));
 
@@ -930,6 +930,22 @@ mod tests {
         assert!(c.contains("Phase: Consensus Check"));
         assert!(c.contains("phase=\"evaluating\""));
         assert!(c.contains("nsed_evaluate"));
+    }
+
+    #[test]
+    fn the_turn_footer_closes_the_turn_with_round_phase_and_hosted_tool() {
+        let ps = DefaultPromptSet::new();
+        let p = ps.get_turn_footer(2, 5, DeliberationPhase::Proposing);
+        assert!(p.starts_with("\n\n<turn>"), "{p}");
+        assert!(p.ends_with("</turn>"), "{p}");
+        assert!(p.contains("Round 2 of 5. Phase: Proposing."));
+        assert!(p.contains("`submit_proposal`"));
+        let e = ps.get_turn_footer(3, 5, DeliberationPhase::Evaluating);
+        assert!(e.contains("Phase: Evaluating"));
+        assert!(e.contains("`submit_batch_evaluation`"));
+        let c = ps.get_turn_footer(5, 5, DeliberationPhase::ConsensusCheck);
+        assert!(c.contains("phase=\"evaluating\""));
+        assert!(c.contains("`submit_batch_evaluation`"));
     }
 
     #[test]
