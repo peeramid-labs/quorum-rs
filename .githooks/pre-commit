@@ -1,18 +1,8 @@
 #!/usr/bin/env sh
-# The Lint & Audit checks CI runs, minus clippy, cheapest first.
+# The machine-wide commit rules, then every check CI runs (scripts/pre-commit.sh).
 # Enable once per clone: git config core.hooksPath .githooks
-set -e
-
-cargo fmt --all -- --check
-
-# The advisory database moves on its own: a commit touching no manifest can
-# still be the one that lands on a red audit. Without git's hook variables:
-# cargo-deny's advisory-db fetch would otherwise run against this repository.
-echo "license & advisory audit: cargo deny check"
-env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY cargo deny check
-
-# Only a changed lockfile can add a too-young dependency.
-if git diff --cached --name-only | grep -qE '(^|/)Cargo\.lock$'; then
-  echo "Cargo.lock changed: dependency age check"
-  python3 scripts/check-dep-age.py --min-age-days 7 --target HEAD --allow-missing-metadata
+global=$(git config --global --path core.hooksPath 2>/dev/null || true)
+if [ -z "$GIT_REPO_HOOK_FROM_MACHINE" ] && [ -n "$global" ] && [ -x "$global/pre-commit" ]; then
+  GIT_MACHINE_RULES_ONLY=1 "$global/pre-commit" "$@" || exit 1
 fi
+exec scripts/pre-commit.sh

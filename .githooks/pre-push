@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+refs=$(cat)
+global=$(git config --global --path core.hooksPath 2>/dev/null || true)
+if [ -z "$GIT_REPO_HOOK_FROM_MACHINE" ] && [ -n "$global" ] && [ -x "$global/pre-push" ]; then
+  printf '%s\n' "$refs" | GIT_MACHINE_RULES_ONLY=1 "$global/pre-push" "$@" || exit 1
+fi
+exec scripts/pre-push.sh

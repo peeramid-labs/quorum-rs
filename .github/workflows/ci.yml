@@ -49,13 +49,13 @@ jobs:
           cargo deny --version
 
       - name: Check Formatting
-        run: cargo fmt --all -- --check
+        run: scripts/pre-push.sh fmt
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: scripts/pre-push.sh clippy
 
       - name: License & Advisory Audit
-        run: cargo deny check
+        run: scripts/pre-push.sh deny
 
   # ── Supply-chain freshness (only when Cargo.lock changes) ──────────
   dep-age:
@@ -250,7 +250,10 @@ jobs:
           echo "REQUIRE_FFMPEG=1" >> $GITHUB_ENV
 
       - name: Run Tests
-        run: cargo test --workspace --all-features
+        # CI set: the step uses the NATS and Postgres above instead of its own.
+        env:
+          CI: "true"
+        run: scripts/pre-push.sh test
 
       - name: Cleanup NATS and Postgres
         if: always()
