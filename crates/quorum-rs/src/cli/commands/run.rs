@@ -2,7 +2,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cli::remote::{DiscoveredPolicy, JobOutcome, RemoteOrchestrator};
-use crate::cli::request::{DeliberationRequest, build_request, build_request_raw_policy_id};
+use crate::cli::request::{
+    DeliberationRequest, Priorities, Requirements, build_request, build_request_raw_policy_id,
+    build_request_routed,
+};
 use crate::cli::thread::{Message, Thread, ThreadStore};
 use crate::cli::workspace::{OrchestratorConfig, OrchestratorMode, WorkspaceConfig};
 use crate::config::resolve_env_token;
@@ -28,6 +31,56 @@ pub enum ResumeMode {
     Latest,
 }
 
+/// What `quorum run` states about a job beyond its task.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobOptions {
+    /// How the server picks the agents; with no policy, the request names none.
+    pub router_mode: Option<String>,
+    /// What the job's agents and spending must meet.
+    pub requirements: Requirements,
+    /// How the server weighs cost, accuracy and speed.
+    pub priorities: Option<Priorities>,
+}
+
+impl JobOptions {
+    fn apply(&self, req: &mut DeliberationRequest) {
+        req.router_mode.clone_from(&self.router_mode);
+        req.requirements.clone_from(&self.requirements);
+        req.priorities = self.priorities;
+    }
+}
+
+/// Parses `--priorities COST,ACCURACY,SPEED`: three weights of zero or more.
+pub fn parse_priorities(value: &str) -> Result<Priorities, String> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    let [cost, accuracy, speed] = parts.as_slice() else {
+        return Err(format!("expected COST,ACCURACY,SPEED, got '{value}'"));
+    };
+    let weight = |name: &str, text: &str| -> Result<f32, String> {
+        match text.parse::<f32>() {
+            Ok(w) if w.is_finite() && w >= 0.0 => Ok(w),
+            _ => Err(format!(
+                "{name} must be a number of zero or more, got '{text}'"
+            )),
+        }
+    };
+    Ok(Priorities {
+        cost: weight("cost", cost)?,
+        accuracy: weight("accuracy", accuracy)?,
+        speed: weight("speed", speed)?,
+    })
+}
+
+/// Parses `--cost-ceiling`: a number of USD above zero.
+pub fn parse_cost_ceiling(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(usd),
+        _ => Err(format!(
+            "expected a number of USD above zero, got '{value}'"
+        )),
+    }
+}
+
 /// A short thread subject from the first line of the task, truncated.
 fn thread_subject(task: &str) -> String {
     let first = task.lines().next().unwrap_or("").trim();
@@ -50,6 +103,7 @@ pub async fn run(
     output_file: Option<&Path>,
     force_output: bool,
     resume: Option<ResumeMode>,
+    job: &JobOptions,
 ) -> ExitCode {
     if !files.is_empty() {
         eprintln!(
@@ -124,6 +178,19 @@ pub async fn run(
                 }
             }
         }
+    } else if let Some(mode) = job.router_mode.as_deref() {
+        match resolve_orchestrator(&config, room_flag) {
+            Ok((orch_name, orch)) => ResolvedRun {
+                req: build_request_routed(mode, submit_task),
+                orch_name,
+                orch,
+                role_policy: None,
+            },
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
         match resolve_room_run(&config, base_dir, room_flag, submit_task) {
             Ok(result) => result,
@@ -186,9 +253,15 @@ pub async fn run(
     // Read access to the directories this workspace shares (`quorum tui` →
     // Workspace), answered from here while the job runs.
     let mut req = resolved.req;
+    job.apply(&mut req);
     let local_tools = crate::cli::local_tools::offer_from_env(&mut req);
-    let job_id = match client.submit(&req).await {
-        Ok(id) => {
+    let job_id = match client.submit_job(&req).await {
+        Ok(answer) if answer.awaiting_approval => {
+            eprintln!("{}", waiting_for_approval(&answer));
+            return ExitCode::FAILURE;
+        }
+        Ok(answer) => {
+            let id = answer.job_id;
             eprintln!("Job submitted: {id}");
             crate::cli::local_tools::answer_job(&client, &id, local_tools.as_ref());
             id
@@ -399,6 +472,20 @@ fn resolve_adhoc_run<'a>(
             }
         ))
     }
+}
+
+/// What `quorum run` prints for a job that waits for approval.
+fn waiting_for_approval(answer: &crate::cli::remote::SubmitAnswer) -> String {
+    let why = match (answer.predicted_cost, answer.cost_ceiling) {
+        (Some(cost), Some(ceiling)) => {
+            format!("its predicted cost of {cost:.4} USD is above the limit of {ceiling:.4} USD")
+        }
+        _ => "its predicted cost is above its limit".to_string(),
+    };
+    format!(
+        "Job {} waits for approval: {why}. Nothing runs until it is approved.",
+        answer.job_id
+    )
 }
 
 /// Find a remote policy's hash id by its human label (`name`), falling back
@@ -983,5 +1070,133 @@ mod tests {
     fn resolve_field_literal_value() {
         let result = resolve_orch_field(&Some("http://localhost".into()), "address", "orch1");
         assert_eq!(result.unwrap(), "http://localhost");
+    }
+
+    // ── job options ──
+
+    #[test]
+    fn priorities_parse_as_three_weights() {
+        assert_eq!(
+            parse_priorities("1, 0.5,0").unwrap(),
+            Priorities {
+                cost: 1.0,
+                accuracy: 0.5,
+                speed: 0.0
+            }
+        );
+        assert!(parse_priorities("1,0.5").is_err());
+        assert!(parse_priorities("1,0.5,0,2").is_err());
+        assert!(parse_priorities("1,-1,0").unwrap_err().contains("accuracy"));
+        assert!(parse_priorities("x,0,0").unwrap_err().contains("cost"));
+        assert!(parse_priorities("0,0,inf").unwrap_err().contains("speed"));
+    }
+
+    #[test]
+    fn a_cost_ceiling_is_a_number_of_usd_above_zero() {
+        assert_eq!(parse_cost_ceiling("0.05").unwrap(), 0.05);
+        for bad in ["0", "-1", "NaN", "inf", "five"] {
+            assert!(parse_cost_ceiling(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn job_options_reach_the_request() {
+        let job = JobOptions {
+            router_mode: Some("sphera".into()),
+            requirements: Requirements {
+                regions: vec!["eu".into()],
+                cost_ceiling: Some(0.05),
+                ..Default::default()
+            },
+            priorities: Some(Priorities {
+                cost: 1.0,
+                accuracy: 0.0,
+                speed: 0.0,
+            }),
+        };
+        let mut req = build_request_raw_policy_id(&"a".repeat(64), "task");
+        job.apply(&mut req);
+        assert_eq!(req.router_mode, job.router_mode);
+        assert_eq!(req.requirements, job.requirements);
+        assert_eq!(req.priorities, job.priorities);
+    }
+
+    #[test]
+    fn a_job_that_waits_names_its_cost_and_limit() {
+        let answer = crate::cli::remote::SubmitAnswer {
+            job_id: "job-9".into(),
+            awaiting_approval: true,
+            predicted_cost: Some(0.03),
+            cost_ceiling: Some(0.01),
+        };
+        assert_eq!(
+            waiting_for_approval(&answer),
+            "Job job-9 waits for approval: its predicted cost of 0.0300 USD is above the \
+             limit of 0.0100 USD. Nothing runs until it is approved."
+        );
+        let bare = crate::cli::remote::SubmitAnswer {
+            predicted_cost: None,
+            ..answer
+        };
+        assert!(waiting_for_approval(&bare).contains("its predicted cost is above its limit"));
+    }
+
+    #[tokio::test]
+    async fn run_sends_a_routed_request_with_a_region_and_a_limit_and_stops_when_the_job_waits() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/deliberation"))
+            .and(body_partial_json(serde_json::json!({
+                "router_mode": "sphera",
+                "user_query": "task",
+                "requirements": {"regions": ["eu"], "cost_ceiling": 0.01}
+            })))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "job_id": "job-9",
+                "awaiting_approval": true,
+                "predicted_cost": 0.03,
+                "cost_ceiling": 0.01
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("nsed.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "orchestrators:\n  main:\n    mode: remote\n    address: \"{}\"\n    token: \"t\"\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        let job = JobOptions {
+            router_mode: Some("sphera".into()),
+            requirements: Requirements {
+                regions: vec!["eu".into()],
+                cost_ceiling: Some(0.01),
+                ..Default::default()
+            },
+            priorities: None,
+        };
+
+        let code = run(
+            &config,
+            "task",
+            None,
+            None,
+            &[],
+            None,
+            None,
+            false,
+            None,
+            &job,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }
