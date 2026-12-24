@@ -173,6 +173,15 @@ jobs:
           else
             PREV_REF="$PREV_TAG"
           fi
+          # A changelog-base/* tag marks a commit from which the history was
+          # re-applied as clean commits (it restores a released tree). When
+          # the previous release is its ancestor, the commits since that
+          # release are the ones above the base: read those, not the old
+          # ones below it.
+          CHANGELOG_BASE=$(git tag --merged HEAD --list 'changelog-base/*' --sort=-creatordate | head -1 || true)
+          if [ -n "$CHANGELOG_BASE" ] && { [ -z "$PREV_TAG" ] || git merge-base --is-ancestor "$PREV_TAG" "$CHANGELOG_BASE"; }; then
+            PREV_REF="$CHANGELOG_BASE"
+          fi
           RANGE="${PREV_REF}..HEAD"
 
           COMMITS=$(git log "$RANGE" --format="%s" 2>/dev/null \
@@ -358,9 +367,19 @@ jobs:
           # final release notes come out nearly empty. A stable `vX.Y.Z`-style
           # tag is the right lower bound; before the first one exists, fall
           # back to the full history.
-          LAST_STABLE=$(git tag --merged HEAD --list --sort=-version:refname \
-            | grep -E '^([a-z0-9_-]+-)?v?[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          # Only this release's own tags: the tag list mixes `v*` and
+          # `<crate>-v*`, and a version sort across both picks the wrong one.
+          if [ "$CRATE" = "all" ]; then STABLE_PATTERN='v[0-9]*'; else STABLE_PATTERN="${CRATE}-v[0-9]*"; fi
+          LAST_STABLE=$(git tag --merged HEAD --list --sort=-version:refname "$STABLE_PATTERN" \
+            | grep -E 'v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
           if [ -n "$LAST_STABLE" ]; then RANGE="${LAST_STABLE}..HEAD"; else RANGE="HEAD"; fi
+          # Start at a changelog-base/* tag above the last stable release,
+          # as the bump step does, so the section lists the re-applied
+          # commits and not the history they replace.
+          CHANGELOG_BASE=$(git tag --merged HEAD --list 'changelog-base/*' --sort=-creatordate | head -1 || true)
+          if [ -n "$CHANGELOG_BASE" ] && { [ -z "$LAST_STABLE" ] || git merge-base --is-ancestor "$LAST_STABLE" "$CHANGELOG_BASE"; }; then
+            RANGE="${CHANGELOG_BASE}..HEAD"
+          fi
           echo "STEP: changelog range=${RANGE} (last stable tag: ${LAST_STABLE:-none})"
 
           NEW_SECTION=$(git-cliff --tag "$TAG" "$RANGE" --strip header 2>/dev/null || true)
