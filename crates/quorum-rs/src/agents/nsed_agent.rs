@@ -3076,19 +3076,25 @@ fn extract_evaluation_sections(text: &str) -> String {
 }
 
 /// What a call would cost at the seat's configured rates, for a call the
-/// provider did not price. Cached prompt tokens are counted at the full input
-/// rate: the seat's config has no cache rate, and a fallback that guesses low
-/// would give work away. `None` when the seat has no price at all.
+/// provider did not price. Cached prompt tokens count at the seat's cached
+/// input rate when it has one, else at the full input rate: a fallback that
+/// guesses low would give work away. `None` when the seat has no price at all.
 fn configured_cost_usd(
     agent_config: &AgentConfig,
     input_tokens: u32,
+    cached_tokens: u32,
     output_tokens: u32,
 ) -> Option<f64> {
     if agent_config.input_price_per_mtok.is_none() && agent_config.output_price_per_mtok.is_none() {
         return None;
     }
+    let input_rate = agent_config.input_price_per_mtok.unwrap_or(0.0);
+    let (cached_rate, cached) = match agent_config.cached_input_price_per_mtok {
+        Some(rate) => (rate, cached_tokens.min(input_tokens)),
+        None => (input_rate, 0),
+    };
     let input_micro_usd =
-        agent_config.input_price_per_mtok.unwrap_or(0.0) * f64::from(input_tokens);
+        input_rate * f64::from(input_tokens - cached) + cached_rate * f64::from(cached);
     let output_micro_usd =
         agent_config.output_price_per_mtok.unwrap_or(0.0) * f64::from(output_tokens);
     Some((input_micro_usd + output_micro_usd) / 1_000_000.0)
@@ -3869,6 +3875,7 @@ async fn react_loop(
             .price_unreported(configured_cost_usd(
                 agent_config,
                 input_tokens,
+                completion.provider_usage.cached_tokens.unwrap_or(0),
                 output_tokens,
             ));
         total_provider_usage.accumulate(&completion.provider_usage);
@@ -9032,6 +9039,35 @@ mod tests {
         // + 400 output × $10/M.
         let estimated = usage.estimated_cost_usd.expect("the silent call is priced");
         assert!((estimated - 0.008).abs() < 1e-12, "{estimated}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_call_prices_its_cached_tokens_at_the_seats_cached_rate() {
+        let reply = ScriptedReply {
+            proposal_args: Some(VALID_PROPOSAL),
+            text: "",
+            prompt_tokens: 2000,
+            completion_tokens: 400,
+            cached_tokens: 1500,
+            reported_cost_usd: None,
+        };
+        let mut agent = proposer_with(vec![reply], Some(2.0), Some(10.0));
+        agent.config.cached_input_price_per_mtok = Some(0.2);
+        let proposal = crate::agents::NsedAgent::propose(&agent, &seat_context())
+            .await
+            .expect("parses");
+        let usage = proposal.token_usage_stats.expect("usage");
+        let config = &agent.config;
+        let expected = ((2000.0 - 1500.0) * config.input_price_per_mtok.unwrap()
+            + 1500.0 * config.cached_input_price_per_mtok.unwrap()
+            + 400.0 * config.output_price_per_mtok.unwrap())
+            / 1_000_000.0;
+        let estimated = usage.estimated_cost_usd.expect("priced");
+        assert!(
+            (estimated - expected).abs() < 1e-12,
+            "{estimated} vs {expected}"
+        );
+        assert_eq!(usage.cached_tokens, Some(1500));
     }
 
     /// With no price on file a silent call cannot be valued: the seat says so

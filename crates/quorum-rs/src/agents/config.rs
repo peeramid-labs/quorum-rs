@@ -271,6 +271,11 @@ pub struct AgentConfig {
     /// USD per million output tokens. Used for cost estimation in budget reporting.
     #[serde(default)]
     pub output_price_per_mtok: Option<f64>,
+    /// USD per million input tokens the provider served from its cache. When
+    /// set, a call the provider did not price counts its cached tokens at this
+    /// rate; unset, they count at `input_price_per_mtok`.
+    #[serde(default)]
+    pub cached_input_price_per_mtok: Option<f64>,
     /// Characters per token for heuristic estimation when the provider doesn't return
     /// usage stats. Deserialized as `Option<f64>` (None when absent in config).
     /// The runtime fallback of 4.0 (English approximation) is applied at the call
@@ -1258,6 +1263,7 @@ impl Default for AgentConfig {
             reasoning_effort: None,
             tool_format: None,
             input_price_per_mtok: None,
+            cached_input_price_per_mtok: None,
             output_price_per_mtok: None,
             chars_per_token: None,
             orchestrators: Vec::new(),

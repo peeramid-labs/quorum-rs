@@ -584,3 +584,49 @@ async fn nous_tool_requests_extend_the_previous_request() {
     let sent = assert_job_is_append_only(Path::NousTools).await;
     assert_turns_alternate(&sent);
 }
+
+#[tokio::test]
+async fn a_seat_reports_the_cached_input_its_provider_counted() {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let seat = ProposerEvaluatorAgent::new(
+        Path::NativeTools.config(),
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let store = Arc::new(common::JobStore::default());
+    endpoint.script(propose_script(1));
+    let own = seat
+        .propose(&propose_context(1, &store, None))
+        .await
+        .expect("propose");
+    let proposed = endpoint.bodies().len();
+    endpoint.script(evaluate_script(1));
+    let evaluations = seat
+        .evaluate(&evaluate_context(1, &store, &own))
+        .await
+        .expect("evaluate");
+
+    let bodies = endpoint.bodies();
+    let counted: u32 = (proposed..bodies.len())
+        .map(|i| {
+            (common_prefix(&prompt_text(&bodies[i - 1]), &prompt_text(&bodies[i]))
+                / common::CHARS_PER_TOKEN) as u32
+        })
+        .sum();
+    let reported = evaluations[0]
+        .1
+        .token_usage
+        .as_ref()
+        .and_then(|u| u.cached_tokens);
+    assert!(
+        counted > 0,
+        "the evaluation repeats the proposal's requests"
+    );
+    assert_eq!(reported, Some(counted));
+}
