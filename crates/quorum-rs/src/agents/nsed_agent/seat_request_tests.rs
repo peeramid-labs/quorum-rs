@@ -88,3 +88,24 @@ fn a_seat_s_conversation_id_is_stable_per_job_and_seat() {
     assert_ne!(one, two);
     assert_eq!(one, super::cache_session_id("job-gap", "Seat_A"));
 }
+
+#[test]
+fn a_call_repeats_only_what_an_earlier_cycle_called_with_the_same_arguments() {
+    let call = |args: &str, round| {
+        super::repeats_an_earlier_cycle("job-repeat", "Seat_R", "read_file", args, round)
+    };
+    assert!(!call(r#"{"path": "a.rs", "offset": 0}"#, 1));
+    assert!(!call(r#"{"path": "a.rs", "offset": 0}"#, 1), "same cycle");
+    assert!(
+        call(r#"{"offset": 0, "path": "a.rs"}"#, 2),
+        "keys in another order"
+    );
+    assert!(!call(r#"{"path": "b.rs"}"#, 2), "other arguments");
+    assert!(!super::repeats_an_earlier_cycle(
+        "job-repeat",
+        "Seat_S",
+        "read_file",
+        r#"{"path": "a.rs", "offset": 0}"#,
+        2
+    ));
+}

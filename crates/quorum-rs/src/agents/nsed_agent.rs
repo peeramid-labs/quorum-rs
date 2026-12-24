@@ -874,6 +874,7 @@ fn emit_context_assembled(
             longest_request_gap_ms: tracked
                 .and_then(|u| u.longest_gap_secs)
                 .map(|secs| (secs * 1000.0).round() as u64),
+            repeated_tool_calls: tracked.map(|u| u.repeated_tool_calls),
         }
     );
 }
@@ -1733,6 +1734,55 @@ pub(crate) fn cache_session_id(job: &str, seat: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{job}\u{0}{seat}").as_bytes());
     hex::encode(&digest[..16])
+}
+
+/// Whether `seat` already called `tool` with these arguments in an earlier
+/// cycle of `job` than `round`, and notes this call. Arguments compare as
+/// JSON with their keys in order. Process-local and bounded: a job whose
+/// phases run in different processes, or whose entry was dropped, counts
+/// fewer repeats than there were.
+fn repeats_an_earlier_cycle(
+    job: &str,
+    seat: &str,
+    tool: &str,
+    arguments: &str,
+    round: u32,
+) -> bool {
+    static CALLS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, HashMap<String, u32>>>> =
+        std::sync::OnceLock::new();
+    const HELD: usize = 4096;
+    let normalised = serde_json::from_str::<Value>(arguments)
+        .map(|v| sorted_keys(&v).to_string())
+        .unwrap_or_else(|_| arguments.trim().to_string());
+    let Ok(mut calls) = CALLS.get_or_init(Default::default).lock() else {
+        return false;
+    };
+    if calls.len() > HELD {
+        calls.clear();
+    }
+    let first = *calls
+        .entry(format!("{job}\u{0}{seat}"))
+        .or_default()
+        .entry(format!("{tool}\u{0}{normalised}"))
+        .or_insert(round);
+    first < round
+}
+
+/// `value` with every object's keys in sorted order.
+fn sorted_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), sorted_keys(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 /// The names of the submission tools, in the order a request declares them.
@@ -4124,6 +4174,17 @@ async fn react_loop(
 
                 // Increment tool usage stats
                 *tool_usage_stats.entry(tool_name.clone()).or_insert(0) += 1;
+                if let Some(job) = context.session_id.as_deref()
+                    && repeats_an_earlier_cycle(
+                        job,
+                        &agent_config.name,
+                        tool_name,
+                        &tool_call.function.arguments,
+                        context.round_number,
+                    )
+                {
+                    cache_usage.repeated_tool_calls += 1;
+                }
 
                 let tool_exec_start = std::time::Instant::now();
                 // Armed for the duration of the call: if this task is abandoned

@@ -88,6 +88,7 @@ pub struct CacheUsage {
     pub reads_expected: u32,
     pub reads: u32,
     pub longest_gap_secs: Option<f64>,
+    pub repeated_tool_calls: u32,
 }
 
 impl CacheUsage {
@@ -108,6 +109,7 @@ impl CacheUsage {
         self.reads_expected += other.reads_expected;
         self.reads += other.reads;
         self.longest_gap_secs = max_gap(self.longest_gap_secs, other.longest_gap_secs);
+        self.repeated_tool_calls += other.repeated_tool_calls;
     }
 }
 

@@ -685,6 +685,12 @@ pub struct DeliberationContextAssembled {
     /// job, up to and including this call, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longest_request_gap_ms: Option<u64>,
+    /// Tool calls of this call whose tool and arguments the seat already
+    /// called in an earlier cycle of the job. Counted in the seat's process,
+    /// so it under-counts when the phases of a job run in different
+    /// processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_tool_calls: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1986,6 +1992,7 @@ mod tests {
             cache_reads_expected: None,
             cache_reads: None,
             longest_request_gap_ms: None,
+            repeated_tool_calls: None,
         });
         let json = serde_json::to_string(&evt).unwrap();
         let back: TelemetryEvent = serde_json::from_str(&json).unwrap();
@@ -2230,6 +2237,7 @@ mod tests {
                 cache_reads_expected: None,
                 cache_reads: None,
                 longest_request_gap_ms: None,
+                repeated_tool_calls: None,
             }),
             TelemetryEvent::RetryLoopAttempt(RetryLoopAttempt {
                 common: sample_agent_common(),

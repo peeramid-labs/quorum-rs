@@ -367,6 +367,7 @@ const COUNTERS: &[&str] = &[
     "cache_reads_expected",
     "cache_reads",
     "longest_request_gap_ms",
+    "repeated_tool_calls",
 ];
 
 /// A propose phase of three requests on a caching route, with the seat's
@@ -441,6 +442,7 @@ async fn a_phase_reports_the_cache_use_of_its_requests() {
         "the endpoint counts the shared prefix"
     );
     assert!(event["longest_request_gap_ms"].is_u64());
+    assert_eq!(event["repeated_tool_calls"], 0, "one cycle repeats nothing");
     let usage = proposal.token_usage_stats.expect("usage");
     assert!(usage.cached_tokens.is_some_and(|n| n > 0));
 }
