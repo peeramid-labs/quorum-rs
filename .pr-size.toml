@@ -1,0 +1,7 @@
+# The pull-request size warning, read by scripts/pr-size.sh. Same keys as the
+# Rust project's bot (rustbot); each array on one line. An exclude-files entry
+# that ends in "/*" leaves that directory out at any depth.
+[large-pull-requests]
+threshold = 300
+exclude-titles = ["subtree sync"]
+exclude-files = ["tests/*"]

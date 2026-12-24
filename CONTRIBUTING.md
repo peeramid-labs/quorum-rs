@@ -102,6 +102,10 @@ perf: batch KV reads in history retrieval
   (licenses and advisories) and, when `Cargo.lock` is staged, the
   dependency age check: CI's Lint & Audit job minus clippy.
   `commit-msg` runs your global `core.hooksPath` hook, if any.
+- **PR size** — `pr-size.yml` warns about a pull request that changes
+  more than 300 lines, files under any `tests/` directory not counted;
+  it only warns and never blocks (`scripts/pr-size.sh origin/dev` shows
+  the count, `.pr-size.toml` holds the numbers).
 
 ## Branch Workflow
 

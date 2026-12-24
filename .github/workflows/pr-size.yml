@@ -1,0 +1,29 @@
+# Warns when a pull request changes more lines than .pr-size.toml allows
+# (additions plus deletions, tests left out), as the Rust project's bot does.
+# It never fails: scripts/pr-size.sh always exits 0, and its "warning: " line
+# becomes the run's warning annotation. "edited" is here so a new title is seen.
+name: PR Size
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-size:
+    name: Check PR Size
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Count changed lines
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: scripts/pr-size.sh "origin/$BASE_REF" "$PR_TITLE" | sed 's/^warning: /::warning::/'
