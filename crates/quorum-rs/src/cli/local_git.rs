@@ -358,6 +358,7 @@ impl LocalTools {
                 "required": ["command"]
             })),
             strict: Some(false),
+            ..Default::default()
         })
     }
 

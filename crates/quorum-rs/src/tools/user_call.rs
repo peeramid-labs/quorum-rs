@@ -137,6 +137,7 @@ mod tests {
             description: description.to_string(),
             parameters,
             strict,
+            ..Default::default()
         };
         UserCallTool::new(def, handler, round, phase)
     }

@@ -53,6 +53,7 @@ fn ask_user_def() -> UserToolDefinition {
             "required": ["question"]
         })),
         strict: None,
+        ..Default::default()
     }
 }
 

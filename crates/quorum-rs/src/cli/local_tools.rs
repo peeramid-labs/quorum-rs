@@ -299,6 +299,7 @@ impl LocalTools {
                     }
                 })),
                 strict: Some(false),
+                ..Default::default()
             },
             UserToolDefinition {
                 name: READ_FILE.to_string(),
@@ -330,6 +331,7 @@ impl LocalTools {
                     "required": ["path"]
                 })),
                 strict: Some(false),
+                ..Default::default()
             },
             UserToolDefinition {
                 name: FIND_FILES.to_string(),
@@ -360,6 +362,7 @@ impl LocalTools {
                     "required": ["query"]
                 })),
                 strict: Some(false),
+                ..Default::default()
             },
             UserToolDefinition {
                 name: GREP.to_string(),
@@ -372,6 +375,7 @@ impl LocalTools {
                 ),
                 parameters: grep_params,
                 strict: Some(false),
+                ..Default::default()
             },
         ];
         defs.extend(self.git_definition());
