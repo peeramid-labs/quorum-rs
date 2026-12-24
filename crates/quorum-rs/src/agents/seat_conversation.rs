@@ -29,7 +29,32 @@ pub struct SeatConversation {
     pub has_evaluated: bool,
     /// Times the prefix was broken: a changed tool block or a cut.
     pub resets: u32,
+    /// Index just past the first task turn, which a cut keeps.
+    pub first_turn_end: usize,
+    /// Index of the turn that opens each cycle after the first.
+    pub cycle_starts: Vec<usize>,
+    /// Whether a summary of removed cycles follows the first task turn.
+    pub has_summary: bool,
+    /// What the seat submitted in each cycle a cut removed.
+    pub removed_submissions: Vec<String>,
+    /// Whether the seat asked for room, so the next cycle boundary cuts.
+    pub cut_requested: bool,
 }
+
+/// When a held conversation is cut, as shares of the seat's context window.
+#[derive(Debug, Clone, Copy)]
+pub struct CutLimits {
+    /// The seat's context window in tokens; zero or less when unknown.
+    pub context_window: i32,
+    pub chars_per_token: f64,
+    /// A conversation larger than this share of the window is cut.
+    pub threshold: f64,
+    /// A cut removes cycles until the conversation is no larger than this
+    /// share.
+    pub target: f64,
+}
+
+const SUMMARY_SUBMISSION_CHARS: usize = 600;
 
 impl SeatConversation {
     /// The messages of the next request: the conversation, its last
@@ -66,10 +91,122 @@ impl SeatConversation {
         if !self.tool_block.is_empty() && self.tool_block != tool_block {
             self.resets += 1;
         }
+        if self.first_turn_end == 0 {
+            self.first_turn_end = messages
+                .iter()
+                .position(|m| matches!(m, ChatCompletionRequestMessage::User(_)))
+                .map_or(0, |i| i + 1);
+        }
         self.messages = messages;
         self.tool_block = tool_block;
         self.shown_scratchpad = shown_scratchpad;
     }
+
+    /// The conversation's size in tokens, estimated from its characters.
+    fn tokens(&self, chars_per_token: f64) -> f64 {
+        let chars = serde_json::to_string(&self.messages).map_or(0, |s| s.len());
+        (chars + self.tool_block.len()) as f64 / chars_per_token.max(0.1)
+    }
+
+    /// At a cycle boundary, cuts the oldest whole cycles when the
+    /// conversation is over `limits.threshold` of the window or the seat
+    /// asked for room: they give way to one summary of what the seat
+    /// submitted in them and its scratchpad. The tool block, the system
+    /// message, the first task turn and the most recent cycle stay. Returns
+    /// whether it cut.
+    pub fn cut_at_cycle_boundary(&mut self, limits: &CutLimits, scratchpad: &str) -> bool {
+        let requested = std::mem::take(&mut self.cut_requested);
+        let window = f64::from(limits.context_window.max(0));
+        let size = self.tokens(limits.chars_per_token);
+        let over = window > 0.0 && size > window * limits.threshold;
+        if !(over || requested) || self.cycle_starts.is_empty() || self.first_turn_end == 0 {
+            return false;
+        }
+        let body_start = self.first_turn_end;
+        let chars_per_token = limits.chars_per_token.max(0.1);
+        let removed_tokens = |end: usize| {
+            serde_json::to_string(&self.messages[body_start..end]).map_or(0, |s| s.len()) as f64
+                / chars_per_token
+        };
+        let last = self.cycle_starts.len() - 1;
+        let keep_from = (0..=last)
+            .find(|&k| {
+                window > 0.0
+                    && size - removed_tokens(self.cycle_starts[k]) <= window * limits.target
+            })
+            .unwrap_or(last);
+        let end = self.cycle_starts[keep_from];
+
+        let removed: Vec<ChatCompletionRequestMessage> =
+            self.messages.drain(body_start..end).collect();
+        let removed = if self.has_summary {
+            &removed[1..]
+        } else {
+            &removed[..]
+        };
+        self.removed_submissions
+            .extend(removed.iter().filter_map(submitted_proposal));
+        self.messages
+            .insert(body_start, self.summary_turn(scratchpad));
+        self.has_summary = true;
+        self.cycle_starts = self.cycle_starts[keep_from + 1..]
+            .iter()
+            .map(|start| start - end + body_start + 1)
+            .collect();
+        self.resets += 1;
+        true
+    }
+
+    /// The turn that stands for the removed cycles, in the seat's own voice
+    /// so that user and assistant turns keep alternating.
+    fn summary_turn(&self, scratchpad: &str) -> ChatCompletionRequestMessage {
+        let submitted: String = self
+            .removed_submissions
+            .iter()
+            .map(|s| format!("<submitted>{s}</submitted>\n"))
+            .collect();
+        ChatCompletionRequestMessage::Assistant(
+            async_openai::types::ChatCompletionRequestAssistantMessage {
+                content: Some(
+                    format!(
+                        "<earlier_cycles>\nThe earliest cycles of this conversation were \
+                         removed to keep it inside my context window. What I submitted in \
+                         them, oldest first, and my scratchpad:\n{submitted}<scratchpad>\n\
+                         {scratchpad}\n</scratchpad>\n</earlier_cycles>"
+                    )
+                    .into(),
+                ),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// The solution a removed message submitted, shortened, when it is a
+/// proposal submission.
+fn submitted_proposal(message: &ChatCompletionRequestMessage) -> Option<String> {
+    let ChatCompletionRequestMessage::Assistant(turn) = message else {
+        return None;
+    };
+    let submitted =
+        match turn
+            .tool_calls
+            .iter()
+            .flatten()
+            .find(|c| c.function.name == "submit_proposal")
+        {
+            Some(call) => serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                .ok()
+                .and_then(|args| args["solution_content"].as_str().map(str::to_string))
+                .unwrap_or_else(|| call.function.arguments.clone()),
+            None => match &turn.content {
+                Some(async_openai::types::ChatCompletionRequestAssistantMessageContent::Text(
+                    text,
+                )) if text.contains("submit_proposal") => text.clone(),
+                _ => return None,
+            },
+        };
+    Some(submitted.chars().take(SUMMARY_SUBMISSION_CHARS).collect())
 }
 
 /// Answers the submission call that ends `messages`, when the last message

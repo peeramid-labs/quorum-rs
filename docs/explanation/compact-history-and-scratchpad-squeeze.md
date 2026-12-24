@@ -156,6 +156,27 @@ Two safety nets layer over the basic check:
   `max_scratchpad_size`. A too-large candidate that the squeezer
   can't shrink stays unpersisted so it doesn't re-bloat the next turn.
 
+## In an append-only conversation
+
+A seat whose requests are append-only
+(`AgentConfig.conversation.append_only_requests`) never rewrites a message
+it has sent, so a fold in the middle of the history is not available to it.
+Its job conversation is cut instead, at the boundary between two cycles:
+
+- A cut happens when the conversation is larger than
+  `conversation.cut_threshold` of the context window, when the seat called
+  `compact_history`, or when a request reached 90% of the window.
+- The oldest whole cycles go, until the conversation is no larger than
+  `conversation.cut_target` of the window; the most recent cycle stays.
+- One summary turn takes their place, right after the first task turn: what
+  the seat submitted in each removed cycle and its scratchpad. A later cut
+  replaces that summary with one that covers every cycle removed so far.
+- The tool block, the system message and the first task turn stay byte for
+  byte, and the requests after a cut extend each other again.
+
+`compact_history` stays in the tool block, so the block is the same in every
+request; its answer says the cut is scheduled for the next cycle boundary.
+
 ## What this does not solve
 
 - It does not reduce the size of any single tool call. That's the

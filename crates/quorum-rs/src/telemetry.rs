@@ -648,6 +648,10 @@ pub struct DeliberationContextAssembled {
     pub candidates_count: u32,
     #[serde(default)]
     pub previous_round_matrix_included: bool,
+    /// Times this seat's conversation in the job lost the prefix it had sent:
+    /// a changed tool block or a cut of its oldest cycles.
+    #[serde(default)]
+    pub conversation_resets: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1945,6 +1949,7 @@ mod tests {
             prior_critiques_count: 2,
             candidates_count: 3,
             previous_round_matrix_included: true,
+            conversation_resets: 0,
         });
         let json = serde_json::to_string(&evt).unwrap();
         let back: TelemetryEvent = serde_json::from_str(&json).unwrap();
@@ -2177,6 +2182,7 @@ mod tests {
                 prior_critiques_count: 0,
                 candidates_count: 0,
                 previous_round_matrix_included: false,
+                conversation_resets: 0,
             }),
             TelemetryEvent::RetryLoopAttempt(RetryLoopAttempt {
                 common: sample_agent_common(),

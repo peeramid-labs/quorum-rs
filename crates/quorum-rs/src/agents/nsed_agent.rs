@@ -841,6 +841,9 @@ pub struct AgentResponse {
     /// provider reports one. Recorded so a completed deliberation can answer
     /// where it ran, rather than only which endpoints it was allowed to use.
     pub served_by: Option<String>,
+    /// Whether the seat asked for room in an append-only conversation: the
+    /// next cycle boundary cuts its oldest cycles.
+    pub cut_requested: bool,
 }
 
 /// Emit a [`DeliberationContextAssembled`](crate::telemetry::DeliberationContextAssembled)
@@ -850,6 +853,7 @@ fn emit_context_assembled(
     context: &AgentContext,
     final_scratchpad: Option<&str>,
     candidates_count: u32,
+    conversation_resets: u32,
 ) {
     let written = final_scratchpad.filter(|s| !s.is_empty());
     let chars = |s: &str| s.chars().count() as u32;
@@ -864,6 +868,7 @@ fn emit_context_assembled(
             prior_critiques_count: context.previous_critiques.len() as u32,
             candidates_count,
             previous_round_matrix_included: context.previous_round_matrix.is_some(),
+            conversation_resets,
         }
     );
 }
@@ -1215,33 +1220,29 @@ impl ProposerEvaluatorAgent {
         mut conversation: SeatConversation,
         response: &AgentResponse,
         tool_block: String,
-    ) {
+    ) -> u32 {
         let Some(job) = self.conversation_job(context) else {
-            return;
+            return 0;
         };
+        conversation.cut_requested |= response.cut_requested;
         conversation.record(
             response.history.clone(),
             tool_block,
             response.final_scratchpad.clone().unwrap_or_default(),
         );
+        let resets = conversation.resets;
         self.conversations.keep(
             job,
             &self.config.name,
             conversation,
             self.config.conversation.retained_conversations,
         );
+        resets
     }
 
-    /// The turn a later phase adds to a held conversation: the phase's
-    /// prompt, the stored scratchpad when it differs from what the
-    /// conversation shows, then the turn footer.
-    async fn continued_turn(
-        &self,
-        context: &AgentContext,
-        held: &SeatConversation,
-        prompt: &str,
-    ) -> String {
-        let stored = match &context.store {
+    /// The seat's scratchpad as the job's store holds it.
+    async fn stored_scratchpad(&self, context: &AgentContext) -> String {
+        match &context.store {
             Some(store) => store
                 .get(&self.config.name)
                 .await
@@ -1249,11 +1250,32 @@ impl ProposerEvaluatorAgent {
                 .flatten()
                 .unwrap_or_default(),
             None => String::new(),
-        };
+        }
+    }
+
+    fn cut_limits(&self) -> super::seat_conversation::CutLimits {
+        super::seat_conversation::CutLimits {
+            context_window: self.config.context_window,
+            chars_per_token: self.config.chars_per_token.unwrap_or(4.0),
+            threshold: self.config.conversation.cut_threshold,
+            target: self.config.conversation.cut_target,
+        }
+    }
+
+    /// The turn a later phase adds to a held conversation: the phase's
+    /// prompt, the stored scratchpad when it differs from what the
+    /// conversation shows, then the turn footer.
+    fn continued_turn(
+        &self,
+        context: &AgentContext,
+        held: &SeatConversation,
+        stored: &str,
+        prompt: &str,
+    ) -> String {
         let scratchpad = if stored == held.shown_scratchpad {
             String::new()
         } else {
-            scratchpad_block(&stored)
+            scratchpad_block(stored)
         };
         format!(
             "{prompt}{scratchpad}{}",
@@ -1351,8 +1373,8 @@ impl NsedAgent for ProposerEvaluatorAgent {
             &context.user_injections,
             context.structured_feedback.as_ref(),
         );
-        let held = self.held_conversation(context);
-        let (prompt, history) = match &held {
+        let mut held = self.held_conversation(context);
+        let (prompt, history) = match &mut held {
             Some(conversation) => {
                 let delta = self.prompt_set.get_proposer_delta_prompt(
                     &context.task_description,
@@ -1363,8 +1385,18 @@ impl NsedAgent for ProposerEvaluatorAgent {
                     &context.user_injections,
                     context.structured_feedback.as_ref(),
                 );
-                let turn = self.continued_turn(context, conversation, &delta).await;
-                (String::new(), Some(conversation.next_request(&turn)))
+                let stored = self.stored_scratchpad(context).await;
+                if conversation.cut_at_cycle_boundary(&self.cut_limits(), &stored) {
+                    info!(
+                        agent = %self.config.name,
+                        resets = conversation.resets,
+                        "cut the oldest cycles of the conversation at a cycle boundary"
+                    );
+                }
+                let turn = self.continued_turn(context, conversation, &stored, &delta);
+                let request = conversation.next_request(&turn);
+                conversation.cycle_starts.push(request.len() - 1);
+                (String::new(), Some(request))
             }
             None => (self.framed_turn(context, &prompt), None),
         };
@@ -1387,7 +1419,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
                 self.output_guard.as_deref(),
             )
             .await?;
-        self.keep_conversation(
+        let resets = self.keep_conversation(
             context,
             held.unwrap_or_default(),
             &agent_response,
@@ -1439,7 +1471,12 @@ impl NsedAgent for ProposerEvaluatorAgent {
             }
         }
 
-        emit_context_assembled(context, agent_response.final_scratchpad.as_deref(), 0);
+        emit_context_assembled(
+            context,
+            agent_response.final_scratchpad.as_deref(),
+            0,
+            resets,
+        );
 
         Ok(Proposal {
             thought_process: response.thought_process,
@@ -1504,7 +1541,8 @@ impl NsedAgent for ProposerEvaluatorAgent {
                         &context.user_injections,
                     )
                 };
-                let turn = self.continued_turn(context, conversation, &body).await;
+                let stored = self.stored_scratchpad(context).await;
+                let turn = self.continued_turn(context, conversation, &stored, &body);
                 (String::new(), Some(conversation.next_request(&turn)))
             }
             None => (self.framed_turn(context, &prompt), None),
@@ -1588,7 +1626,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             ));
         };
 
-        self.keep_conversation(
+        let resets = self.keep_conversation(
             context,
             SeatConversation {
                 has_evaluated: true,
@@ -1624,6 +1662,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
             context,
             agent_response.final_scratchpad.as_deref(),
             context.candidates.len() as u32,
+            resets,
         );
 
         // Build the set of valid candidate IDs so we can filter out
@@ -3409,6 +3448,7 @@ async fn react_loop(
     let loop_start = std::time::Instant::now();
     let mut iteration_durations: Vec<std::time::Duration> = Vec::new();
     let mut finalize_noted = false;
+    let mut cut_requested = false;
 
     for iteration_index in 0..max_iterations {
         let iter_start = std::time::Instant::now();
@@ -3539,12 +3579,17 @@ async fn react_loop(
             .chars_per_token
             .map(|v| v as f32)
             .unwrap_or(4.0);
-        if should_auto_compact(
+        let near_window = should_auto_compact(
             messages_chars,
             agent_config.context_window,
             messages.len(),
             chars_per_token,
-        ) {
+        );
+        if near_window && append_only {
+            // Sent messages are never rewritten here: the conversation is
+            // cut at the next cycle boundary instead.
+            cut_requested = true;
+        } else if near_window {
             info!(
                 agent = %agent_config.name,
                 messages_chars,
@@ -4052,6 +4097,7 @@ async fn react_loop(
                         output_tokens: Some(total_output_tokens),
                         provider_usage: total_provider_usage,
                         served_by,
+                        cut_requested,
                         system_prompt: last_system_message.clone(),
                         request_body: last_request_body.clone(),
                         history: messages.clone(),
@@ -4158,6 +4204,16 @@ async fn react_loop(
                             format!("Error parsing arguments: {e}")
                         }
                     }
+                } else if tool_name == "compact_history"
+                    && active_tool_names.contains("compact_history")
+                    && append_only
+                {
+                    cut_requested = true;
+                    tool_success = true;
+                    "compact_history: the oldest cycles of this conversation are removed at the \
+                     next cycle boundary, where one summary of what you submitted in them and \
+                     your scratchpad takes their place. Nothing already sent changes now."
+                        .to_string()
                 } else if tool_name == "compact_history"
                     && active_tool_names.contains("compact_history")
                 {
@@ -4446,6 +4502,7 @@ async fn react_loop(
                 output_tokens: Some(total_output_tokens),
                 provider_usage: total_provider_usage,
                 served_by,
+                cut_requested,
                 system_prompt: last_system_message,
                 request_body: last_request_body,
                 history: messages.clone(),
@@ -4496,6 +4553,7 @@ async fn react_loop(
         output_tokens: Some(total_output_tokens),
         provider_usage: total_provider_usage,
         served_by,
+        cut_requested,
         system_prompt: last_system_message,
         request_body: last_request_body,
         history: messages.clone(),

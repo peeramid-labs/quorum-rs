@@ -100,6 +100,15 @@ retry) absorbs the heuristic's variance plus per-provider overhead
 (system fingerprint, cache hints) that doesn't appear in our
 serialized request body.
 
+## A conversation that outgrows the window
+
+A seat with append-only requests keeps one conversation for a whole job, and
+that conversation grows by every cycle. Before it reaches the window it is
+cut at a cycle boundary, its oldest cycles replaced by one summary turn, as
+[compact history](compact-history-and-scratchpad-squeeze.md#in-an-append-only-conversation)
+describes. The shrink-guard and the per-call output cap still fit each single
+call.
+
 ## What telemetry sees
 
 When the shrink-guard fires, `LlmRequestComplete` carries

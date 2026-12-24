@@ -110,6 +110,17 @@ pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = false;
 /// full prompt.
 pub const DEFAULT_RETAINED_CONVERSATIONS: usize = 256;
 
+/// The share of a seat's context window above which its job conversation is
+/// cut at the next cycle boundary. Below what the window allows, since answer
+/// quality falls with the volume a seat has read. Judged by the cached share of
+/// input and the resets per job.
+pub const DEFAULT_CUT_THRESHOLD: f64 = 0.6;
+
+/// The share of the window a cut brings the conversation down to. The gap to
+/// [`DEFAULT_CUT_THRESHOLD`] is how many cycles pass before the next cut.
+/// Judged by the resets per job.
+pub const DEFAULT_CUT_TARGET: f64 = 0.35;
+
 /// How a hosted seat builds the requests of one job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
@@ -124,6 +135,14 @@ pub struct SeatConversationConfig {
     /// conversation was dropped, or that runs in a new process, starts the
     /// job's conversation again from the full prompt.
     pub retained_conversations: usize,
+    /// The share of the context window above which the conversation is cut
+    /// at the next cycle boundary: its oldest whole cycles give way to one
+    /// summary of what the seat submitted in them and its scratchpad, and
+    /// the tool block, the system message and the first task turn stay.
+    pub cut_threshold: f64,
+    /// The share of the context window a cut brings the conversation down
+    /// to, keeping at least the most recent cycle.
+    pub cut_target: f64,
 }
 
 impl Default for SeatConversationConfig {
@@ -131,6 +150,8 @@ impl Default for SeatConversationConfig {
         Self {
             append_only_requests: DEFAULT_APPEND_ONLY_REQUESTS,
             retained_conversations: DEFAULT_RETAINED_CONVERSATIONS,
+            cut_threshold: DEFAULT_CUT_THRESHOLD,
+            cut_target: DEFAULT_CUT_TARGET,
         }
     }
 }
