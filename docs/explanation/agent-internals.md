@@ -145,6 +145,58 @@ sequenceDiagram
 - An exec seat runs once and answers once, so it has no session to correct its writes in: it hands them in as the proposal's `writes`, they are checked once, and a failure fails the task with the class `write_contract`.
 - A tool declared without an effect is dispatched as a read.
 
+### What a seat sends on each request
+
+A provider bills input it has read before at a lower rate when a request
+starts with the same bytes as an earlier one. A hosted seat builds each
+request so that everything the job repeats comes first and stays byte for
+byte the same:
+
+- **The stable opening.** Every request opens with the tool block, the system
+  message, then one user message with the date the task was issued and the
+  task. The tool block declares the deliberation readers and both submission
+  tools in every round and phase.
+- **The phase's content.** A second user message carries what the phase is
+  given, as the prompt set renders it, closed by a `<turn>` block with the
+  round, the phase and the submission tool the phase accepts, then the
+  scratchpad. Each phase starts afresh from the stable opening; nothing of an
+  earlier phase's tool loop is sent again.
+- **The tool loop.** Inside a phase each request is the previous one plus the
+  new messages: notes stay as the `update_scratchpad` calls that made them,
+  and in the last steps the tools stay while one note says only the
+  submission is accepted.
+- **The route's cache rules.** Where a route needs a marker to cache, or keeps
+  a conversation on one upstream by a session field, each deliberation request
+  carries them; the session field holds an opaque id of the seat and the job.
+
+The cache use is reported on the telemetry stream. Each request's
+`llm_request_complete` event says whether a cached read of the opening was
+expected and how it turned out, and each propose or evaluate call's
+`deliberation_context_assembled` event carries its requests, expected and
+actual cached reads, the longest gap between two requests and the tool calls
+that repeat an earlier cycle's. `AgentConfig.conversation` holds the switch; off, a phase sends its
+prompt as one user message. To see the requests themselves, [dump the
+outgoing prompts](../how-to/dump-outgoing-prompts.md).
+
+On 2026-12-25 one task's tool loop ran on four routes of Requesty EU, once
+with the request shape before this design and once with it. *Allowed* is the
+share of the loop's input tokens that repeats the previous request's prefix;
+*read* is the share the provider reported as read from cache. After a 330 s
+pause one more request showed whether the route still held the prefix.
+
+| Route | Before: allowed / read | This design: allowed / read | Held after 330 s |
+|---|---|---|---|
+| `vertex/claude-haiku-5-5@eu` | 0.765 / 0.728 | 0.845 / 0.776 | no |
+| `azure/gpt-5-mini@swedencentral` | 0.849 / 0.767 | 0.857 / 0.682 | yes |
+| `sference/deepseek-v4-flash-0731` | 0.620 / 0.644 | 0.891 / 0.907 | yes |
+| `nebius/openai/gpt-oss-120b` | 0.733 / 0.657 | 0.875 / 0.862 | yes |
+
+The Claude route held a prefix for its documented five minutes; the other
+three held theirs past the pause, and their cache rules name that lifetime.
+The Claude run of this design carried Requesty's `auto_cache` marker, which
+added about 26,000 tokens of billed cache writes; the route read from cache
+without it, so its rules send none.
+
 ## NATS Worker Lifecycle
 
 1. **Connect** -- `NatsNsedWorker::new()` connects to NATS and creates per-agent KV buckets for idempotency and scratchpad storage.
