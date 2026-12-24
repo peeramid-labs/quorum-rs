@@ -101,6 +101,30 @@ where
     }
 }
 
+/// Whether a hosted seat's requests are append-only by default. Judged by the
+/// cached share of a seat's input tokens per job.
+pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = false;
+
+/// How a hosted seat builds the requests of one job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct SeatConversationConfig {
+    /// Each request is the previous request of the seat plus new messages at
+    /// its end: the system message is set once, the scratchpad stays where it
+    /// was written, and the tool block keeps every tool through the last
+    /// steps, which accept only the submission tool. A provider's prefix cache
+    /// then serves everything a request repeats.
+    pub append_only_requests: bool,
+}
+
+impl Default for SeatConversationConfig {
+    fn default() -> Self {
+        Self {
+            append_only_requests: DEFAULT_APPEND_ONLY_REQUESTS,
+        }
+    }
+}
+
 /// Configuration for a specific agent.
 #[derive(Debug, Deserialize, Clone, Serialize, ToSchema)]
 pub struct AgentConfig {
@@ -203,6 +227,9 @@ pub struct AgentConfig {
     pub disable_native_tools: bool,
     #[serde(default = "default_context_window")]
     pub context_window: i32,
+    /// How a hosted seat's requests grow across the phases of a job.
+    #[serde(default)]
+    pub conversation: SeatConversationConfig,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -1196,6 +1223,7 @@ impl Default for AgentConfig {
             json_mode: false,
             disable_native_tools: false,
             context_window: default_context_window(),
+            conversation: SeatConversationConfig::default(),
             reasoning_effort: None,
             tool_format: None,
             input_price_per_mtok: None,

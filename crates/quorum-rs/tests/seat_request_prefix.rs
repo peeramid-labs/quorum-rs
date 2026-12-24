@@ -58,6 +58,7 @@ impl Path {
             max_retries: Some(3),
             ..Default::default()
         };
+        config.conversation.append_only_requests = true;
         match self {
             Path::NativeTools => {}
             Path::MergedSystemPrompt => config.merge_system_prompt = true,
@@ -430,4 +431,109 @@ async fn every_proposal_turn_opens_with_the_same_task() {
             "the footer follows the task: {turn}"
         );
     }
+}
+
+/// `later` starts with every message of `earlier`, unchanged, and adds more.
+fn assert_extends(earlier: &Sent, later: &Sent) {
+    let (before, after) = (messages(&earlier.body), messages(&later.body));
+    let at = format!(
+        "cycle {} {} step {} -> cycle {} {} step {}",
+        earlier.cycle, earlier.phase, earlier.step, later.cycle, later.phase, later.step
+    );
+    assert!(after.len() > before.len(), "{at}: no message was added");
+    for (i, (was, is)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(was, is, "{at}: message {i} changed");
+    }
+}
+
+/// Inside one phase, retries included, each request is the previous one
+/// plus the messages since.
+async fn assert_phases_are_append_only(path: Path) {
+    let sent = run_job(path).await;
+    report(path, &sent);
+    for pair in sent.windows(2) {
+        if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
+            assert_extends(&pair[0], &pair[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::NativeTools).await;
+}
+
+#[tokio::test]
+async fn merged_system_prompt_phases_are_append_only() {
+    assert_phases_are_append_only(Path::MergedSystemPrompt).await;
+}
+
+#[tokio::test]
+async fn text_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::TextTools).await;
+}
+
+#[tokio::test]
+async fn nous_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::NousTools).await;
+}
+
+#[tokio::test]
+async fn the_last_steps_keep_every_tool_and_accept_only_the_submission() {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let mut config = Path::NativeTools.config();
+    config.max_react_iterations = Some(4);
+    let seat = ProposerEvaluatorAgent::new(
+        config,
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let note = || {
+        Reply::Call(
+            "update_scratchpad",
+            json!({"content": "note", "mode": "append"}).to_string(),
+        )
+    };
+    endpoint.script([
+        note(),
+        note(),
+        Reply::Call(
+            "submit_proposal",
+            json!({"thought_process": "t", "solution_content": "s"}).to_string(),
+        ),
+    ]);
+    let store = Arc::new(common::JobStore::default());
+    seat.propose(&propose_context(1, &store, None))
+        .await
+        .expect("the submission is accepted");
+
+    let bodies = endpoint.bodies();
+    assert_eq!(bodies.len(), 3);
+    let tools = serialised(&bodies[0], "tools");
+    assert!(bodies.iter().all(|b| serialised(b, "tools") == tools));
+    let last = messages(&bodies[2]);
+    let notes = last
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Only `submit_proposal` is accepted"))
+        })
+        .count();
+    assert_eq!(notes, 1, "the note is written once");
+    let refused = last
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .any(|c| c.contains("withdrawn"));
+    assert!(
+        refused,
+        "a non-submission call in the last steps is refused"
+    );
 }
