@@ -234,6 +234,7 @@ fn sample_events() -> Vec<TelemetryEvent> {
             cost_usd: 0.0041,
             reported_cost_usd: Some(0.0039),
             cache_write_tokens: None,
+            seconds_since_previous_request: None,
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),

@@ -16,7 +16,7 @@
 #   unit     cargo test --workspace --all-features --lib --bins, then the
 #            quorum-rs tests of the public interface that need no model
 #            (`--test workers_passthrough`, `--test seat_request_prefix`,
-#            `--test llms_provider_usage`)
+#            `--test seat_request_cache`, `--test llms_provider_usage`)
 #   build    cargo test --workspace --all-features --no-run
 #   test     cargo test --workspace --all-features                       (CI)
 #
@@ -185,7 +185,7 @@ step_dep_age() {
 step_unit() {
   test_env || return 1
   cargo test --workspace --all-features --lib --bins &&
-    cargo test -p quorum-rs --all-features --test workers_passthrough --test seat_request_prefix --test llms_provider_usage
+    cargo test -p quorum-rs --all-features --test workers_passthrough --test seat_request_prefix --test seat_request_cache --test llms_provider_usage
 }
 
 step_build() { cargo test --workspace --all-features --no-run; }

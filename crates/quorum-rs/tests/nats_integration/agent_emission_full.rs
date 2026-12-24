@@ -77,6 +77,7 @@ async fn every_event_type_lands_on_nats_and_validates() {
         cost_usd: 0.003,
         reported_cost_usd: Some(0.0028),
         cache_write_tokens: None,
+        seconds_since_previous_request: None,
         finish_reason: quorum_rs::telemetry::FinishReason::Stop,
         provider_backend: None,
         claim_assessments_emitted: None,

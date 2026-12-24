@@ -121,6 +121,7 @@ async fn g15_llm_request_complete_carries_shrunk_to_floor() {
         cost_usd: 0.001,
         reported_cost_usd: None,
         cache_write_tokens: None,
+        seconds_since_previous_request: None,
         finish_reason: FinishReason::Length,
         provider_backend: None,
         claim_assessments_emitted: None,

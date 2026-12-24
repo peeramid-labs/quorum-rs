@@ -76,3 +76,19 @@ async fn a_silent_chat_prices_its_cached_tokens_at_the_seats_cached_rate() {
         "{estimated} vs {expected}"
     );
 }
+
+/// The gap is measured per conversation: the first request of each has
+/// none, a later one the time since that conversation's previous one.
+#[test]
+fn the_gap_before_a_request_is_measured_per_conversation() {
+    let (one, two) = (
+        super::cache_session_id("job-gap", "Seat_A"),
+        super::cache_session_id("job-gap", "Seat_B"),
+    );
+    assert_ne!(one, two);
+    assert_eq!(one, super::cache_session_id("job-gap", "Seat_A"));
+    assert_eq!(super::seconds_since_previous_request(&one), None);
+    assert_eq!(super::seconds_since_previous_request(&two), None);
+    let gap = super::seconds_since_previous_request(&one).expect("a previous request");
+    assert!(gap >= 0.0);
+}

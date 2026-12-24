@@ -92,6 +92,10 @@ pub struct ProviderEntry {
     /// via the dotpath syntax `model: "provider_id.model_key"`.
     #[serde(default)]
     pub models: HashMap<String, ModelDef>,
+    /// For example `1h` where the route offers it; a value the route does not
+    /// offer, or none, leaves the route's default (`5m` on most routes).
+    #[serde(default)]
+    pub cache_lifetime: Option<String>,
 }
 
 fn default_provider_type() -> String {
@@ -112,6 +116,7 @@ struct ProviderOverlay {
     qps: Option<f64>,
     latency_ms: Option<u64>,
     models: Option<HashMap<String, ModelDef>>,
+    cache_lifetime: Option<String>,
 }
 
 impl From<ProviderOverlay> for ProviderEntry {
@@ -125,6 +130,7 @@ impl From<ProviderOverlay> for ProviderEntry {
             qps: o.qps,
             latency_ms: o.latency_ms.unwrap_or(0),
             models: o.models.unwrap_or_default(),
+            cache_lifetime: o.cache_lifetime,
         }
     }
 }
@@ -152,6 +158,9 @@ fn merge_provider(base: &mut ProviderEntry, overlay: &ProviderOverlay) {
     }
     if let Some(ms) = overlay.latency_ms {
         base.latency_ms = ms;
+    }
+    if let Some(ref lifetime) = overlay.cache_lifetime {
+        base.cache_lifetime = Some(lifetime.clone());
     }
     if let Some(ref models) = overlay.models {
         for (key, model) in models {
@@ -1205,6 +1214,7 @@ agents:
             models: HashMap::new(),
             concurrency: None,
             qps: None,
+            ..Default::default()
         }
     }
 
@@ -1362,6 +1372,7 @@ agents:
                     models: HashMap::new(),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1400,6 +1411,7 @@ agents:
                     models: HashMap::new(),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1656,6 +1668,7 @@ agents:
                     models: HashMap::new(),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1803,6 +1816,7 @@ base_url: "http://localhost"
                     )]),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1860,6 +1874,7 @@ base_url: "http://localhost"
                     models: HashMap::from([("full".to_string(), model_def)]),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -1918,6 +1933,7 @@ base_url: "http://localhost"
                     )]),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {
@@ -2026,6 +2042,7 @@ base_url: "http://localhost"
                     )]),
                     concurrency: None,
                     qps: None,
+                    ..Default::default()
                 },
             )]),
             agents: vec![AgentConfig {

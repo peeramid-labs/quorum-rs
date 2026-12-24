@@ -528,6 +528,11 @@ pub struct LlmRequestComplete {
     /// Prompt tokens the provider wrote into its cache on this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u32>,
+    /// Seconds since this seat's previous request in the same job, `None` for
+    /// its first. Read against `cached_tokens`, it shows how long a provider
+    /// keeps a seat's prefix cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_since_previous_request: Option<f64>,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backend: Option<String>,
@@ -2073,6 +2078,7 @@ mod tests {
             cost_usd: 0.0041,
             reported_cost_usd: Some(0.0039),
             cache_write_tokens: Some(64),
+            seconds_since_previous_request: None,
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),
@@ -2134,6 +2140,7 @@ mod tests {
                 cost_usd: 0.0,
                 reported_cost_usd: None,
                 cache_write_tokens: None,
+                seconds_since_previous_request: None,
                 finish_reason: FinishReason::Stop,
                 provider_backend: None,
                 claim_assessments_emitted: None,

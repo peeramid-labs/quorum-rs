@@ -31,6 +31,8 @@ pub struct OpenAICompatibleModel {
     semaphore: Option<Arc<Semaphore>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     engine: Option<String>,
+    cache_lifetime: Option<String>,
+    cache_route: Option<String>,
     /// What each model on this endpoint has refused, learned from its own
     /// refusals rather than configured.
     ///
@@ -88,12 +90,27 @@ impl OpenAICompatibleModel {
             semaphore: None,
             rate_limiter: None,
             engine,
+            cache_lifetime: None,
+            cache_route: None,
             quirks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
         self.semaphore = Some(semaphore);
+        self
+    }
+
+    /// Asks this route for `lifetime` of prompt cache, when it offers it.
+    pub fn with_cache_lifetime(mut self, lifetime: Option<String>) -> Self {
+        self.cache_lifetime = lifetime;
+        self
+    }
+
+    /// Applies the cache rules of the route at `base_url` instead of this
+    /// endpoint's own, for an endpoint that fronts that route.
+    pub fn with_cache_rules_of(mut self, base_url: impl Into<String>) -> Self {
+        self.cache_route = Some(base_url.into());
         self
     }
 
@@ -204,6 +221,16 @@ impl AiModel for OpenAICompatibleModel {
                 .prepare_request(agent, &request_config, &overrides)
                 .await?;
             apply_quirks(&mut request_json, quirks);
+            // Only a seat's deliberation requests name a conversation: each is
+            // followed by another that repeats its prefix, which is what a
+            // cache write pays for.
+            if let Some(session) = agent.cache_session.as_deref() {
+                crate::providers::cache_rules::CacheRules::for_route(
+                    self.cache_route.as_deref().unwrap_or(&self.base_url),
+                    &agent.model_name,
+                )
+                .apply(&mut request_json, session, self.cache_lifetime.as_deref());
+            }
 
             let request_body =
                 serde_json::to_string(&request_json).map_err(|e| LlmError::Parse(Box::new(e)))?;
