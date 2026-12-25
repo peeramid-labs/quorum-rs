@@ -528,6 +528,23 @@ pub struct LlmRequestComplete {
     /// Prompt tokens the provider wrote into its cache on this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u32>,
+    /// Seconds since this seat's previous request in the same job, `None` for
+    /// its first. Read against `cached_tokens`, it shows how long a provider
+    /// keeps a seat's prefix cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_since_previous_request: Option<f64>,
+    /// Whether the route should have read this request's opening from cache:
+    /// the seat sent the same opening before, within the route's cache
+    /// lifetime, at or above its minimum length. `None` for a request that
+    /// names no seat conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_expected: Option<bool>,
+    /// How the cache read turned out against that expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_outcome: Option<crate::providers::cache_tracker::CacheOutcome>,
+    /// Why no cached read was expected, when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss_reason: Option<crate::providers::cache_tracker::CacheMissReason>,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_backend: Option<String>,
@@ -653,6 +670,27 @@ pub struct DeliberationContextAssembled {
     pub candidates_count: u32,
     #[serde(default)]
     pub previous_round_matrix_included: bool,
+    /// Model requests behind this call whose prompt cache the seat tracks.
+    /// `None` when it tracked none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Of those requests, how many were expected to read the seat's stable
+    /// opening from the provider's cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_reads_expected: Option<u32>,
+    /// Of those requests, how many the provider reported cached tokens for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_reads: Option<u32>,
+    /// The longest time between two consecutive requests of the seat in the
+    /// job, up to and including this call, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_request_gap_ms: Option<u64>,
+    /// Tool calls of this call whose tool and arguments the seat already
+    /// called in an earlier cycle of the job. Counted in the seat's process,
+    /// so it under-counts when the phases of a job run in different
+    /// processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_tool_calls: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1950,6 +1988,11 @@ mod tests {
             prior_critiques_count: 2,
             candidates_count: 3,
             previous_round_matrix_included: true,
+            requests: None,
+            cache_reads_expected: None,
+            cache_reads: None,
+            longest_request_gap_ms: None,
+            repeated_tool_calls: None,
         });
         let json = serde_json::to_string(&evt).unwrap();
         let back: TelemetryEvent = serde_json::from_str(&json).unwrap();
@@ -2073,6 +2116,10 @@ mod tests {
             cost_usd: 0.0041,
             reported_cost_usd: Some(0.0039),
             cache_write_tokens: Some(64),
+            seconds_since_previous_request: None,
+            cache_read_expected: None,
+            cache_outcome: None,
+            cache_miss_reason: None,
             finish_reason: FinishReason::Stop,
             provider_backend: Some("openrouter/deepinfra".into()),
             claim_assessments_emitted: Some(12),
@@ -2134,6 +2181,10 @@ mod tests {
                 cost_usd: 0.0,
                 reported_cost_usd: None,
                 cache_write_tokens: None,
+                seconds_since_previous_request: None,
+                cache_read_expected: None,
+                cache_outcome: None,
+                cache_miss_reason: None,
                 finish_reason: FinishReason::Stop,
                 provider_backend: None,
                 claim_assessments_emitted: None,
@@ -2182,6 +2233,11 @@ mod tests {
                 prior_critiques_count: 0,
                 candidates_count: 0,
                 previous_round_matrix_included: false,
+                requests: None,
+                cache_reads_expected: None,
+                cache_reads: None,
+                longest_request_gap_ms: None,
+                repeated_tool_calls: None,
             }),
             TelemetryEvent::RetryLoopAttempt(RetryLoopAttempt {
                 common: sample_agent_common(),

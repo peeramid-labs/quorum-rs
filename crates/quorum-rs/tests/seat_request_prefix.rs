@@ -1,0 +1,864 @@
+//! What a hosted seat sends across a whole job.
+//!
+//! A seat is driven through three cycles of propose and evaluate against a
+//! scripted endpoint, through the real `OpenAICompatibleModel` and the request
+//! strategy of each provider path. Every request body is kept and compared
+//! with the one before it: how much of it repeats the previous request, byte
+//! for byte, is the part a provider's prefix cache can serve.
+//!
+//! Each run prints one row per request: `seat cycle phase step len lcp share`,
+//! where `len` is the serialised tool block plus messages and `lcp` the bytes
+//! it shares with the previous request.
+//!
+//! Run: `cargo test -p quorum-rs --test seat_request_prefix -- --nocapture`
+
+mod common;
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use common::{Reply, ScriptedEndpoint, common_prefix, messages, prompt_text, serialised};
+use quorum_rs::agents::config::AgentConfig;
+use quorum_rs::agents::{
+    AgentContext, CandidateProposal, DeliberationPhase, NsedAgent, Proposal, ProposerEvaluatorAgent,
+};
+use quorum_rs::llms::OpenAICompatibleModel;
+use quorum_rs::prompts::defaults::DefaultPromptSet;
+
+const TASK: &str = "Choose a sorting algorithm for a list of a million integers.";
+const CYCLES: u32 = 3;
+const SESSION: &str = "job-prefix-3c";
+const ISSUED_AT: &str = "2026-12-24";
+
+/// The ways a hosted seat builds and sends a request.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    /// Native tool calls on the chat-completions wire.
+    NativeTools,
+    /// No system role: the system text rides in the first user message.
+    MergedSystemPrompt,
+    /// Tools described in the system message, called as text.
+    TextTools,
+    /// Tools described in the system message in the Nous format.
+    NousTools,
+}
+
+impl Path {
+    fn text_calls(self) -> bool {
+        matches!(self, Path::TextTools | Path::NousTools)
+    }
+
+    fn config(self) -> AgentConfig {
+        let mut config = AgentConfig {
+            name: format!("Seat_{self:?}"),
+            provider_id: "scripted".to_string(),
+            model_name: "scripted-model".to_string(),
+            use_streaming: false,
+            max_retries: Some(3),
+            ..Default::default()
+        };
+        match self {
+            Path::NativeTools => {}
+            Path::MergedSystemPrompt => config.merge_system_prompt = true,
+            Path::TextTools => config.disable_native_tools = true,
+            Path::NousTools => {
+                config.disable_native_tools = true;
+                config.tool_format = Some("nous".to_string());
+            }
+        }
+        config
+    }
+}
+
+/// One request the seat sent, with where in the job it was sent.
+struct Sent {
+    cycle: u32,
+    phase: &'static str,
+    step: usize,
+    body: Value,
+}
+
+fn candidate_text(id: &str, cycle: u32) -> String {
+    format!("Peer {id}, cycle {cycle}: the system sorts the list in linear time.")
+}
+
+fn evaluation_args(cite: &str) -> String {
+    let evaluation_of = |id: &str| {
+        json!({
+            "agent_id": id,
+            "endorsement_weight": 40,
+            "justification": "checked the bound",
+            "is_final_solution": false,
+            "stance": "agree",
+            "claim_assessments": [{"claim": cite, "verdict": "verified", "reason": "r"}],
+            "disagreements": [],
+            "category_scores": null
+        })
+    };
+    json!({"evaluations": [evaluation_of("Candidate_A"), evaluation_of("Candidate_B")]}).to_string()
+}
+
+/// Propose: a scratchpad note, a reader call, then the submission. Cycle 2
+/// adds an empty submission first, which the seat must retry.
+fn propose_script(cycle: u32) -> Vec<Reply> {
+    let mut replies = vec![
+        Reply::Call(
+            "update_scratchpad",
+            json!({"content": format!("<key_findings>cycle {cycle}: radix sort fits</key_findings>"), "mode": "append"})
+                .to_string(),
+        ),
+        Reply::Call(
+            "read_proposal",
+            json!({"agent_id": "Candidate_A", "round": cycle.saturating_sub(1).max(1)}).to_string(),
+        ),
+    ];
+    if cycle == 2 {
+        replies.push(Reply::Call(
+            "submit_proposal",
+            json!({"thought_process": "t", "solution_content": ""}).to_string(),
+        ));
+    }
+    replies.push(Reply::Call(
+        "submit_proposal",
+        json!({
+            "thought_process": format!("Compared the candidates in cycle {cycle}."),
+            "solution_content": format!("Use radix sort (cycle {cycle}).")
+        })
+        .to_string(),
+    ));
+    replies
+}
+
+/// Evaluate: a search, then the submission. Cycle 2 cites a span no
+/// candidate has, which the seat must re-quote.
+fn evaluate_script(cycle: u32) -> Vec<Reply> {
+    let mut replies = vec![Reply::Call(
+        "search_deliberation",
+        json!({"keywords": ["linear"]}).to_string(),
+    )];
+    if cycle == 2 {
+        replies.push(Reply::Call(
+            "submit_batch_evaluation",
+            evaluation_args("runs in constant time"),
+        ));
+    }
+    replies.push(Reply::Call(
+        "submit_batch_evaluation",
+        evaluation_args("sorts the list in linear time"),
+    ));
+    replies
+}
+
+fn base_context(
+    cycle: u32,
+    phase: DeliberationPhase,
+    store: &Arc<common::JobStore>,
+) -> AgentContext {
+    AgentContext {
+        task_description: TASK.to_string(),
+        round_number: cycle,
+        total_rounds: CYCLES,
+        phase,
+        session_id: Some(SESSION.to_string()),
+        issued_at: Some(ISSUED_AT.to_string()),
+        store: Some(store.clone()),
+        ..Default::default()
+    }
+}
+
+fn propose_context(
+    cycle: u32,
+    store: &Arc<common::JobStore>,
+    previous: Option<&Proposal>,
+) -> AgentContext {
+    let mut context = base_context(cycle, DeliberationPhase::Proposing, store);
+    if cycle > 1 {
+        context.previous_round_matrix = Some(format!(
+            "| agent | score |\n| --- | --- |\n| you | 0.6 |\n| peer | 0.4 |\n(round {})",
+            cycle - 1
+        ));
+        context.previous_own_proposal = previous.cloned();
+        context.previous_own_score = Some(0.6);
+        context.previous_critiques = vec![format!(
+            "Candidate_B: state the bound you rely on (round {}).",
+            cycle - 1
+        )];
+    }
+    context
+}
+
+fn evaluate_context(cycle: u32, store: &Arc<common::JobStore>, own: &Proposal) -> AgentContext {
+    let mut context = base_context(cycle, DeliberationPhase::Evaluating, store);
+    context.candidates = ["Candidate_A", "Candidate_B"]
+        .iter()
+        .map(|id| CandidateProposal {
+            id: (*id).to_string(),
+            proposal: Proposal {
+                thought_process: format!("{id} measured it in cycle {cycle}."),
+                content: candidate_text(id, cycle),
+                ..Default::default()
+            },
+        })
+        .collect();
+    context.previous_own_proposal = Some(own.clone());
+    context
+}
+
+/// Drives one seat through the whole job and returns every request it sent.
+async fn run_job(path: Path) -> Vec<Sent> {
+    run_job_with(path.config(), path).await
+}
+
+async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
+    let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
+    let seat = ProposerEvaluatorAgent::new(
+        config.clone(),
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let store = Arc::new(common::JobStore::default());
+
+    let mut sent: Vec<Sent> = Vec::new();
+    let mut label = |cycle: u32, phase: &'static str, bodies: Vec<Value>| {
+        let from = sent.len();
+        for (step, body) in bodies.into_iter().skip(from).enumerate() {
+            sent.push(Sent {
+                cycle,
+                phase,
+                step,
+                body,
+            });
+        }
+    };
+
+    let mut previous: Option<Proposal> = None;
+    for cycle in 1..=CYCLES {
+        endpoint.script(propose_script(cycle));
+        let own = seat
+            .propose(&propose_context(cycle, &store, previous.as_ref()))
+            .await
+            .unwrap_or_else(|e| panic!("{path:?} cycle {cycle} propose: {e:#}"));
+        label(cycle, "propose", endpoint.bodies());
+
+        endpoint.script(evaluate_script(cycle));
+        seat.evaluate(&evaluate_context(cycle, &store, &own))
+            .await
+            .unwrap_or_else(|e| panic!("{path:?} cycle {cycle} evaluate: {e:#}"));
+        label(cycle, "evaluate", endpoint.bodies());
+
+        store.finish_round(
+            cycle,
+            &[
+                (config.name.as_str(), own.content.as_str()),
+                ("Peer_A", &candidate_text("Candidate_A", cycle)),
+            ],
+        );
+        previous = Some(own);
+    }
+    sent
+}
+
+/// Prints the table and returns, per cycle, the share of request bytes that
+/// repeat the previous request.
+fn report(path: Path, sent: &[Sent]) -> Vec<f64> {
+    println!(
+        "{:<20} {:>5} {:>8} {:>4} {:>8} {:>8} {:>6}",
+        "seat", "cycle", "phase", "step", "len", "lcp", "share"
+    );
+    let mut per_cycle = vec![(0usize, 0usize); CYCLES as usize];
+    let mut previous = String::new();
+    for request in sent {
+        let text = prompt_text(&request.body);
+        let lcp = common_prefix(&previous, &text);
+        println!(
+            "{:<20} {:>5} {:>8} {:>4} {:>8} {:>8} {:>6.3}",
+            format!("{path:?}"),
+            request.cycle,
+            request.phase,
+            request.step,
+            text.len(),
+            lcp,
+            lcp as f64 / text.len().max(1) as f64
+        );
+        let slot = &mut per_cycle[(request.cycle - 1) as usize];
+        slot.0 += lcp;
+        slot.1 += text.len();
+        previous = text;
+    }
+    let shares: Vec<f64> = per_cycle
+        .iter()
+        .map(|(lcp, len)| *lcp as f64 / (*len).max(1) as f64)
+        .collect();
+    println!(
+        "{path:?} share of request bytes repeating the previous request, per cycle: {shares:.3?}"
+    );
+    shares
+}
+
+/// The content of the system message of a request, when it has one.
+fn system_message(body: &Value) -> Option<String> {
+    messages(body)
+        .first()
+        .filter(|m| m["role"] == "system")
+        .map(|m| m["content"].to_string())
+}
+
+fn assert_system_message_repeats(sent: &[Sent]) {
+    assert!(
+        sent.len() > 2 * CYCLES as usize,
+        "every phase reached the model"
+    );
+    let first = system_message(&sent[0].body).expect("a system message");
+    for request in sent {
+        assert_eq!(
+            system_message(&request.body).as_deref(),
+            Some(first.as_str()),
+            "cycle {} {} step {}",
+            request.cycle,
+            request.phase,
+            request.step
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_tool_requests_repeat_the_system_message() {
+    let sent = run_job(Path::NativeTools).await;
+    report(Path::NativeTools, &sent);
+    assert_system_message_repeats(&sent);
+}
+
+#[tokio::test]
+async fn merged_system_prompt_requests_are_measured() {
+    let sent = run_job(Path::MergedSystemPrompt).await;
+    report(Path::MergedSystemPrompt, &sent);
+    assert!(sent.iter().all(|r| system_message(&r.body).is_none()));
+}
+
+/// A seat that calls tools as text has the tool list in its system message,
+/// so the same tools in every request keep that message the same.
+#[tokio::test]
+async fn text_tool_requests_repeat_the_system_message() {
+    let sent = run_job(Path::TextTools).await;
+    report(Path::TextTools, &sent);
+    assert!(sent.iter().all(|r| serialised(&r.body, "tools").is_empty()));
+    assert_system_message_repeats(&sent);
+}
+
+#[tokio::test]
+async fn nous_tool_requests_repeat_the_system_message() {
+    let sent = run_job(Path::NousTools).await;
+    report(Path::NousTools, &sent);
+    assert!(sent.iter().all(|r| serialised(&r.body, "tools").is_empty()));
+    assert_system_message_repeats(&sent);
+}
+
+#[tokio::test]
+async fn a_seat_s_proposal_and_evaluation_requests_carry_the_same_system_message_and_tool_block() {
+    let sent = run_job(Path::NativeTools).await;
+    let proposal = sent
+        .iter()
+        .find(|r| r.phase == "propose")
+        .expect("a proposal request");
+    for evaluation in sent.iter().filter(|r| r.phase == "evaluate") {
+        assert_eq!(
+            system_message(&evaluation.body),
+            system_message(&proposal.body),
+            "cycle {} step {}",
+            evaluation.cycle,
+            evaluation.step
+        );
+        assert_eq!(
+            serialised(&evaluation.body, "tools"),
+            serialised(&proposal.body, "tools"),
+            "cycle {} step {}",
+            evaluation.cycle,
+            evaluation.step
+        );
+    }
+}
+
+/// Every request of a job declares the same tools: the readers from the
+/// first round on and both submission tools in every phase.
+#[tokio::test]
+async fn tool_definitions_are_identical_in_every_request_of_a_job() {
+    let sent = run_job(Path::NativeTools).await;
+    let first = serialised(&sent[0].body, "tools");
+    for name in [
+        "submit_proposal",
+        "submit_batch_evaluation",
+        "read_proposal",
+        "read_critiques",
+        "read_own_proposal",
+        "search_deliberation",
+    ] {
+        assert!(
+            first.contains(&format!("\"name\":\"{name}\"")),
+            "{name} is declared in the first request"
+        );
+    }
+    for request in &sent {
+        assert_eq!(
+            serialised(&request.body, "tools"),
+            first,
+            "cycle {} {} step {}",
+            request.cycle,
+            request.phase,
+            request.step
+        );
+    }
+}
+
+/// With the switch off, the one user turn of each phase opens with the date
+/// and the task and closes with the round and phase, so the proposals of
+/// every cycle share their start up to the end of the task.
+#[tokio::test]
+async fn every_fresh_proposal_turn_opens_with_the_same_task() {
+    let mut config = Path::NativeTools.config();
+    config.conversation.append_only_requests = false;
+    let sent = run_job_with(config, Path::NativeTools).await;
+    let first_turn = |request: &Sent| -> String {
+        messages(&request.body)
+            .iter()
+            .find(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let opening: Vec<String> = sent
+        .iter()
+        .filter(|r| r.phase == "propose" && r.step == 0)
+        .map(first_turn)
+        .collect();
+    assert_eq!(opening.len(), CYCLES as usize);
+    let task_end = opening[0]
+        .find("</task>")
+        .expect("the turn carries the task")
+        + "</task>".len();
+    for turn in &opening[1..] {
+        assert!(
+            common_prefix(&opening[0], turn) >= task_end,
+            "the task is not at the shared start:\n{turn}"
+        );
+    }
+    for request in sent.iter().filter(|r| r.step == 0) {
+        let turn = first_turn(request);
+        let footer = turn.find("<turn>").expect("a turn footer");
+        assert!(
+            turn[footer..].contains(&format!("Round {} of {CYCLES}.", request.cycle)),
+            "the footer states the round: {turn}"
+        );
+        assert!(
+            turn.find("<task>").is_none_or(|task| task < footer),
+            "the footer follows the task: {turn}"
+        );
+    }
+}
+
+/// `later` starts with every message of `earlier`, unchanged, and adds more.
+fn assert_extends(earlier: &Sent, later: &Sent) {
+    let (before, after) = (messages(&earlier.body), messages(&later.body));
+    let at = format!(
+        "cycle {} {} step {} -> cycle {} {} step {}",
+        earlier.cycle, earlier.phase, earlier.step, later.cycle, later.phase, later.step
+    );
+    assert!(after.len() > before.len(), "{at}: no message was added");
+    for (i, (was, is)) in before.iter().zip(&after).enumerate() {
+        assert_eq!(was, is, "{at}: message {i} changed");
+    }
+}
+
+/// Inside one phase, retries included, each request is the previous one
+/// plus the messages since.
+async fn assert_phases_are_append_only(path: Path) {
+    let sent = run_job(path).await;
+    report(path, &sent);
+    for pair in sent.windows(2) {
+        if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
+            assert_extends(&pair[0], &pair[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::NativeTools).await;
+}
+
+#[tokio::test]
+async fn merged_system_prompt_phases_are_append_only() {
+    assert_phases_are_append_only(Path::MergedSystemPrompt).await;
+}
+
+#[tokio::test]
+async fn text_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::TextTools).await;
+}
+
+#[tokio::test]
+async fn nous_tool_phases_are_append_only() {
+    assert_phases_are_append_only(Path::NousTools).await;
+}
+
+#[tokio::test]
+async fn the_last_steps_keep_every_tool_and_accept_only_the_submission() {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let mut config = Path::NativeTools.config();
+    config.max_react_iterations = Some(4);
+    let seat = ProposerEvaluatorAgent::new(
+        config,
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let note = || {
+        Reply::Call(
+            "update_scratchpad",
+            json!({"content": "note", "mode": "append"}).to_string(),
+        )
+    };
+    endpoint.script([
+        note(),
+        note(),
+        Reply::Call(
+            "submit_proposal",
+            json!({"thought_process": "t", "solution_content": "s"}).to_string(),
+        ),
+    ]);
+    let store = Arc::new(common::JobStore::default());
+    seat.propose(&propose_context(1, &store, None))
+        .await
+        .expect("the submission is accepted");
+
+    let bodies = endpoint.bodies();
+    assert_eq!(bodies.len(), 3);
+    let tools = serialised(&bodies[0], "tools");
+    assert!(bodies.iter().all(|b| serialised(b, "tools") == tools));
+    let last = messages(&bodies[2]);
+    let notes = last
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Only `submit_proposal` is accepted"))
+        })
+        .count();
+    assert_eq!(notes, 1, "the note is written once");
+    let refused = last
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .any(|c| c.contains("withdrawn"));
+    assert!(
+        refused,
+        "a non-submission call in the last steps is refused"
+    );
+}
+
+/// A tool whose result is `BIG_RESULT_BYTES` long.
+#[derive(Debug, Clone)]
+struct BigResult;
+
+/// Production's 90th percentile tool result.
+const BIG_RESULT_BYTES: usize = 10_600;
+
+#[async_trait::async_trait]
+impl quorum_rs::tools::Tool for BigResult {
+    fn name(&self) -> String {
+        "read_file".to_string()
+    }
+    fn schema(&self) -> async_openai::types::ChatCompletionTool {
+        async_openai::types::ChatCompletionTool {
+            r#type: async_openai::types::ChatCompletionToolType::Function,
+            function: async_openai::types::FunctionObject {
+                name: "read_file".to_string(),
+                description: Some("Read a file of the workspace.".to_string()),
+                parameters: Some(
+                    json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+                ),
+                strict: None,
+            },
+        }
+    }
+    async fn call(&self, _args: Value) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok("x".repeat(BIG_RESULT_BYTES))
+    }
+}
+
+/// One proposal loop of a native-tool seat with a file reader, its requests
+/// in order.
+async fn proposal_loop(config: AgentConfig, script: Vec<Reply>) -> Vec<Value> {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let seat = ProposerEvaluatorAgent::new(
+        config,
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![Box::new(BigResult)],
+        vec![],
+    );
+    endpoint.script(script);
+    let store = Arc::new(common::JobStore::default());
+    seat.propose(&propose_context(1, &store, None))
+        .await
+        .expect("the proposal is submitted");
+    endpoint.bodies()
+}
+
+fn read_file() -> Reply {
+    Reply::Call("read_file", json!({"path": "src/router.rs"}).to_string())
+}
+
+fn submit() -> Reply {
+    Reply::Call(
+        "submit_proposal",
+        json!({"thought_process": "t", "solution_content": "s"}).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_proposal_loop_s_request_parts_keep_their_recorded_sizes() {
+    let bodies = proposal_loop(
+        Path::NativeTools.config(),
+        vec![read_file(), read_file(), submit()],
+    )
+    .await;
+    let first = messages(&bodies[0]);
+    let content = |i: usize| first[i]["content"].as_str().unwrap_or_default().len();
+    let mut measured = vec![
+        (
+            "tool block".to_string(),
+            serialised(&bodies[0], "tools").len(),
+        ),
+        ("system message".to_string(), content(0)),
+        ("opening: date and task".to_string(), content(1)),
+        ("phase content".to_string(), content(2)),
+    ];
+    for (i, body) in bodies.iter().enumerate() {
+        measured.push((format!("request {}", i + 1), prompt_text(body).len()));
+    }
+    let table: String = measured
+        .iter()
+        .map(|(part, bytes)| format!("{part:24} {bytes:7}\n"))
+        .collect();
+    let recorded: Vec<(String, usize)> = RECORDED_LOOP_PARTS
+        .iter()
+        .map(|(p, b)| ((*p).to_string(), *b))
+        .collect();
+    assert_eq!(
+        measured, recorded,
+        "the loop's parts changed size:\n{table}"
+    );
+}
+
+/// The recorded sizes in bytes of `a_proposal_loop_s_request_parts_keep_their_recorded_sizes`.
+const RECORDED_LOOP_PARTS: &[(&str, usize)] = &[
+    ("tool block", 8013),
+    ("system message", 3322),
+    ("opening: date and task", 393),
+    ("phase content", 573),
+    ("request 1", 12469),
+    ("request 2", 23280),
+    ("request 3", 34091),
+];
+
+#[tokio::test]
+async fn a_clipped_tool_result_leaves_every_earlier_message_unchanged() {
+    let mut config = Path::NativeTools.config();
+    config.context_window = 8_000;
+    let bodies = proposal_loop(config, vec![read_file(), read_file(), submit()]).await;
+    let results: Vec<usize> = messages(bodies.last().expect("requests"))
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or_default().len())
+        .collect();
+    assert!(
+        results.iter().all(|&n| n < BIG_RESULT_BYTES),
+        "the results were clipped: {results:?}"
+    );
+    for pair in bodies.windows(2) {
+        let (before, after) = (messages(&pair[0]), messages(&pair[1]));
+        assert_eq!(after[..before.len()], before[..], "a sent message changed");
+    }
+}
+
+/// A `compact_history` call folds the loop's earlier tool results: the
+/// request after it starts again from the stable opening, which stays.
+#[tokio::test]
+async fn a_compact_history_call_rewrites_the_loop_and_keeps_the_stable_opening() {
+    let bodies = proposal_loop(
+        Path::NativeTools.config(),
+        vec![
+            read_file(),
+            read_file(),
+            read_file(),
+            Reply::Call(
+                "compact_history",
+                json!({"keep_last_n_calls": 1}).to_string(),
+            ),
+            Reply::Text("The files agree on the router.".to_string()),
+            submit(),
+        ],
+    )
+    .await;
+    let loop_requests: Vec<&Value> = bodies
+        .iter()
+        .filter(|b| !serialised(b, "tools").is_empty())
+        .collect();
+    let (before, after) = (
+        loop_requests[loop_requests.len() - 2],
+        loop_requests[loop_requests.len() - 1],
+    );
+    let (sent, next) = (messages(before), messages(after));
+    assert!(
+        next.len() < sent.len() || next[..sent.len()] != sent[..],
+        "the fold rewrote earlier messages"
+    );
+    assert_eq!(stable_prefix(after), stable_prefix(loop_requests[0]));
+}
+
+/// What every request of the job repeats: the tool block, then the messages
+/// up to and including the one that carries the task.
+fn stable_prefix(body: &Value) -> (String, Vec<Value>) {
+    let all = messages(body);
+    let end = all
+        .iter()
+        .position(|m| m["content"].as_str().is_some_and(|c| c.contains("<task>")))
+        .map_or(0, |i| i + 1);
+    (serialised(body, "tools"), all[..end].to_vec())
+}
+
+/// Every request of the job opens with the same tool block, system message
+/// and task, ahead of anything that changes by round or phase; what follows
+/// is the phase's own content, and a phase's first request carries no tool
+/// call or result of a finished phase.
+async fn assert_requests_open_with_one_stable_prefix(path: Path) {
+    let sent = run_job(path).await;
+    report(path, &sent);
+    let first = stable_prefix(&sent[0].body);
+    assert!(!first.1.is_empty(), "the task is in the stable part");
+    let stable = serde_json::to_string(&first.1).expect("serialises");
+    assert!(
+        !stable.contains("</turn>") && !stable.contains("Round 1 of"),
+        "the stable part holds nothing of the round: {stable}"
+    );
+    for request in &sent {
+        assert_eq!(
+            stable_prefix(&request.body),
+            first,
+            "cycle {} {} step {}",
+            request.cycle,
+            request.phase,
+            request.step
+        );
+        if request.step == 0 {
+            let carried = messages(&request.body)
+                .iter()
+                .filter(|m| m["role"] == "tool" || m["role"] == "assistant")
+                .count();
+            assert_eq!(
+                carried, 0,
+                "cycle {} {} starts fresh",
+                request.cycle, request.phase
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_tool_requests_open_with_one_stable_prefix() {
+    assert_requests_open_with_one_stable_prefix(Path::NativeTools).await;
+}
+
+#[tokio::test]
+async fn merged_system_prompt_requests_open_with_one_stable_prefix() {
+    assert_requests_open_with_one_stable_prefix(Path::MergedSystemPrompt).await;
+}
+
+#[tokio::test]
+async fn text_tool_requests_open_with_one_stable_prefix() {
+    assert_requests_open_with_one_stable_prefix(Path::TextTools).await;
+}
+
+#[tokio::test]
+async fn nous_tool_requests_open_with_one_stable_prefix() {
+    assert_requests_open_with_one_stable_prefix(Path::NousTools).await;
+}
+
+#[tokio::test]
+async fn a_seat_reports_the_cached_input_its_provider_counted() {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let seat = ProposerEvaluatorAgent::new(
+        Path::NativeTools.config(),
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let store = Arc::new(common::JobStore::default());
+    endpoint.script(propose_script(1));
+    let own = seat
+        .propose(&propose_context(1, &store, None))
+        .await
+        .expect("propose");
+    let proposed = endpoint.bodies().len();
+    endpoint.script(evaluate_script(1));
+    let evaluations = seat
+        .evaluate(&evaluate_context(1, &store, &own))
+        .await
+        .expect("evaluate");
+
+    let bodies = endpoint.bodies();
+    let counted: u32 = (proposed..bodies.len())
+        .map(|i| {
+            (common_prefix(&prompt_text(&bodies[i - 1]), &prompt_text(&bodies[i]))
+                / common::CHARS_PER_TOKEN) as u32
+        })
+        .sum();
+    let reported = evaluations[0]
+        .1
+        .token_usage
+        .as_ref()
+        .and_then(|u| u.cached_tokens);
+    assert!(
+        counted > 0,
+        "the evaluation repeats the proposal's requests"
+    );
+    assert_eq!(reported, Some(counted));
+}
+
+#[test]
+fn the_turn_footer_closes_the_turn_with_round_phase_and_hosted_tool() {
+    use quorum_rs::prompts::PromptSet;
+    let ps = quorum_rs::prompts::defaults::DefaultPromptSet::new();
+    let p = ps.get_turn_footer(2, 5, quorum_rs::agents::DeliberationPhase::Proposing);
+    assert!(p.starts_with("\n\n<turn>"), "{p}");
+    assert!(p.ends_with("</turn>"), "{p}");
+    assert!(p.contains("Round 2 of 5. Phase: Proposing."));
+    assert!(p.contains("`submit_proposal`"));
+    let e = ps.get_turn_footer(3, 5, quorum_rs::agents::DeliberationPhase::Evaluating);
+    assert!(e.contains("Phase: Evaluating"));
+    assert!(e.contains("`submit_batch_evaluation`"));
+    let c = ps.get_turn_footer(5, 5, quorum_rs::agents::DeliberationPhase::ConsensusCheck);
+    assert!(c.contains("phase=\"evaluating\""));
+    assert!(c.contains("`submit_batch_evaluation`"));
+}

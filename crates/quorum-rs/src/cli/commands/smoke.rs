@@ -943,6 +943,7 @@ mod tests {
             models: std::collections::HashMap::new(),
             concurrency: None,
             qps: None,
+            ..Default::default()
         }
     }
 

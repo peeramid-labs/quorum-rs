@@ -83,6 +83,7 @@ pub struct LlmRequestSpan {
     /// terminal event. `None` when the request has no emitter (the
     /// task is never spawned in that case).
     stalled_handle: Option<JoinHandle<()>>,
+    cache: Option<crate::providers::cache_tracker::CacheReport>,
 }
 
 impl LlmRequestSpan {
@@ -219,7 +220,14 @@ impl LlmRequestSpan {
             terminated: false,
             stalled_cancel,
             stalled_handle,
+            cache: None,
         }
+    }
+
+    /// Records what the cache tracker expected of this request and how it
+    /// turned out, which the request-complete event carries.
+    pub fn cache_report(&mut self, report: Option<crate::providers::cache_tracker::CacheReport>) {
+        self.cache = report;
     }
 
     /// Cancel the heartbeat task and **await** its exit. Used by the
@@ -338,17 +346,25 @@ impl LlmRequestSpan {
                             .and_then(|d| d.reasoning_tokens)
                     })
                     .unwrap_or(0),
-                cached_tokens: usage
-                    .as_ref()
-                    .and_then(|u| {
-                        u.prompt_tokens_details
+                cached_tokens: result
+                    .provider_usage
+                    .cached_tokens
+                    .or_else(|| {
+                        usage
                             .as_ref()
+                            .and_then(|u| u.prompt_tokens_details.as_ref())
                             .and_then(|d| d.cached_tokens)
                     })
                     .unwrap_or(0),
                 cost_usd,
                 reported_cost_usd: result.provider_usage.cost_usd,
                 cache_write_tokens: result.provider_usage.cache_write_tokens,
+                seconds_since_previous_request: self
+                    .cache
+                    .and_then(|c| c.expectation.seconds_since_previous),
+                cache_read_expected: self.cache.map(|c| c.expectation.expected),
+                cache_outcome: self.cache.map(|c| c.outcome),
+                cache_miss_reason: self.cache.and_then(|c| c.expectation.reason),
                 finish_reason,
                 provider_backend: result.provider_backend.clone(),
                 claim_assessments_emitted: None,

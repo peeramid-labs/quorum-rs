@@ -101,6 +101,32 @@ where
     }
 }
 
+/// Judged by the cached share of a seat's input tokens per job.
+pub const DEFAULT_APPEND_ONLY_REQUESTS: bool = true;
+
+/// How a hosted seat builds the requests of one job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct SeatConversationConfig {
+    /// Every request opens with what the whole job repeats, the tool block,
+    /// the system message and the task with its issue date, and the phase's
+    /// own content follows. Inside a phase each request is the previous one
+    /// plus new messages: the scratchpad stays where it was written, and the
+    /// last steps keep every tool and accept only the submission tool. A
+    /// provider's prefix cache then serves everything a request repeats.
+    /// Off, a phase sends its prompt as one user message, for a backend that
+    /// refuses two user messages in a row.
+    pub append_only_requests: bool,
+}
+
+impl Default for SeatConversationConfig {
+    fn default() -> Self {
+        Self {
+            append_only_requests: DEFAULT_APPEND_ONLY_REQUESTS,
+        }
+    }
+}
+
 /// Configuration for a specific agent.
 #[derive(Debug, Deserialize, Clone, Serialize, ToSchema)]
 pub struct AgentConfig {
@@ -203,6 +229,15 @@ pub struct AgentConfig {
     pub disable_native_tools: bool,
     #[serde(default = "default_context_window")]
     pub context_window: i32,
+    /// How a hosted seat's requests grow across the phases of a job.
+    #[serde(default)]
+    pub conversation: SeatConversationConfig,
+    /// The opaque id of one seat's conversation in one job, which a route's
+    /// cache rules may send to keep the conversation on one upstream. Set by
+    /// the seat for its deliberation requests; never configured.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub cache_session: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -213,6 +248,11 @@ pub struct AgentConfig {
     /// USD per million output tokens. Used for cost estimation in budget reporting.
     #[serde(default)]
     pub output_price_per_mtok: Option<f64>,
+    /// USD per million input tokens the provider served from its cache. When
+    /// set, a call the provider did not price counts its cached tokens at this
+    /// rate; unset, they count at `input_price_per_mtok`.
+    #[serde(default)]
+    pub cached_input_price_per_mtok: Option<f64>,
     /// Characters per token for heuristic estimation when the provider doesn't return
     /// usage stats. Deserialized as `Option<f64>` (None when absent in config).
     /// The runtime fallback of 4.0 (English approximation) is applied at the call
@@ -1204,9 +1244,12 @@ impl Default for AgentConfig {
             json_mode: false,
             disable_native_tools: false,
             context_window: default_context_window(),
+            conversation: SeatConversationConfig::default(),
+            cache_session: None,
             reasoning_effort: None,
             tool_format: None,
             input_price_per_mtok: None,
+            cached_input_price_per_mtok: None,
             output_price_per_mtok: None,
             chars_per_token: None,
             orchestrators: Vec::new(),

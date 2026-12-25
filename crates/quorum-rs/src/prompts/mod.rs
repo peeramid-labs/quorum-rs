@@ -53,7 +53,8 @@ pub trait PromptSet: Send + Sync + Debug + DynClone {
     /// Returns the general system message that sets the agent's overall context.
     /// Implementations MUST keep this static across a session (no per-turn round /
     /// phase) so the system-prompt prefix stays cache-stable; the dynamic per-turn
-    /// state belongs in [`PromptSet::get_turn_header`], prepended to the user message.
+    /// state belongs in the user message: [`PromptSet::get_turn_header`] for the CLI
+    /// seats, [`PromptSet::get_turn_footer`] for the hosted seat.
     fn get_system_message(
         &self,
         agent_name: &str,
@@ -83,6 +84,32 @@ pub trait PromptSet: Send + Sync + Debug + DynClone {
              Follow the `<strategy phase=\"{strategy}\">` block in your system prompt and \
              submit your result via `{tool}`.\n\
              </turn>\n\n"
+        )
+    }
+
+    /// Placed last in a hosted seat's turn, after the task, so that requests
+    /// built from one task share their start up to it.
+    fn get_turn_footer(
+        &self,
+        current_round: usize,
+        round_numbers: usize,
+        phase: DeliberationPhase,
+    ) -> String {
+        let (label, strategy, tool) = match phase {
+            DeliberationPhase::Proposing => ("Proposing", "proposing", "submit_proposal"),
+            DeliberationPhase::Evaluating => {
+                ("Evaluating", "evaluating", "submit_batch_evaluation")
+            }
+            DeliberationPhase::ConsensusCheck => {
+                ("Consensus Check", "evaluating", "submit_batch_evaluation")
+            }
+        };
+        format!(
+            "\n\n<turn>\n\
+             Round {current_round} of {round_numbers}. Phase: {label}.\n\
+             Follow the `<strategy phase=\"{strategy}\">` block in your system prompt and \
+             submit your result via `{tool}`.\n\
+             </turn>"
         )
     }
 

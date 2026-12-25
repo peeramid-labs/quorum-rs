@@ -34,6 +34,8 @@
 /// Built-in [`ProviderFactory`] implementations registered by
 /// [`ProviderRegistry::with_builtins`].
 pub mod builtins;
+pub mod cache_rules;
+pub mod cache_tracker;
 /// Shared subprocess spawn + timeout helpers for CLI-agent providers.
 /// Public so third-party `ProviderFactory` crates can reuse the exact
 /// spawn/timeout plumbing the built-in `exec` / `mcp` providers use,

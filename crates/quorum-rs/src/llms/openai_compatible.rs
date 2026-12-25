@@ -31,6 +31,8 @@ pub struct OpenAICompatibleModel {
     semaphore: Option<Arc<Semaphore>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     engine: Option<String>,
+    cache_lifetime: Option<String>,
+    cache_route: Option<String>,
     /// What each model on this endpoint has refused, learned from its own
     /// refusals rather than configured.
     ///
@@ -88,12 +90,27 @@ impl OpenAICompatibleModel {
             semaphore: None,
             rate_limiter: None,
             engine,
+            cache_lifetime: None,
+            cache_route: None,
             quirks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
         self.semaphore = Some(semaphore);
+        self
+    }
+
+    /// Asks this route for `lifetime` of prompt cache, when it offers it.
+    pub fn with_cache_lifetime(mut self, lifetime: Option<String>) -> Self {
+        self.cache_lifetime = lifetime;
+        self
+    }
+
+    /// Applies the cache rules of the route at `base_url` instead of this
+    /// endpoint's own, for an endpoint that fronts that route.
+    pub fn with_cache_rules_of(mut self, base_url: impl Into<String>) -> Self {
+        self.cache_route = Some(base_url.into());
         self
     }
 
@@ -189,6 +206,7 @@ impl AiModel for OpenAICompatibleModel {
         let mut attempts = 0;
         let loop_start = std::time::Instant::now();
 
+        let mut cache_expectation = None;
         let (response, request_body_out, _request_json, provider_backend) = loop {
             attempts += 1;
 
@@ -204,6 +222,28 @@ impl AiModel for OpenAICompatibleModel {
                 .prepare_request(agent, &request_config, &overrides)
                 .await?;
             apply_quirks(&mut request_json, quirks);
+            // Only a seat's deliberation requests name a conversation: each is
+            // followed by another that repeats its prefix, which is what a
+            // cache write pays for.
+            if let Some(session) = agent.cache_session.as_deref() {
+                let rules = crate::providers::cache_rules::CacheRules::for_route(
+                    self.cache_route.as_deref().unwrap_or(&self.base_url),
+                    &agent.model_name,
+                );
+                rules.apply(&mut request_json, session, self.cache_lifetime.as_deref());
+                if cache_expectation.is_none() {
+                    let opening = crate::providers::cache_tracker::opening_of(
+                        &request_json,
+                        agent.chars_per_token.unwrap_or(4.0),
+                    );
+                    cache_expectation = Some(crate::providers::cache_tracker::tracker().expect(
+                        session,
+                        &opening,
+                        rules.limits(self.cache_lifetime.as_deref()),
+                        std::time::Instant::now(),
+                    ));
+                }
+            }
 
             let request_body =
                 serde_json::to_string(&request_json).map_err(|e| LlmError::Parse(Box::new(e)))?;
@@ -462,6 +502,7 @@ impl AiModel for OpenAICompatibleModel {
             // first-token-to-finish split are unobservable. The span emits
             // the total `latency_ms` separately so dashboards still get
             // wall-clock duration; ttft / generation_ms stay `None`.
+            settle_cache(agent, cache_expectation, &provider_usage, &chat_response);
             return Ok(ChatCompletionResult {
                 response: chat_response,
                 raw_request: request_body_out,
@@ -700,6 +741,7 @@ impl AiModel for OpenAICompatibleModel {
             (Some(first), Some(last)) => Some(last.duration_since(first).as_millis() as u64),
             _ => None,
         };
+        settle_cache(agent, cache_expectation, &provider_usage, &final_response);
         Ok(ChatCompletionResult {
             response: final_response,
             raw_request: request_body_out,
@@ -797,6 +839,27 @@ fn refuses_tools_on_this_endpoint(body: &str) -> bool {
 }
 
 /// Shape a prepared request the way this model has said it wants one.
+/// Sets a request's cache expectation against the cached tokens the provider
+/// reported, for the seat's conversation to read back.
+fn settle_cache(
+    agent: &AgentConfig,
+    expectation: Option<crate::providers::cache_tracker::CacheExpectation>,
+    usage: &ProviderUsage,
+    response: &CreateChatCompletionResponse,
+) {
+    let (Some(session), Some(expectation)) = (agent.cache_session.as_deref(), expectation) else {
+        return;
+    };
+    let cached = usage.cached_tokens.or_else(|| {
+        response
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .and_then(|d| d.cached_tokens)
+    });
+    crate::providers::cache_tracker::tracker().settle(session, expectation, cached);
+}
+
 fn apply_quirks(request_json: &mut serde_json::Value, quirks: ModelQuirks) {
     if quirks.renames_ceiling {
         rename_max_tokens_key(request_json);
