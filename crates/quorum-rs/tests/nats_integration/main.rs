@@ -9,6 +9,7 @@ mod nats_connection;
 mod object_store;
 mod registration;
 mod scratchpad_store;
+mod seat_stop;
 mod telemetry_emit;
 mod user_tool_wiring;
 mod worker_coverage;

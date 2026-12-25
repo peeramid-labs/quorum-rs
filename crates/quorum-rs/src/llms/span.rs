@@ -25,6 +25,8 @@
 //! kitchen-sink module. Telemetry consumers import via
 //! `use quorum_rs::llms::LlmRequestSpan` (re-exported by mod.rs).
 
+use crate::agents::TokenUsage;
+use crate::agents::usage_meter::MeteredCall;
 use crate::llms::ChatCompletionResult;
 use crate::telemetry::{
     ContextEmergencyShrink, FinishReason as TelemFinishReason, LlmError, LlmRequestComplete,
@@ -63,6 +65,9 @@ pub struct LlmRequestSpan {
     request_id: String,
     provider_id: String,
     start_ts: Instant,
+    /// This call on the task's usage meter; taken when the call answers, so a
+    /// span dropped mid-request leaves the call counted in flight.
+    metered: Option<MeteredCall>,
     /// Set to `true` by [`complete`] / [`fail`] so the Drop impl
     /// knows whether a terminal event was already emitted. Without
     /// this flag a panic between `start` and the matched branches
@@ -210,6 +215,7 @@ impl LlmRequestSpan {
             request_id: request_id.to_string(),
             provider_id: provider_id.to_string(),
             start_ts,
+            metered: Some(MeteredCall::begin()),
             terminated: false,
             stalled_cancel,
             stalled_handle,
@@ -275,6 +281,9 @@ impl LlmRequestSpan {
         // tick finish in parallel with the terminal emit, racing the
         // Stalled publish against the Complete publish on the wire.
         self.cancel_heartbeat().await;
+        if let Some(call) = self.metered.take() {
+            call.end(Some(&usage_of(result)));
+        }
         if let Some(ref emitter) = self.emitter {
             let response = &result.response;
             let usage = response.usage.as_ref();
@@ -379,6 +388,9 @@ impl LlmRequestSpan {
         // Cancel heartbeat first AND await its exit. See `complete`
         // for the cooperative-cancellation rationale.
         self.cancel_heartbeat().await;
+        if let Some(call) = self.metered.take() {
+            call.end(None);
+        }
         if let Some(ref emitter) = self.emitter {
             let (error_class, http_status) = error.classify();
             emitter.emit(&TelemetryEvent::LlmRequestFailed(LlmRequestFailed {
@@ -396,6 +408,20 @@ impl LlmRequestSpan {
             }));
         }
         self.terminated = true;
+    }
+}
+
+/// What one answered call used, as the provider counted it.
+fn usage_of(result: &ChatCompletionResult) -> TokenUsage {
+    let usage = result.response.usage.as_ref();
+    TokenUsage {
+        input_tokens: usage.map_or(0, |u| u.prompt_tokens),
+        output_tokens: usage.map_or(0, |u| u.completion_tokens),
+        reported_cost_usd: result.provider_usage.cost_usd,
+        estimated_cost_usd: result.provider_usage.estimated_cost_usd,
+        cached_tokens: result.provider_usage.cached_tokens,
+        cache_write_tokens: result.provider_usage.cache_write_tokens,
+        ..Default::default()
     }
 }
 

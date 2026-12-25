@@ -9,11 +9,13 @@ pub mod mcp_tools;
 pub mod nsed_agent;
 pub mod output_guard;
 pub mod session_store;
+pub(crate) mod usage_meter;
 pub mod user_tools;
 pub mod write_contract;
 
 pub use nsed_agent::{AgentResponse, ProposerEvaluatorAgent};
 pub use output_guard::{OutputLeakDetector, OutputScanResult};
+pub use usage_meter::record_usage;
 pub use user_tools::{NatsUserToolHandlerFactory, UserToolHandler, toolcalls_bucket_name};
 pub use write_contract::{ProposedWrite, ToolEffect, WriteCheck, WriteCheckKind};
 
