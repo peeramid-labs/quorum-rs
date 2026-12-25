@@ -18,6 +18,8 @@ elif git rev-parse --verify -q HEAD~1 >/dev/null; then
 fi
 
 start=$(date +%s)
+# The commits being pushed: a new Rust test lives in a file of its own.
+scripts/check-tests-in-own-files.sh origin/dev...HEAD
 scripts/pre-commit.sh
 scripts/pre-commit.sh test
 echo "pre-push: everything CI runs passed in $(($(date +%s) - start))s"

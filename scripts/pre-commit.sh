@@ -6,6 +6,8 @@
 #   scripts/pre-commit.sh clippy test   the named steps, in the order given
 #
 # Steps:
+#   tests-in-own-files  scripts/check-tests-in-own-files.sh, the staged change
+#            (CI checks a pull request's commits)
 #   fmt      cargo fmt --all -- --check                                  (CI)
 #   typos    typos, the version ci.yml pins for crate-ci/typos           (CI)
 #   clippy   cargo clippy --workspace --all-targets --all-features -- -D warnings (CI)
@@ -17,7 +19,7 @@
 #   build    cargo test --workspace --all-features --no-run
 #   test     cargo test --workspace --all-features                       (CI)
 #
-# The commit gate runs fmt to build. scripts/pre-push.sh runs them, then
+# The commit gate runs tests-in-own-files to build. scripts/pre-push.sh runs them, then
 # test, which is all of CI; CI runs its steps through scripts/pre-push.sh.
 #
 # - typos must be the version ci.yml pins; another version knows other words.
@@ -142,6 +144,8 @@ test_env() {
   fi
 }
 
+step_tests_in_own_files() { scripts/check-tests-in-own-files.sh; }
+
 step_fmt() { cargo fmt --all -- --check; }
 
 step_typos() {
@@ -191,15 +195,15 @@ step_test() {
 }
 
 if [ $# -eq 0 ]; then
-  set -- fmt typos clippy deny dep-age unit build
+  set -- tests-in-own-files fmt typos clippy deny dep-age unit build
 fi
 
 total_start=$(date +%s)
 for step in "$@"; do
   case $step in
-  fmt | typos | clippy | deny | dep-age | unit | build | test) ;;
+  tests-in-own-files | fmt | typos | clippy | deny | dep-age | unit | build | test) ;;
   *)
-    echo "pre-commit: unknown step '$step' (steps: fmt typos clippy deny dep-age unit build test)" >&2
+    echo "pre-commit: unknown step '$step' (steps: tests-in-own-files fmt typos clippy deny dep-age unit build test)" >&2
     exit 2
     ;;
   esac
