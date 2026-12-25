@@ -1223,6 +1223,14 @@ impl ProposerEvaluatorAgent {
     /// `messages` should contain the conversation history (user + assistant
     /// turns). The system prompt is prepended automatically.
     pub async fn chat(&self, messages: Vec<ChatCompletionRequestMessage>) -> Result<String> {
+        Ok(self.chat_reported(messages).await?.content)
+    }
+
+    /// [`Self::chat`] with the tokens and cost the provider reported for the call.
+    pub async fn chat_reported(
+        &self,
+        messages: Vec<ChatCompletionRequestMessage>,
+    ) -> Result<crate::agents::ChatReply> {
         let persona = self
             .config
             .persona
@@ -1262,13 +1270,35 @@ impl ProposerEvaluatorAgent {
             .chat_completion(&self.config, request_config)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let response = &result.response;
+        Ok(crate::agents::ChatReply::of(&self.config, &result))
+    }
+}
 
-        Ok(response
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .unwrap_or_default())
+impl crate::agents::ChatReply {
+    /// The answer of the chat call `result` made for the agent of `config`, with the tokens and
+    /// cost its provider reported, priced at the agent's own rates when the provider reported no
+    /// cost.
+    pub fn of(config: &AgentConfig, result: &crate::llms::ChatCompletionResult) -> Self {
+        let response = &result.response;
+        let mut usage = result.provider_usage;
+        if let Some(u) = &response.usage {
+            usage.price_unreported(configured_cost_usd(
+                config,
+                u.prompt_tokens,
+                u.completion_tokens,
+            ));
+        }
+        Self {
+            content: response
+                .choices
+                .first()
+                .and_then(|c| c.message.content.clone())
+                .unwrap_or_default(),
+            input_tokens: response.usage.as_ref().map(|u| u.prompt_tokens),
+            output_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
+            cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimated_cost_usd,
+        }
     }
 }
 
@@ -1740,6 +1770,13 @@ impl ChatCapable for ProposerEvaluatorAgent {
     ) -> Result<String> {
         // Delegates to the inherent method
         ProposerEvaluatorAgent::chat(self, messages).await
+    }
+
+    async fn chat_reported(
+        &self,
+        messages: Vec<async_openai::types::ChatCompletionRequestMessage>,
+    ) -> Result<crate::agents::ChatReply> {
+        ProposerEvaluatorAgent::chat_reported(self, messages).await
     }
 }
 
@@ -8636,13 +8673,13 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    struct ScriptedReply {
-        proposal_args: Option<&'static str>,
-        text: &'static str,
-        prompt_tokens: u32,
-        completion_tokens: u32,
-        cached_tokens: u32,
-        reported_cost_usd: Option<f64>,
+    pub(super) struct ScriptedReply {
+        pub(super) proposal_args: Option<&'static str>,
+        pub(super) text: &'static str,
+        pub(super) prompt_tokens: u32,
+        pub(super) completion_tokens: u32,
+        pub(super) cached_tokens: u32,
+        pub(super) reported_cost_usd: Option<f64>,
     }
 
     #[async_trait]
@@ -8720,7 +8757,7 @@ mod tests {
         }
     }
 
-    fn proposer_with(
+    pub(super) fn proposer_with(
         replies: Vec<ScriptedReply>,
         input: Option<f64>,
         output: Option<f64>,
@@ -9560,3 +9597,6 @@ mod write_contract_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod chat_reported_tests;

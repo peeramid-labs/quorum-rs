@@ -72,7 +72,7 @@ pub struct PassthroughMessage {
 }
 
 /// Response payload returned by the agent for a passthrough request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PassthroughResponse {
     /// The agent's text reply.
     pub content: String,
@@ -80,6 +80,13 @@ pub struct PassthroughResponse {
     pub input_tokens: Option<u32>,
     /// Output token count reported by the LLM (if available).
     pub output_tokens: Option<u32>,
+    /// What the provider charged for the call, in USD (if it reported it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// What the call cost at the agent's own rates, in USD, when its provider
+    /// reported no cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Error envelope returned when the agent cannot handle a passthrough request.
@@ -1559,10 +1566,10 @@ impl NatsNsedWorker {
             configured.min(PASSTHROUGH_TIMEOUT_CAP_SECS)
         });
         let chat_result =
-            tokio::time::timeout(passthrough_timeout, chat_agent.chat(messages)).await;
+            tokio::time::timeout(passthrough_timeout, chat_agent.chat_reported(messages)).await;
 
-        let response_content = match chat_result {
-            Ok(Ok(content)) => content,
+        let reply = match chat_result {
+            Ok(Ok(reply)) => reply,
             Ok(Err(e)) => {
                 warn!(agent_id = %self.agent_id, "Passthrough chat failed: {}", e);
                 let err = PassthroughError {
@@ -1591,9 +1598,11 @@ impl NatsNsedWorker {
         };
 
         let response = PassthroughResponse {
-            content: response_content,
-            input_tokens: None,
-            output_tokens: None,
+            content: reply.content,
+            input_tokens: reply.input_tokens,
+            output_tokens: reply.output_tokens,
+            cost_usd: reply.cost_usd,
+            estimated_cost_usd: reply.estimated_cost_usd,
         };
         let payload = match serde_json::to_vec(&response) {
             Ok(b) => b,

@@ -79,10 +79,10 @@ pub use agents::exec_agent::ExecAgent;
 pub use agents::mcp_agent::{ClaudeAgent, McpAgent};
 pub use agents::{
     AgentContext, AgentHeartbeat, AgentLiveStatus, AgentPricingInfo, AnnotationType,
-    CandidateProposal, ChatCapable, Evaluation, EvaluationRecord, HeuristicTokenEstimator,
-    InjectionPriority, NsedAgent, OperatorAnnotation, OrchestratorPing, PendingToolCall,
-    PersistenceStore, Proposal, TokenEstimator, TokenUsage, ToolCallStatus, ToolChanges,
-    UserInjection, UserToolDefinition,
+    CandidateProposal, ChatCapable, ChatReply, Evaluation, EvaluationRecord,
+    HeuristicTokenEstimator, InjectionPriority, NsedAgent, OperatorAnnotation, OrchestratorPing,
+    PendingToolCall, PersistenceStore, Proposal, TokenEstimator, TokenUsage, ToolCallStatus,
+    ToolChanges, UserInjection, UserToolDefinition,
 };
 pub use control_plane::{AgentControlPlane, ConfigPatch};
 #[cfg(feature = "audit")]
