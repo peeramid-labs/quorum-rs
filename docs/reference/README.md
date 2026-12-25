@@ -26,6 +26,7 @@ Authoritative descriptions — API surface, types, schemas. Mirrors the code str
 | [Provider-executed tools](provider-tools.md) | Tools the backend runs itself; the SDK hands the arguments back rather than doing the work. |
 | [Sampling parameters](sampling-params.md) | Which request fields are sent, when they are omitted, and how to talk to a backend that fixes them server-side. |
 | [Task SKIP protocol](skip.md) | How an agent sits a task out as an explicit answer instead of silence. |
+| [Job stop](job-stop.md) | The `job_stop` signal, the `stopped` marker a seat confirms with, and the usage it reports. |
 | [Glossary](glossary.md) | Key terms used across the documentation. |
 
 Per-crate rustdoc on docs.rs: [`quorum-rs`](https://docs.rs/quorum-rs), [`llm-repair`](https://docs.rs/llm-repair), [`quorum-crypto-core`](https://docs.rs/quorum-crypto-core).

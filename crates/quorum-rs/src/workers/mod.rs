@@ -11,6 +11,7 @@
 //! - [`UserToolHandlerFactory`] — inject per-task user tool handlers
 
 pub mod buffer;
+mod stop;
 
 use crate::agents::{
     AgentConfig, AgentContext, AgentHeartbeat, AgentLiveStatus, ChatCapable, NsedAgent,
@@ -169,7 +170,13 @@ pub struct WorkerConfig {
     /// default). Set to `1` for agents whose jobs share mutable state (e.g. a
     /// git repo a middleware resets per job) so concurrent jobs can't race.
     pub max_concurrent_jobs: Option<usize>,
+    /// How long the agent refuses tasks of a job after the job was stopped,
+    /// in seconds. Defaults to [`DEFAULT_STOPPED_JOB_RETENTION_SECS`].
+    pub stopped_job_retention_secs: u64,
 }
+
+/// Default for [`WorkerConfig::stopped_job_retention_secs`].
+pub const DEFAULT_STOPPED_JOB_RETENTION_SECS: u64 = 3600;
 
 impl WorkerConfig {
     /// Creates a new `WorkerConfig` with default retention settings.
@@ -183,6 +190,7 @@ impl WorkerConfig {
             scratchpad_retention_secs: 86400 * 7,
             nats_auth: None,
             max_concurrent_jobs: None,
+            stopped_job_retention_secs: DEFAULT_STOPPED_JOB_RETENTION_SECS,
         }
     }
 
@@ -432,6 +440,9 @@ pub struct NatsNsedWorker {
     config: WorkerConfig,
     agent_id: String,
     active_jobs: Arc<Mutex<HashSet<String>>>,
+    /// Jobs stopped by the orchestrator's `job_stop` event, and the cancel
+    /// token of each running task.
+    stops: stop::JobStops,
     start_time: Instant,
     /// Optional shared status snapshot for the embedded status dashboard.
     status: Option<SharedAgentStatus>,
@@ -597,6 +608,9 @@ impl NatsNsedWorker {
         );
 
         let audit_hook = audit_hook_from(agent_config.signing_key.as_deref(), &agent_id);
+        let stops = stop::JobStops::new(std::time::Duration::from_secs(
+            config.stopped_job_retention_secs,
+        ));
 
         Ok(Self {
             agent,
@@ -608,6 +622,7 @@ impl NatsNsedWorker {
             config,
             agent_id,
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
+            stops,
             start_time: Instant::now(),
             status: None,
             // A configured key records a signed COPY on the audit subject and
@@ -1011,6 +1026,20 @@ impl NatsNsedWorker {
                 None
             };
 
+        // Stop subscription — the orchestrator's `job_stop` event. Core NATS,
+        // same per-session publish pattern as scores.
+        let job_stop_subject = format!("{}.*.result.event.job_stop", self.config.subject_prefix);
+        let mut job_stop_messages = match self.nats.subscribe(job_stop_subject.clone()).await {
+            Ok(sub) => Some(sub),
+            Err(e) => {
+                warn!(
+                    "Failed to subscribe to job_stop on {}: {}. Stopped jobs run to the end.",
+                    job_stop_subject, e
+                );
+                None
+            }
+        };
+
         // Passthrough subscription — Core NATS request-reply for PolicyMode::Passthrough.
         // When the orchestrator routes a request directly to this agent (no deliberation
         // cycle), it publishes to this subject and waits for a synchronous reply.
@@ -1117,6 +1146,16 @@ impl NatsNsedWorker {
                             warn!("Failed to process job_complete: {:?}", e);
                         }
                     });
+                }
+                Some(msg) = async {
+                    match &mut job_stop_messages {
+                        Some(sub) => sub.next().await,
+                        None => std::future::pending::<Option<async_nats::Message>>().await,
+                    }
+                } => {
+                    let job = session_id_from_subject(&msg.subject, &self.config.subject_prefix);
+                    info!(agent_id = %self.agent_id, job = %job, "job stopped — dropping its tasks");
+                    self.stops.stop(&job);
                 }
                 Some(msg) = async {
                     match &mut passthrough_messages {
@@ -1669,6 +1708,23 @@ impl NatsNsedWorker {
         let action: String = subject_parts.last().unwrap_or(&"unknown").to_string();
         let action = action.as_str();
 
+        // Held to the end of the task: the job's stop cancels its token.
+        let running = self.stops.start(&session_id);
+        if running.token.is_cancelled() {
+            info!(agent_id = %self.agent_id, job = %session_id, "task of a stopped job — not run");
+            let reading = crate::agents::usage_meter::MeterReading::default();
+            return self
+                .confirm_stop(
+                    &msg,
+                    &msg_id,
+                    &session_id,
+                    context.round_number,
+                    action,
+                    &reading,
+                )
+                .await;
+        }
+
         // Publish "agent_working" event
         let work_start_subject = format!(
             "{}.{}.result.event.agent_working",
@@ -1972,11 +2028,12 @@ impl NatsNsedWorker {
         }
 
         let task_start = Instant::now();
+        let meter = Arc::new(crate::agents::usage_meter::UsageMeter::default());
         // Retry loop for transient transport errors (broken pipe, connection reset, etc.).
         // Wraps the full propose/evaluate call because the SDK cannot pinpoint where inside
         // the agent's implementation the transport failure occurred. Only errors matching
         // `is_transient_error()` are retried; LLM-level or logic errors break immediately.
-        let execution_result = {
+        let execution = meter.measure(async {
             const MAX_TASK_RETRIES: u32 = 2;
             let mut last_err = None;
             let mut attempt = 0u32;
@@ -2068,11 +2125,31 @@ impl NatsNsedWorker {
                     }
                 }
             }
+        });
+        // A stop drops the running agent call, and every model call under it.
+        let execution_result = tokio::select! {
+            biased;
+            _ = running.token.cancelled() => None,
+            result = execution => Some(result),
         };
         let task_duration_ms = task_start.elapsed().as_millis() as u64;
 
         // Stop heartbeat — task complete (or failed), we'll ack/nack below
         heartbeat_handle.abort();
+
+        let Some(execution_result) = execution_result else {
+            info!(agent_id = %self.agent_id, job = %session_id, "task dropped by the job's stop");
+            return self
+                .confirm_stop(
+                    &msg,
+                    &msg_id,
+                    &session_id,
+                    context.round_number,
+                    action,
+                    &meter.reading(),
+                )
+                .await;
+        };
 
         match execution_result {
             Ok(mut response_payload) => {
@@ -2330,6 +2407,9 @@ impl NatsNsedWorker {
                         "status": "Failed"
                     });
                     add_failure_reason(&mut error_payload, &e, &err_str);
+                    if let Some(usage) = meter.reading().usage {
+                        error_payload["usage"] = serde_json::to_value(usage)?;
+                    }
                     let error_bytes = serde_json::to_vec(&error_payload)?;
 
                     // TODO(removal): legacy session-wide event. Kept so
@@ -2453,6 +2533,57 @@ impl NatsNsedWorker {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Confirms a task of a stopped job with its `.failed` marker, reason
+    /// `stopped`, carrying what the task's model calls used, then acks it.
+    async fn confirm_stop(
+        &self,
+        msg: &async_nats::jetstream::Message,
+        msg_id: &str,
+        session_id: &str,
+        round: u32,
+        action: &str,
+        reading: &crate::agents::usage_meter::MeterReading,
+    ) -> Result<()> {
+        self.active_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        if should_publish_failure_marker(action, false) {
+            let marker = stop::stopped_marker(&self.agent_id, round, action, reading);
+            let subject = failed_result_subject(
+                &self.config.subject_prefix,
+                session_id,
+                round,
+                &self.agent_id,
+                action,
+            );
+            self.nats
+                .publish(subject, serde_json::to_vec(&marker)?.into())
+                .await?;
+        }
+        self.mark_processed(msg_id).await?;
+        msg.ack().await.map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref status) = self.status {
+            let mut snap = status.write().await;
+            snap.current_job = None;
+            snap.current_round = None;
+            snap.current_phase = None;
+            snap.push_event(
+                "task_stopped",
+                Some(session_id),
+                &format!("{action} stopped"),
+            );
+        }
+        let mut event = self.new_event(AgentEventKind::TaskFailed);
+        event.job_id = Some(session_id.to_string());
+        event.round = Some(round);
+        event.phase = Some(action.to_string());
+        event.status = Some(stop::STOPPED_REASON.to_string());
+        event.detail = format!("{action} stopped");
+        self.record_event(event).await;
         Ok(())
     }
 
@@ -2878,6 +3009,7 @@ impl Clone for NatsNsedWorker {
             config: self.config.clone(),
             agent_id: self.agent_id.clone(),
             active_jobs: self.active_jobs.clone(),
+            stops: self.stops.clone(),
             start_time: self.start_time,
             status: self.status.clone(),
             hook: self.hook.clone(),
