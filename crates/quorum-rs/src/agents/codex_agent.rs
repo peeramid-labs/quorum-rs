@@ -885,11 +885,8 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 
     impl Fake {
         fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
-            let bin = dir.path().join("codex");
-            std::fs::write(&bin, FAKE_CODEX).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write_program(&dir.path().join("codex"), FAKE_CODEX);
             Self { dir }
         }
         fn path(&self, name: &str) -> PathBuf {

@@ -235,7 +235,6 @@ fn failure_message(stdout: &[u8], stderr: &[u8]) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake `mir` in its own folder: records its arguments and working folder,
     /// prints `stdout`, writes `stderr` and exits with `code`.
@@ -251,8 +250,7 @@ mod tests {
                 log = dir.path().display()
             );
             let path = dir.path().join("mir");
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write_program(&path, &script);
             Self { dir }
         }
 

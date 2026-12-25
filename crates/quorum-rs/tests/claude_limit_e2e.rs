@@ -9,13 +9,15 @@
 //!
 //! Run: `cargo test -p quorum-rs --test claude_limit_e2e`
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use quorum_rs::agents::AgentContext;
 use quorum_rs::config::{AgentFleetConfig, load_agent_from_config_with_registry};
 use quorum_rs::providers::ProviderRegistry;
+
+#[path = "support/test_program.rs"]
+mod test_program;
 
 const NOTICE: &str = "You've hit your 5-hour limit · resets 7am (Europe/Madrid)";
 
@@ -34,8 +36,7 @@ fn fake_claude(dir: &Path, body: &str, reads_prompt: bool) {
         ""
     };
     let bin = dir.join("claude");
-    std::fs::write(&bin, format!("#!/bin/sh\n{read}{body}\n")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write_program(&bin, &format!("#!/bin/sh\n{read}{body}\n"));
 }
 
 /// Where a fleet sets no retries: YAML lines for the agent and for its

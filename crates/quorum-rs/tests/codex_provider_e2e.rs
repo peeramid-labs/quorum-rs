@@ -10,13 +10,15 @@
 //! Run (needs a NATS broker for the worker test):
 //! `NATS_URL=nats://localhost:4222 cargo test -p quorum-rs --test codex_provider_e2e`
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use quorum_rs::agents::{AgentContext, CandidateProposal, Proposal};
 use quorum_rs::config::{AgentFleetConfig, load_agent_from_config_with_registry};
 use quorum_rs::providers::ProviderRegistry;
 use quorum_rs::serve::build_worker;
+
+#[path = "support/test_program.rs"]
+mod test_program;
 
 /// A stand-in `codex` that reports a supported version and, for `exec`,
 /// prints the events of a run whose `nsed_propose` call never reached the
@@ -34,8 +36,7 @@ echo '{"type":"turn.completed","usage":{}}'
 
 fn fake_codex(dir: &Path) -> PathBuf {
     let bin = dir.join("codex");
-    std::fs::write(&bin, FAKE_CODEX).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write_program(&bin, FAKE_CODEX);
     bin
 }
 

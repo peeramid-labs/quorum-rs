@@ -1018,14 +1018,11 @@ agents:
 
     /// A `codex` stand-in that answers `--version` with `version`.
     fn fake_codex(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("codex");
-        std::fs::write(
+        crate::test_program::write_program(
             &bin,
-            format!("#!/bin/sh\n[ \"$1\" = --version ] && echo \"codex-cli {version}\"\nexit 0\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1\" = --version ] && echo \"codex-cli {version}\"\nexit 0\n"),
+        );
         bin
     }
 
