@@ -6366,12 +6366,7 @@ mod tests {
 
         let script_dir = tempfile::tempdir().unwrap();
         let script_path = script_dir.path().join("mock_claude");
-        std::fs::write(&script_path, mock_script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_program::write_program(&script_path, mock_script);
 
         let mut agent_config = crate::agents::AgentConfig {
             name: "test-chat-agent".into(),

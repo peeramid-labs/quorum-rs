@@ -62,6 +62,10 @@ pub mod scheduling;
 pub mod serve;
 pub mod status;
 pub mod telemetry;
+// Goes when the unit tests that use it move out of src/ (tracker 1084).
+#[cfg(test)]
+#[path = "../tests/support/test_program.rs"]
+mod test_program;
 pub mod tools;
 #[cfg(feature = "cli")]
 pub mod version_check;
