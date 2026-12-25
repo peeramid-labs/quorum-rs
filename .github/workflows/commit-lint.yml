@@ -81,3 +81,14 @@ jobs:
           echo "  <type>!: (any type with !)   -> major version bump (0.2.1 -> 1.0.0)"
           echo "  docs, test, ci, chore, style -> changelog only, no version bump"
           exit 1
+
+      # The check's own test, then the pull request's commits: a new Rust test
+      # lives in a file of its own.
+      - name: A new Rust test lives in a file of its own
+        if: "!startsWith(github.event.pull_request.head.ref, 'release/')"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch -q origin "$BASE_REF"
+          scripts/test-check-tests-in-own-files.sh
+          scripts/check-tests-in-own-files.sh "origin/$BASE_REF...HEAD"

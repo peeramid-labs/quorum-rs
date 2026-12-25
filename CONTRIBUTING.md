@@ -121,6 +121,7 @@ failure, naming the step. CI's Lint & Audit and Test jobs call
 
 | Step | Command | Runs on | Warm build |
 |---|---|---|---|
+| `tests-in-own-files` | `scripts/check-tests-in-own-files.sh`, the staged change ([where a test lives](#where-a-test-lives)); `commit-lint.yml` checks a pull request's commits | commit | under 1 s |
 | `fmt` | `cargo fmt --all -- --check` | commit | 1 s |
 | `typos` | `typos`, the version `ci.yml` pins | commit | under 1 s |
 | `clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | commit | 1 s; about 90 s after a change to `quorum-rs` |
@@ -136,6 +137,23 @@ A commit takes about 3.5 minutes on a warm build, a push about 8.5 minutes.
 (Docker) and remove them on exit. Without `ffmpeg` the HLS transcode tests
 skip, which CI does not allow. The header of `scripts/pre-commit.sh` lists
 what the scripts leave out and why.
+
+## Where a test lives
+
+A Rust test lives in a file of its own:
+
+1. A test goes through the public interface when it can:
+   `tests/<area>_<thing>.rs`, flat, named by the module family (as tokio's
+   `sync_mpsc.rs` and `io_copy.rs`); helpers the tests share live in
+   `tests/support/`.
+2. A test that needs private items is a `tests` module in a file of its own
+   beside the module it tests: `src/<module>/tests.rs`, or
+   `src/<module>/tests/mod.rs` with the files beside it when there are
+   several, declared at the end of the module by `#[cfg(test)]` and
+   `mod tests;`.
+3. No test, test module body or `#[cfg(test)]` item is written inside a
+   source file: the commit gate and CI, over a pull request's commits,
+   refuse a change that adds one (`scripts/check-tests-in-own-files.sh`).
 
 ## Branch Workflow
 
