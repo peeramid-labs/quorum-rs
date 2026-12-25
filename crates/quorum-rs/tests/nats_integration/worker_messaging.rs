@@ -809,3 +809,112 @@ async fn test_worker_with_status_records_error_events() {
     let _ = handle.await;
     cleanup_nats_resources(&js, &uid, &agent_name).await;
 }
+
+/// A chat agent that answers with fixed text and reports the usage of the call.
+struct ReportingChat;
+
+#[async_trait::async_trait]
+impl quorum_rs::agents::ChatCapable for ReportingChat {
+    async fn chat(
+        &self,
+        _messages: Vec<async_openai::types::ChatCompletionRequestMessage>,
+    ) -> anyhow::Result<String> {
+        Ok(Self::reply().content)
+    }
+
+    async fn chat_reported(
+        &self,
+        _messages: Vec<async_openai::types::ChatCompletionRequestMessage>,
+    ) -> anyhow::Result<quorum_rs::agents::ChatReply> {
+        Ok(Self::reply())
+    }
+}
+
+impl ReportingChat {
+    fn reply() -> quorum_rs::agents::ChatReply {
+        quorum_rs::agents::ChatReply {
+            content: "in short".to_string(),
+            input_tokens: Some(1200),
+            output_tokens: Some(40),
+            cost_usd: Some(0.0021),
+            estimated_cost_usd: None,
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn a_passthrough_reply_carries_the_usage_its_provider_reported() {
+    let client = match try_connect_nats().await {
+        Some(c) => c,
+        None => return,
+    };
+    let js = jetstream::new(client.clone());
+    let uid = unique_id();
+    let agent_name = format!("passthrough_agent_{}", uid);
+    let stream_name = format!("test_stream_{}", uid);
+    let sp = subject_prefix(&uid);
+    // The worker's tasks and manifests only, so a request reaches no responder until the
+    // worker subscribes to its passthrough subject.
+    js.create_stream(jetstream::stream::Config {
+        name: stream_name.clone(),
+        subjects: vec![
+            format!("{sp}.*.task.>"),
+            format!("{}.jobs.manifest.>", api_prefix(&uid)),
+        ],
+        storage: jetstream::stream::StorageType::Memory,
+        ..Default::default()
+    })
+    .await
+    .expect("stream creation");
+    let worker = quorum_rs::workers::NatsNsedWorker::new(
+        MockAgent {
+            agent_name: agent_name.clone(),
+        },
+        test_agent_config(&agent_name),
+        test_worker_config(&uid, &agent_name),
+        None,
+    )
+    .await
+    .expect("worker creation")
+    .with_chat(std::sync::Arc::new(ReportingChat));
+    let handle = start_worker_background(&worker).await;
+
+    let subject = format!(
+        "{sp}.agent.{agent_name}.{}",
+        quorum_rs::workers::PASSTHROUGH_SUBJECT_SUFFIX
+    );
+    let request = serde_json::to_vec(&quorum_rs::workers::PassthroughRequest {
+        session_id: format!("session_{uid}"),
+        messages: vec![quorum_rs::workers::PassthroughMessage {
+            role: "user".to_string(),
+            content: "shorten this".to_string(),
+        }],
+        operator_principal: "op".to_string(),
+    })
+    .expect("request");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let reply = loop {
+        match client
+            .request(subject.clone(), request.clone().into())
+            .await
+        {
+            Ok(reply) => break Some(reply),
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(_) => break None,
+        }
+    };
+    handle.abort();
+    let _ = js.delete_stream(&stream_name).await;
+    cleanup_nats_resources(&js, &uid, &agent_name).await;
+
+    let payload = reply.expect("the worker answered").payload;
+    let reply: quorum_rs::workers::PassthroughResponse = serde_json::from_slice(&payload)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&payload)));
+    assert_eq!(reply.content, "in short");
+    assert_eq!(reply.input_tokens, Some(1200));
+    assert_eq!(reply.output_tokens, Some(40));
+    assert_eq!(reply.cost_usd, Some(0.0021));
+}

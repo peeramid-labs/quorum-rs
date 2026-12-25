@@ -1128,6 +1128,31 @@ pub trait ChatCapable: Send + Sync {
         &self,
         messages: Vec<async_openai::types::ChatCompletionRequestMessage>,
     ) -> Result<String>;
+
+    /// [`Self::chat`] with the tokens and cost its provider reported for the
+    /// call. The default reports the answer and no usage.
+    async fn chat_reported(
+        &self,
+        messages: Vec<async_openai::types::ChatCompletionRequestMessage>,
+    ) -> Result<ChatReply> {
+        Ok(ChatReply {
+            content: self.chat(messages).await?,
+            ..Default::default()
+        })
+    }
+}
+
+/// A direct chat's answer and the usage its provider reported for it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatReply {
+    /// The agent's text reply.
+    pub content: String,
+    pub input_tokens: Option<u32>,
+    /// Output tokens the provider reported.
+    pub output_tokens: Option<u32>,
+    /// What the provider charged for the call, in USD.
+    pub cost_usd: Option<f64>,
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Trait for user tool call handling. The reference implementation is
