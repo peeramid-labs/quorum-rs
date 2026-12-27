@@ -51,8 +51,14 @@ jobs:
       - name: Check Formatting
         run: scripts/pre-push.sh fmt
 
+      - name: Test the parallelism script
+        run: scripts/test-ci-parallelism.sh
+
+      - name: Parallelism for this machine
+        run: scripts/ci-parallelism.sh
+
       - name: Run Clippy
-        run: scripts/pre-push.sh clippy
+        run: scripts/ci-parallelism.sh run scripts/pre-push.sh clippy
 
       - name: License & Advisory Audit
         run: scripts/pre-push.sh deny
@@ -241,7 +247,6 @@ jobs:
           echo "NATS_URL=nats://nats:4222" >> $GITHUB_ENV
           echo "QUORUM_TEST_DATABASE_URL=postgres://postgres@postgres:5432/postgres" >> $GITHUB_ENV
           echo "RUST_LOG=info" >> $GITHUB_ENV
-          echo "CARGO_BUILD_JOBS=2" >> $GITHUB_ENV
           # This job provides a broker and a transcoder, so a test that skips
           # for want of either is a test that silently stopped covering
           # anything. Fail instead.
@@ -249,11 +254,14 @@ jobs:
           echo "REQUIRE_POSTGRES=1" >> $GITHUB_ENV
           echo "REQUIRE_FFMPEG=1" >> $GITHUB_ENV
 
+      - name: Parallelism for this machine
+        run: scripts/ci-parallelism.sh
+
       - name: Run Tests
         # CI set: the step uses the NATS and Postgres above instead of its own.
         env:
           CI: "true"
-        run: scripts/pre-push.sh test
+        run: scripts/ci-parallelism.sh run scripts/pre-push.sh test
 
       - name: Cleanup NATS and Postgres
         if: always()

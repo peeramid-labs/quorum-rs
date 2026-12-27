@@ -100,13 +100,15 @@ jobs:
           echo "QUORUM_TEST_DATABASE_URL=postgres://postgres@postgres:5432/postgres" >> $GITHUB_ENV
           echo "REQUIRE_POSTGRES=1" >> $GITHUB_ENV
           echo "RUST_LOG=info" >> $GITHUB_ENV
-          echo "CARGO_BUILD_JOBS=2" >> $GITHUB_ENV
+
+      - name: Parallelism for this machine
+        run: scripts/ci-parallelism.sh
 
       - name: Run Tests & Coverage
         run: |
           IGNORE_RE="(src/main\.rs|src/bin/)"
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --workspace --no-report --all-targets --all-features
+          scripts/ci-parallelism.sh run cargo llvm-cov --workspace --no-report --all-targets --all-features
           mkdir -p coverage
           cargo llvm-cov report \
             --ignore-filename-regex "$IGNORE_RE" \

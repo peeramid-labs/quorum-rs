@@ -138,6 +138,12 @@ A commit takes about 3.5 minutes on a warm build, a push about 8.5 minutes.
 skip, which CI does not allow. The header of `scripts/pre-commit.sh` lists
 what the scripts leave out and why.
 
+In CI, `scripts/ci-parallelism.sh` sets `CARGO_BUILD_JOBS` when a job starts:
+one per core the job sees, at most one per 2 GB of available memory, at
+least one, logged as `ci-parallelism: 16 cores, 31 GB available → 15 build
+jobs`. The compiling steps run through `scripts/ci-parallelism.sh run`, which
+says so when the kernel killed a process for want of memory.
+
 ## Where a test lives
 
 A Rust test lives in a file of its own:
