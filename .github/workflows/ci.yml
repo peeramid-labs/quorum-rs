@@ -54,6 +54,9 @@ jobs:
       - name: Run Clippy
         run: scripts/pre-push.sh clippy
 
+      - name: Without the agent runtime
+        run: scripts/pre-push.sh no-default
+
       - name: License & Advisory Audit
         run: scripts/pre-push.sh deny
 

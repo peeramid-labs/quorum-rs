@@ -242,6 +242,7 @@ impl PolicyConfig {
     }
 
     /// The policy as the orchestrator registers it: this one with `variables` unset.
+    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     pub(crate) fn without_variables(&self) -> Self {
         let mut policy = self.clone();
         policy.defaults.variables = None;

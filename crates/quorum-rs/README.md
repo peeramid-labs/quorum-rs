@@ -171,9 +171,11 @@ For agents you don't write in Rust:
 
 ## Features
 
-- `default = ["audit"]`
-- `audit` — enables cryptographic signing of agent outputs via `quorum-crypto-core`
-- `status-server` — embedded axum dashboard for live agent + fleet status (HTTP)
+- `default = ["agent-runtime", "audit", "cli", "tui", "status-server"]`
+- `agent-runtime` — agents, models, providers, tools, prompts, middleware, telemetry and the NATS worker. Without it the crate holds the wire and the caller's vocabulary: `caller`, `plans`, `pipeline`, `scheduling`, `kms`, `nats_utils`, `status`, `passthrough` and `user_tools`
+- `audit` — enables cryptographic signing of agent outputs via `quorum-crypto-core`; turns on `agent-runtime`
+- `status-server` — embedded axum dashboard for live agent + fleet status (HTTP); turns on `agent-runtime`
+- `cli`, `tui` — the `quorum` binary and its terminal UI; turn on `agent-runtime`
 
 ## Sister crates
 

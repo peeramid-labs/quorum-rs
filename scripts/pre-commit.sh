@@ -11,6 +11,8 @@
 #   fmt      cargo fmt --all -- --check                                  (CI)
 #   typos    typos, the version ci.yml pins for crate-ci/typos           (CI)
 #   clippy   cargo clippy --workspace --all-targets --all-features -- -D warnings (CI)
+#   no-default  scripts/check-no-default-build.sh: quorum-rs without the agent
+#            runtime passes clippy and depends on none of its packages    (CI)
 #   deny     cargo deny check                                            (CI)
 #   dep-age  scripts/check-dep-age.py, when Cargo.lock changed            (CI)
 #   unit     cargo test --workspace --all-features --lib --bins, then the
@@ -163,6 +165,8 @@ step_typos() {
 
 step_clippy() { cargo clippy --workspace --all-targets --all-features -- -D warnings; }
 
+step_no_default() { scripts/check-no-default-build.sh; }
+
 step_deny() {
   need cargo-deny "cargo install cargo-deny" || return 1
   cargo deny check
@@ -196,15 +200,15 @@ step_test() {
 }
 
 if [ $# -eq 0 ]; then
-  set -- tests-in-own-files fmt typos clippy deny dep-age unit build
+  set -- tests-in-own-files fmt typos clippy no-default deny dep-age unit build
 fi
 
 total_start=$(date +%s)
 for step in "$@"; do
   case $step in
-  tests-in-own-files | fmt | typos | clippy | deny | dep-age | unit | build | test) ;;
+  tests-in-own-files | fmt | typos | clippy | no-default | deny | dep-age | unit | build | test) ;;
   *)
-    echo "pre-commit: unknown step '$step' (steps: tests-in-own-files fmt typos clippy deny dep-age unit build test)" >&2
+    echo "pre-commit: unknown step '$step' (steps: tests-in-own-files fmt typos clippy no-default deny dep-age unit build test)" >&2
     exit 2
     ;;
   esac

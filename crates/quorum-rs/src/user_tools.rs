@@ -1,11 +1,85 @@
-use crate::agents::{DeliberationPhase, PendingToolCall, ToolCallStatus, UserToolHandlerTrait};
+//! User tool calls: an agent's call to a tool the job's user answers, kept in
+//! the job's tool-call bucket and relayed by the orchestrator.
+
 use crate::nats_utils::ensure_kv_bucket;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::fmt::Debug;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
+use utoipa::ToSchema;
 use uuid::Uuid;
+
+/// The phase of a deliberation round a call is made in.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema, Default)]
+#[cfg_attr(feature = "agent-runtime", derive(schemars::JsonSchema))]
+pub enum DeliberationPhase {
+    #[default]
+    Proposing,
+    Evaluating,
+    ConsensusCheck,
+}
+
+impl DeliberationPhase {
+    /// Canonical short tag used in NATS subjects, trace IDs, and prompts.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeliberationPhase::Proposing => "propose",
+            DeliberationPhase::Evaluating => "evaluate",
+            DeliberationPhase::ConsensusCheck => "consensus_check",
+        }
+    }
+}
+
+/// A pending, responded, or expired tool call from an agent to a user-defined tool.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "agent-runtime", derive(schemars::JsonSchema))]
+pub struct PendingToolCall {
+    pub call_id: String,
+    pub job_id: String,
+    pub agent_id: String,
+    /// The tool name WITH the "user_" prefix (as the LLM called it).
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub round: u32,
+    pub phase: DeliberationPhase,
+    pub status: ToolCallStatus,
+    /// Epoch milliseconds when the call was created.
+    pub created_at: u64,
+    /// Epoch milliseconds when the user responded (None if pending/expired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at: Option<u64>,
+    /// The user's response text (None if pending/expired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// Where a user tool call stands.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default, PartialEq)]
+#[cfg_attr(feature = "agent-runtime", derive(schemars::JsonSchema))]
+pub enum ToolCallStatus {
+    #[default]
+    Pending,
+    Responded,
+    Expired,
+}
+
+/// Handles an agent's call to a user tool. The reference implementation is
+/// [`UserToolHandler`].
+#[async_trait]
+pub trait UserToolHandlerTrait: Send + Sync + Debug {
+    /// Handle a user tool call: publish to KV, wait for response, return result string.
+    // slop:allow naming_slop: the trait's method, moved unchanged from `agents`
+    async fn handle_call(
+        &self,
+        tool_name: &str,
+        arguments_json: &str,
+        round: u32,
+        phase: DeliberationPhase,
+    ) -> String;
+}
 
 /// Escape XML special characters to prevent breaking XML-like wrapper elements.
 fn escape_xml(s: &str) -> String {
@@ -829,9 +903,11 @@ impl UserToolHandlerTrait for UserToolHandler {
 /// Reference implementation of the [`UserToolHandlerFactory`](crate::workers::UserToolHandlerFactory)
 /// trait — the worker uses this to materialise a handler per task without
 /// depending on NATS internals at the trait level.
+#[cfg(feature = "agent-runtime")]
 #[derive(Debug)]
 pub struct NatsUserToolHandlerFactory;
 
+#[cfg(feature = "agent-runtime")]
 impl crate::workers::UserToolHandlerFactory for NatsUserToolHandlerFactory {
     fn create(
         &self,
