@@ -1322,6 +1322,36 @@ pub struct OrchestratorPing {
     pub uptime_secs: u64,
 }
 
+/// The model a job names for agent `agent_name` through its `model.<agent_name>`
+/// variable: the entry id `<model>@<service>` without its last `@` part.
+///
+/// `None` when the variable is absent or blank, or its model is not a model
+/// name (letters, digits and `.-_:[]/@`, at most 100 characters, not starting
+/// with `-`); a malformed one is logged without its content.
+pub fn job_model(
+    variables: &std::collections::BTreeMap<String, String>,
+    agent_name: &str,
+) -> Option<String> {
+    let entry = variables.get(&format!("model.{agent_name}"))?.trim();
+    let model = entry.rsplit_once('@').map_or(entry, |(model, _)| model);
+    if model.is_empty() {
+        return None;
+    }
+    let well_formed = model.len() <= 100
+        && !model.starts_with('-')
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]/@".contains(c));
+    if !well_formed {
+        tracing::warn!(
+            agent = %agent_name,
+            "ignoring the job's model variable: not a model name"
+        );
+        return None;
+    }
+    Some(model.to_string())
+}
+
 /// Normalize a signed endorsement weight to a signed fraction ∈ [-1, +1].
 ///
 /// `total_abs_weight` must be `Σ|w_i|` across all proposals from the same
