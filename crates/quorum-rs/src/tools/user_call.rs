@@ -5,7 +5,8 @@
 //! standard tool dispatch pipeline — no special-casing in the react loop.
 //!
 //! A call to a tool declared as a write reaches no handler: it is recorded in
-//! the propose task's [`WriteLedger`] and answered with a fixed line.
+//! the propose task's [`WriteLedger`] and answered with a fixed line. A read
+//! the caller answered is noted in the same ledger.
 
 use crate::agents::write_contract::{self, WriteLedger};
 use crate::agents::{DeliberationPhase, UserToolDefinition, UserToolHandlerTrait};
@@ -92,6 +93,11 @@ impl Tool for UserCallTool {
             .handler
             .handle_call(&self.prefixed_name, &args_json, self.round, self.phase)
             .await;
+        if let Some(ledger) = &self.ledger
+            && crate::user_tools::is_answer(&result)
+        {
+            ledger.record_answered_read(&self.definition.name);
+        }
         Ok(result)
     }
 }

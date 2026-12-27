@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use utoipa::ToSchema;
@@ -79,6 +81,15 @@ pub trait UserToolHandlerTrait: Send + Sync + Debug {
         round: u32,
         phase: DeliberationPhase,
     ) -> String;
+}
+
+/// How the answer a handler returns for a call the caller answered begins.
+const ANSWER_OPENING: &str = "<user_tool_result ";
+
+/// Whether `text`, returned by a [`UserToolHandlerTrait`], is the caller's
+/// answer, rather than a refusal, an error or a wait that ran out.
+pub fn is_answer(text: &str) -> bool {
+    text.starts_with(ANSWER_OPENING)
 }
 
 /// Escape XML special characters to prevent breaking XML-like wrapper elements.
@@ -184,12 +195,38 @@ pub enum RelayAnswer {
     Error { message: String },
 }
 
+/// Default [`ToolCallRelayConfig::reuse_read_answers`].
+pub const DEFAULT_REUSE_READ_ANSWERS: bool = true;
+
+/// How the relay answers a job's calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolCallRelayConfig {
+    /// A call whose tool and arguments equal a call of the same job the caller
+    /// already answered gets that answer, without asking the caller again.
+    /// Arguments are compared as JSON values, so key order does not matter.
+    /// Evaluated by [`ToolCallRelay::answers_reused`] against the calls asked
+    /// per job, and by the callers' reports of a stale answer.
+    pub reuse_read_answers: bool,
+}
+
+impl Default for ToolCallRelayConfig {
+    fn default() -> Self {
+        Self {
+            reuse_read_answers: DEFAULT_REUSE_READ_ANSWERS,
+        }
+    }
+}
+
 /// The orchestrator's side of the relay: takes agents' user tool calls on
 /// `{prefix}.*.toolcall.*`, records each in its job's bucket under the agent
 /// the subject names, waits for the answer and sends it to the agent's inbox.
 ///
 /// Only jobs that offered user tools have a bucket, and the relay never makes
 /// one, so a call naming any other job is refused.
+///
+/// Every call it takes is a read: a seat records a write in its proposal and
+/// never sends it here.
 #[derive(Clone)]
 pub struct ToolCallRelay {
     client: async_nats::Client,
@@ -198,6 +235,9 @@ pub struct ToolCallRelay {
     max_pending_per_agent: usize,
     /// The longest any one call is waited for, whatever the agent asks.
     max_wait: Duration,
+    config: ToolCallRelayConfig,
+    /// Calls answered from an earlier answer of their job; clones share it.
+    answers_reused: Arc<AtomicU64>,
 }
 
 impl ToolCallRelay {
@@ -213,7 +253,21 @@ impl ToolCallRelay {
             subject_prefix: subject_prefix.into(),
             max_pending_per_agent: 3,
             max_wait: Duration::from_secs(30 * 60),
+            config: ToolCallRelayConfig::default(),
+            answers_reused: Arc::default(),
         }
+    }
+
+    /// Answer calls as `config` says.
+    pub fn with_config(mut self, config: ToolCallRelayConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Calls answered from an earlier answer of their job since the relay was
+    /// made, over it and its clones.
+    pub fn answers_reused(&self) -> u64 {
+        self.answers_reused.load(Ordering::Relaxed)
     }
 
     /// Refuse an agent's call while it has `max` unanswered (default 3).
@@ -298,6 +352,22 @@ impl ToolCallRelay {
         else {
             return refuse("this job offers no user tools");
         };
+        if self.config.reuse_read_answers
+            && let Some((call_id, result)) =
+                answered_call(&store, &call.tool_name, &call.arguments).await
+        {
+            self.answers_reused.fetch_add(1, Ordering::Relaxed);
+            info!(job = %job, agent = %agent, tool = %call.tool_name, call_id = %call_id,
+                "Answered from the job's earlier answer.");
+            let answer = RelayAnswer::Responded {
+                call_id: call_id.clone(),
+                result,
+            };
+            return (
+                RelayReply::Accepted { call_id },
+                Some((call.answer_to, Box::pin(async move { answer }))),
+            );
+        }
         let wait = Duration::from_millis(call.wait_ms).min(self.max_wait);
         let handler = UserToolHandler::new(
             self.client.clone(),
@@ -356,6 +426,32 @@ impl ToolCallRelay {
             && !agent.is_empty())
         .then(|| (job.to_string(), agent.to_string()))
     }
+}
+
+/// `(call_id, result)` of a call in `store` the caller answered with the same
+/// tool and arguments.
+async fn answered_call(
+    store: &async_nats::jetstream::kv::Store,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> Option<(String, String)> {
+    let mut keys = store.keys().await.ok()?;
+    while let Some(key) = keys.next().await {
+        let Ok(key) = key else { continue };
+        let Ok(Some(entry)) = store.get(&key).await else {
+            continue;
+        };
+        let Ok(call) = serde_json::from_slice::<PendingToolCall>(&entry) else {
+            continue;
+        };
+        if call.status == ToolCallStatus::Responded
+            && call.tool_name == tool_name
+            && call.arguments == *arguments
+        {
+            return Some((call.call_id, call.result.unwrap_or_default()));
+        }
+    }
+    None
 }
 
 /// A plain reply inbox: the relay publishes nowhere else on a caller's word.
@@ -656,7 +752,7 @@ impl UserToolHandler {
                 let safe_tool = escape_xml_attr(tool_name);
                 let safe_call = escape_xml_attr(call_id);
                 format!(
-                    "<user_tool_result tool=\"{}\" call_id=\"{}\">{}</user_tool_result>",
+                    "{ANSWER_OPENING}tool=\"{}\" call_id=\"{}\">{}</user_tool_result>",
                     safe_tool, safe_call, escaped
                 )
             }

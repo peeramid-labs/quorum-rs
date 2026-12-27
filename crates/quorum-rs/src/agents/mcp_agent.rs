@@ -281,16 +281,20 @@ impl NsedMcpServer {
             .as_ref()
             .map(|a| serde_json::to_string(a).unwrap_or_default())
             .unwrap_or_else(|| "{}".to_string());
-        Some(
-            handler
-                .handle_call(
-                    name,
-                    &args_json,
-                    self.context.round_number,
-                    self.context.phase,
-                )
-                .await,
-        )
+        let answer = handler
+            .handle_call(
+                name,
+                &args_json,
+                self.context.round_number,
+                self.context.phase,
+            )
+            .await;
+        if let Some(ledger) = &self.context.write_ledger
+            && crate::user_tools::is_answer(&answer)
+        {
+            ledger.record_answered_read(&def.name);
+        }
+        Some(answer)
     }
 
     /// The exact tool list an MCP client (the claude subprocess) receives from
@@ -1111,8 +1115,7 @@ impl NsedAgent for McpAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
         // This provider carries no agent config, so its writes are judged by
         // the default write contract.
-        let ledger =
-            super::write_contract::WriteLedger::for_tools(&context.user_tools, Default::default());
+        let ledger = super::write_contract::WriteLedger::for_task(context, Default::default());
         let context = context.with_write_ledger(&ledger);
         let result = self
             .run_mcp_session(ActivePhase::Proposing, &context)
@@ -3178,10 +3181,8 @@ pub(super) fn extract_evaluate_args(
 #[async_trait]
 impl NsedAgent for ClaudeAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
-        let ledger = super::write_contract::WriteLedger::for_tools(
-            &context.user_tools,
-            self.agent_config.write_contract,
-        );
+        let ledger =
+            super::write_contract::WriteLedger::for_task(context, self.agent_config.write_contract);
         let context = context.with_write_ledger(&ledger);
         let context = &*context;
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);

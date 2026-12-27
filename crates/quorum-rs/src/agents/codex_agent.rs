@@ -797,10 +797,8 @@ impl Drop for CancelOnDrop {
 #[async_trait]
 impl NsedAgent for CodexAgent {
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
-        let ledger = super::write_contract::WriteLedger::for_tools(
-            &context.user_tools,
-            self.agent_config.write_contract,
-        );
+        let ledger =
+            super::write_contract::WriteLedger::for_task(context, self.agent_config.write_contract);
         let context = context.with_write_ledger(&ledger);
         let context = &*context;
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);

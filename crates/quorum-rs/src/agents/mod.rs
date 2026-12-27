@@ -60,6 +60,12 @@ pub struct AgentContext {
     /// User-defined tool definitions for this job. Empty if none registered.
     #[serde(default)]
     pub user_tools: Vec<UserToolDefinition>,
+    /// Whether the job's caller requires a tool call. `None`, the default: a
+    /// proposal may carry no tool call at all. Otherwise a proposal is
+    /// handed in only after the seat's call to a declared read is answered,
+    /// or with a write that passes its check; see [`write_contract::ToolRequired`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_required: Option<write_contract::ToolRequired>,
     /// Provider service tier requested for this job, overriding the agent's
     /// own setting. `None` leaves the agent config alone.
     ///
@@ -2652,6 +2658,7 @@ mod tests {
                 strict: Some(true),
                 ..Default::default()
             }],
+            tool_required: None,
             phase_budget_remaining_secs: 42.5,
             service_tier: Some("flex".to_string()),
             session_id: Some("sess-123".to_string()),

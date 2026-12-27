@@ -1326,7 +1326,7 @@ impl NsedAgent for ProposerEvaluatorAgent {
     #[instrument(skip(self, context), fields(agent_name = %self.config.name))]
     async fn propose(&self, context: &AgentContext) -> Result<Proposal> {
         info!("🤖 Agent is starting the proposal generation process.");
-        let ledger = WriteLedger::for_tools(&context.user_tools, self.config.write_contract);
+        let ledger = WriteLedger::for_task(context, self.config.write_contract);
         let context = context.with_write_ledger(&ledger);
         let context = &*context;
 

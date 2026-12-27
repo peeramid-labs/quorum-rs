@@ -91,6 +91,36 @@ impl ToolEffect {
     }
 }
 
+/// The tool call a job's caller requires before a proposal is handed in.
+///
+/// Serialized as `"any"`, or `{"tool": "<name>"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRequired {
+    /// A call to any of the job's tools: an answered read, or a write that
+    /// passes its check.
+    Any,
+    /// A call to the tool of this name: an answered read of it, or a write
+    /// to it that passes its check.
+    #[serde(rename = "tool")]
+    Named(String),
+}
+
+impl ToolRequired {
+    /// The tool the requirement names; `None` for any tool.
+    pub fn tool(&self) -> Option<&str> {
+        match self {
+            Self::Any => None,
+            Self::Named(tool) => Some(tool),
+        }
+    }
+
+    /// Whether a call to `tool` meets the requirement.
+    pub fn met_by(&self, tool: &str) -> bool {
+        self.tool().is_none_or(|named| named == tool)
+    }
+}
+
 /// How a [`WriteCheck`] matches its pattern against the subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -287,6 +317,12 @@ pub enum Violation {
         /// Its check, when it has one.
         check: Option<WriteCheck>,
     },
+    /// The job requires a tool call and the seat has neither an answered
+    /// read nor a passing write that meets it.
+    ToolCallMissing {
+        /// The tool the job requires a call to; `None` for any tool.
+        tool: Option<String>,
+    },
 }
 
 impl Violation {
@@ -295,7 +331,7 @@ impl Violation {
     pub fn write(&self) -> Option<usize> {
         match self {
             Self::NotAWrite { write, .. } | Self::CheckFailed { write, .. } => Some(*write),
-            Self::RequiredMissing { .. } => None,
+            Self::RequiredMissing { .. } | Self::ToolCallMissing { .. } => None,
         }
     }
 }
@@ -327,6 +363,14 @@ impl fmt::Display for Violation {
             } => write!(
                 f,
                 "the required write to `{tool}` is missing; it must pass {check}"
+            ),
+            Self::ToolCallMissing { tool: None } => write!(
+                f,
+                "the task requires a tool call and none is made; call one of the job's tools before answering"
+            ),
+            Self::ToolCallMissing { tool: Some(tool) } => write!(
+                f,
+                "the task requires a call to `{tool}` and none is made; call `{tool}` before answering"
             ),
         }
     }
@@ -407,11 +451,15 @@ pub fn check_write(
 ///
 /// Each write must name a tool declared a write and pass that tool's
 /// check; each tool declared a required write must have at least one call
-/// that passes. Returns every violation, writes first in proposal order, then
-/// missing required writes in declaration order.
+/// that passes; when the job requires a tool call, a read of `answered_reads`
+/// (the declared reads whose call was answered) or a passing write must meet
+/// it. Returns every violation, writes first in proposal order, then missing
+/// required writes in declaration order, then the missing tool call.
 pub fn validate(
     tools: &[UserToolDefinition],
     writes: &[ProposedWrite],
+    tool_required: Option<&ToolRequired>,
+    answered_reads: &[String],
     limits: &WriteCheckLimits,
 ) -> Result<(), Vec<Violation>> {
     let mut violations = Vec::new();
@@ -450,6 +498,18 @@ pub fn validate(
             violations.push(Violation::RequiredMissing {
                 tool: tool.name.clone(),
                 check: check.clone(),
+            });
+        }
+    }
+    if let Some(required) = tool_required {
+        let read = answered_reads.iter().any(|name| {
+            tools
+                .iter()
+                .any(|t| &t.name == name && !t.is_write() && required.met_by(name))
+        });
+        if !read && !passed.iter().any(|name| required.met_by(name)) {
+            violations.push(Violation::ToolCallMissing {
+                tool: required.tool().map(str::to_string),
             });
         }
     }
@@ -560,13 +620,14 @@ impl std::error::Error for WriteContractExhausted {}
 #[derive(Debug, Default)]
 struct LedgerState {
     writes: Vec<ProposedWrite>,
+    answered_reads: Vec<String>,
     refusals: u32,
     accepted: bool,
     exhausted: Option<WriteContractExhausted>,
 }
 
-/// The writes one propose task records, in call order. Clones share one
-/// record.
+/// The writes one propose task records, in call order, and the reads its
+/// seat had answered. Clones share one record.
 #[derive(Debug, Clone, Default)]
 pub struct WriteLedger {
     config: WriteContractConfig,
@@ -584,6 +645,17 @@ impl WriteLedger {
                 config,
                 state: Arc::default(),
             })
+    }
+
+    /// A ledger for a propose task of `context`: one whose declared tools
+    /// include a write, or whose job requires a tool call; `None` otherwise.
+    pub fn for_task(context: &AgentContext, config: WriteContractConfig) -> Option<Self> {
+        Self::for_tools(&context.user_tools, config).or_else(|| {
+            context.tool_required.is_some().then(|| Self {
+                config,
+                state: Arc::default(),
+            })
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
@@ -609,6 +681,20 @@ impl WriteLedger {
     /// The recorded writes, in call order.
     pub fn writes(&self) -> Vec<ProposedWrite> {
         self.state().writes.clone()
+    }
+
+    /// Note that the seat's call to the read tool `tool` was answered.
+    pub fn record_answered_read(&self, tool: &str) {
+        let mut state = self.state();
+        if !state.answered_reads.iter().any(|t| t == tool) {
+            state.answered_reads.push(tool.to_string());
+            state.accepted = false;
+        }
+    }
+
+    /// The read tools whose call was answered, in first-answer order.
+    pub fn answered_reads(&self) -> Vec<String> {
+        self.state().answered_reads.clone()
     }
 
     /// Note that the writes as recorded passed.
@@ -676,8 +762,14 @@ pub async fn assemble_and_validate(
             .map_err(Refusal::Reviewer)?,
         None => proposal,
     };
-    validate(&context.user_tools, &whole.writes, &ledger.config.limits)
-        .map_err(Refusal::Contract)?;
+    validate(
+        &context.user_tools,
+        &whole.writes,
+        context.tool_required.as_ref(),
+        &ledger.answered_reads(),
+        &ledger.config.limits,
+    )
+    .map_err(Refusal::Contract)?;
     ledger.accept();
     Ok(())
 }
@@ -744,7 +836,7 @@ pub async fn judge_handed_in(
 /// The warning a proposing seat gets when its writes break the contract.
 pub fn warning(violations: &[Violation]) -> String {
     let mut text = String::from(
-        "Your proposal was not handed in: its writes do not meet what the task declares.\n",
+        "Your proposal was not handed in: its tool calls do not meet what the task declares.\n",
     );
     for violation in violations {
         text.push_str("- ");
@@ -754,9 +846,14 @@ pub fn warning(violations: &[Violation]) -> String {
         }
         text.push('\n');
     }
-    text.push_str(
-        "Call the write tools again with corrected arguments, then submit your proposal again.",
-    );
+    let only_a_call_missing = violations
+        .iter()
+        .all(|v| matches!(v, Violation::ToolCallMissing { .. }));
+    text.push_str(if only_a_call_missing {
+        "Make that call, then submit your proposal again."
+    } else {
+        "Call the write tools again with corrected arguments, then submit your proposal again."
+    });
     text
 }
 
@@ -1190,14 +1287,14 @@ mod tests {
             write("note", json!({"text":"anything"})),
             write("commit", json!({"message":"feat: x"})),
         ];
-        assert_eq!(validate(&tools, &writes, &limits()), Ok(()));
+        assert_eq!(validate(&tools, &writes, None, &[], &limits()), Ok(()));
     }
 
     #[test]
     fn missing_required_write_is_a_violation() {
         let c = check(WriteCheckKind::Regex, "^feat", Some("message"));
         let tools = vec![write_tool("commit", true, Some(c.clone()))];
-        let err = validate(&tools, &[], &limits()).unwrap_err();
+        let err = validate(&tools, &[], None, &[], &limits()).unwrap_err();
         assert_eq!(
             err,
             vec![Violation::RequiredMissing {
@@ -1217,7 +1314,7 @@ mod tests {
             Some(check(WriteCheckKind::Regex, "^feat", Some("message"))),
         )];
         let writes = vec![write("commit", json!({"message":"wip"}))];
-        let err = validate(&tools, &writes, &limits()).unwrap_err();
+        let err = validate(&tools, &writes, None, &[], &limits()).unwrap_err();
         assert_eq!(err.len(), 2);
         assert_eq!(err[0].write(), Some(1));
         assert!(matches!(err[0], Violation::CheckFailed { .. }));
@@ -1241,7 +1338,7 @@ mod tests {
             write("commit", json!({"message":"feat: ok"})),
             write("commit", json!({})),
         ];
-        let err = validate(&tools, &writes, &limits()).unwrap_err();
+        let err = validate(&tools, &writes, None, &[], &limits()).unwrap_err();
         let positions: Vec<_> = err.iter().filter_map(Violation::write).collect();
         assert_eq!(positions, vec![1, 3]);
     }
@@ -1257,7 +1354,7 @@ mod tests {
             write("legacy", json!({})),
             write("nowhere", json!({})),
         ];
-        let err = validate(&[read, legacy], &writes, &limits()).unwrap_err();
+        let err = validate(&[read, legacy], &writes, None, &[], &limits()).unwrap_err();
         assert_eq!(
             err,
             vec![
@@ -1279,7 +1376,7 @@ mod tests {
 
     #[test]
     fn no_tools_and_no_writes_is_valid() {
-        assert_eq!(validate(&[], &[], &limits()), Ok(()));
+        assert_eq!(validate(&[], &[], None, &[], &limits()), Ok(()));
     }
 
     // ── proposals, ledgers and rendering ──────────────────────────────
