@@ -6,8 +6,8 @@ use super::common::{try_connect_nats, unique_id};
 use async_nats::jetstream;
 use chrono::{Duration, Utc};
 use quorum_rs::status::agent_events::{
-    AgentEvent, AgentEventKind, AgentEventStore, collect_errors, reconcile_tasks,
-    reconcile_tool_calls,
+    AgentEvent, AgentEventKind, AgentEventStore, STREAM_NAME, SUBJECT_ROOT, collect_errors,
+    read_grants, reader_name, reconcile_tasks, reconcile_tool_calls,
 };
 
 fn base_event(agent: &str, kind: AgentEventKind) -> AgentEvent {
@@ -121,4 +121,138 @@ async fn publish_then_read_reconstructs_views_and_honours_cutoff() {
     assert_eq!(tool_calls.finished.len(), 1, "one tool call finished");
     assert_eq!(tool_calls.finished[0].call_id, "call-1");
     assert_eq!(tool_calls.finished[0].state, "ok");
+}
+
+#[test]
+fn a_reader_is_named_for_its_agent_and_its_grants_name_its_own_subject() {
+    assert_eq!(reader_name("runtime-1"), "events_runtime-1");
+    assert_eq!(
+        read_grants("runtime-1"),
+        vec![
+            format!("$JS.API.STREAM.INFO.{STREAM_NAME}"),
+            format!(
+                "$JS.API.CONSUMER.CREATE.{STREAM_NAME}.events_runtime-1.{SUBJECT_ROOT}.runtime-1"
+            ),
+            format!("$JS.API.CONSUMER.INFO.{STREAM_NAME}.events_runtime-1"),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_NAME}.events_runtime-1"),
+            format!("$JS.API.CONSUMER.DELETE.{STREAM_NAME}.events_runtime-1"),
+        ]
+    );
+}
+
+/// A NATS server of its own, with a user who may publish only `allow`, as the
+/// node's credential for an agent allows; `None` without `nats-server`.
+struct Confined {
+    child: std::process::Child,
+    url: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Confined {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn confined(allow: &[String]) -> Option<Confined> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()?
+        .local_addr()
+        .ok()?
+        .port();
+    let dir = tempfile::tempdir().ok()?;
+    let allow = allow
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let conf = format!(
+        r#"listen: "127.0.0.1:{port}"
+jetstream {{ store_dir: {store:?} }}
+accounts {{
+  A {{
+    jetstream: enabled
+    users: [
+      {{ user: admin, password: admin }}
+      {{ user: agent, password: agent, permissions: {{ publish: {{ allow: [{allow}] }}, subscribe: {{ allow: ["_INBOX.>"] }} }} }}
+    ]
+  }}
+}}
+"#,
+        store = dir.path().join("js").display().to_string(),
+    );
+    let path = dir.path().join("nats.conf");
+    std::fs::write(&path, conf).ok()?;
+    let child = std::process::Command::new("nats-server")
+        .arg("-c")
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let server = Confined {
+        child,
+        url: format!("nats://127.0.0.1:{port}"),
+        _dir: dir,
+    };
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return Some(server);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn an_agent_reads_its_own_events_with_only_the_read_grants_and_again_from_the_start() {
+    let agent = format!("agent-{}", unique_id());
+    let Some(server) = confined(&read_grants(&agent)).await else {
+        eprintln!("nats-server not available -- skipping test");
+        return;
+    };
+    let admin = async_nats::ConnectOptions::with_user_and_password("admin".into(), "admin".into())
+        .connect(&server.url)
+        .await
+        .expect("admin connects");
+    let admin_js = jetstream::new(admin);
+    AgentEventStore::ensure_stream(&admin_js)
+        .await
+        .expect("ensure stream");
+    let writer = AgentEventStore::new(admin_js.clone(), agent.clone());
+    for detail in ["one", "two"] {
+        let mut event = base_event(&agent, AgentEventKind::AgentError);
+        event.detail = detail.to_string();
+        writer.publish(&event).await.expect("publish");
+    }
+
+    let confined_agent =
+        async_nats::ConnectOptions::with_user_and_password("agent".into(), "agent".into())
+            .connect(&server.url)
+            .await
+            .expect("agent connects");
+    let store = AgentEventStore::new(jetstream::new(confined_agent), agent.clone());
+    let cutoff = Utc::now() - Duration::hours(1);
+    for read in 1..=2 {
+        let events =
+            tokio::time::timeout(std::time::Duration::from_secs(10), store.read_since(cutoff))
+                .await
+                .expect("the read answers")
+                .unwrap_or_else(|e| panic!("read {read} refused: {e}"));
+        assert_eq!(events.len(), 2, "read {read} sees every event");
+    }
+    let mut names = admin_js
+        .get_stream(STREAM_NAME)
+        .await
+        .expect("stream")
+        .consumer_names();
+    use futures::StreamExt as _;
+    assert!(
+        names.next().await.is_none(),
+        "a read leaves no consumer behind"
+    );
 }

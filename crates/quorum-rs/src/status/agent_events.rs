@@ -157,26 +157,64 @@ impl AgentEventStore {
 
     /// Read this agent's events at or after `cutoff`, newest first.
     ///
-    /// Drains an ephemeral consumer filtered to the agent subject. Because the
+    /// Drains the agent's own consumer ([`reader_name`]), made anew for each
+    /// read and filtered to the agent subject. Because the
     /// stream retains only the last 24h (and at most [`STREAM_MAX_MESSAGES`]),
     /// this returns the full window in one pass.
     pub async fn read_since(&self, cutoff: DateTime<Utc>) -> anyhow::Result<Vec<AgentEvent>> {
-        read_subject_since(&self.js, &self.subject(), cutoff).await
+        read_subject_since(&self.js, &reader_name(&self.agent), &self.subject(), cutoff).await
     }
 }
+
+/// The name of `agent`'s reading consumer, so a credential can allow it alone.
+pub fn reader_name(agent: &str) -> String {
+    let safe: String = agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("events_{safe}")
+}
+
+/// The JetStream API subjects `agent` publishes to read its own events, and
+/// no other agent's: the consumer is created by name with the agent's own
+/// subject as its filter.
+pub fn read_grants(agent: &str) -> Vec<String> {
+    let name = reader_name(agent);
+    vec![
+        format!("$JS.API.STREAM.INFO.{STREAM_NAME}"),
+        format!("$JS.API.CONSUMER.CREATE.{STREAM_NAME}.{name}.{SUBJECT_ROOT}.{agent}"),
+        format!("$JS.API.CONSUMER.INFO.{STREAM_NAME}.{name}"),
+        format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_NAME}.{name}"),
+        format!("$JS.API.CONSUMER.DELETE.{STREAM_NAME}.{name}"),
+    ]
+}
+
+/// Held while a read uses its agent's one consumer, so two reads in a process
+/// never share it.
+static READING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Drain every event on `filter_subject` at or after `cutoff`, newest first.
 async fn read_subject_since(
     js: &jetstream::Context,
+    name: &str,
     filter_subject: &str,
     cutoff: DateTime<Utc>,
 ) -> anyhow::Result<Vec<AgentEvent>> {
+    let _reading = READING.lock().await;
     let js_stream = js
         .get_stream(STREAM_NAME)
         .await
         .map_err(|e| anyhow::anyhow!("get agent_events stream: {e}"))?;
+    let _ = js_stream.delete_consumer(name).await;
     let consumer = js_stream
         .create_consumer(pull::Config {
+            name: Some(name.to_string()),
             filter_subject: filter_subject.to_string(),
             deliver_policy: DeliverPolicy::All,
             ack_policy: jetstream::consumer::AckPolicy::None,
@@ -200,6 +238,7 @@ async fn read_subject_since(
             events.push(event);
         }
     }
+    let _ = js_stream.delete_consumer(name).await;
 
     events.retain(|event| match event.parsed_time() {
         Some(at) => at >= cutoff,
