@@ -456,11 +456,13 @@ impl CodexAgent {
         for dir in &self.codex_config.add_dirs {
             args.extend(["--add-dir".into(), dir.display().to_string()]);
         }
-        let model = self
-            .codex_config
-            .model
-            .as_deref()
-            .unwrap_or(&self.agent_config.model_name);
+        let job_model = super::job_model(&ctx.variables, &self.name);
+        let model = job_model.as_deref().unwrap_or(
+            self.codex_config
+                .model
+                .as_deref()
+                .unwrap_or(&self.agent_config.model_name),
+        );
         if model != "custom" && !model.is_empty() {
             args.extend(["--model".into(), model.to_string()]);
         }
@@ -1507,3 +1509,6 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         assert_eq!(second.cached_tokens, Some(30));
     }
 }
+
+#[cfg(test)]
+mod job_model_tests;

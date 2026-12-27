@@ -262,6 +262,10 @@ agents:
 Requires `codex` on `$PATH`, signed in with `codex login`. See
 [Run an agent on Codex](run-an-agent-on-codex.md).
 
+A job can name the model of a Claude CLI or Codex CLI agent per task with the
+variable `model.<agent name>`, set to `<model>` or `<model>@<service>`. The
+agent runs that model for the job, and its `model_name` otherwise.
+
 ### Python / TypeScript / any-language agent via the exec protocol
 
 ```yaml

@@ -1268,12 +1268,14 @@ impl ClaudeAgent {
         // Non-interactive mode
         command.extend(["--print".into(), "--output-format".into(), "json".into()]);
 
-        // Model selection
-        let model = self
-            .claude_config
-            .model
-            .as_deref()
-            .unwrap_or(&self.agent_config.model_name);
+        // Model selection: the job's model for this agent, else the configured one
+        let job_model = super::job_model(&ctx.variables, &self.name);
+        let model = job_model.as_deref().unwrap_or(
+            self.claude_config
+                .model
+                .as_deref()
+                .unwrap_or(&self.agent_config.model_name),
+        );
         if model != "custom" && !model.is_empty() {
             command.extend(["--model".into(), model.to_string()]);
         }
