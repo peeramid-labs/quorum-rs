@@ -55,7 +55,7 @@ status-server` in `crates/quorum-rs/Cargo.toml`. The default
 feature set on this crate is:
 
 ```text
-default = ["audit", "cli", "tui", "status-server"]
+default = ["agent-runtime", "audit", "cli", "tui", "status-server"]
 ```
 
 …so a stock `cargo install` build includes the dashboard. Builds

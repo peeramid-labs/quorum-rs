@@ -10,13 +10,16 @@ pub mod nsed_agent;
 pub mod output_guard;
 pub mod session_store;
 pub(crate) mod usage_meter;
-pub mod user_tools;
 pub mod write_contract;
 
+pub use crate::user_tools;
+pub use crate::user_tools::{
+    DeliberationPhase, NatsUserToolHandlerFactory, PendingToolCall, ToolCallStatus,
+    UserToolHandler, UserToolHandlerTrait, toolcalls_bucket_name,
+};
 pub use nsed_agent::{AgentResponse, ProposerEvaluatorAgent};
 pub use output_guard::{OutputLeakDetector, OutputScanResult};
 pub use usage_meter::record_usage;
-pub use user_tools::{NatsUserToolHandlerFactory, UserToolHandler, toolcalls_bucket_name};
 pub use write_contract::{ProposedWrite, ToolEffect, WriteCheck, WriteCheckKind};
 
 use anyhow::Result;
@@ -245,27 +248,6 @@ impl AgentContext {
             Some(self.round_number),
             Some(self.phase),
         )
-    }
-}
-
-#[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema, ToSchema, Default,
-)]
-pub enum DeliberationPhase {
-    #[default]
-    Proposing,
-    Evaluating,
-    ConsensusCheck,
-}
-
-impl DeliberationPhase {
-    /// Canonical short tag used in NATS subjects, trace IDs, and prompts.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DeliberationPhase::Proposing => "propose",
-            DeliberationPhase::Evaluating => "evaluate",
-            DeliberationPhase::ConsensusCheck => "consensus_check",
-        }
     }
 }
 
@@ -1055,36 +1037,6 @@ pub struct UserToolDefinition {
     pub effect: Option<ToolEffect>,
 }
 
-/// A pending, responded, or expired tool call from an agent to a user-defined tool.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema)]
-pub struct PendingToolCall {
-    pub call_id: String,
-    pub job_id: String,
-    pub agent_id: String,
-    /// The tool name WITH the "user_" prefix (as the LLM called it).
-    pub tool_name: String,
-    pub arguments: serde_json::Value,
-    pub round: u32,
-    pub phase: DeliberationPhase,
-    pub status: ToolCallStatus,
-    /// Epoch milliseconds when the call was created.
-    pub created_at: u64,
-    /// Epoch milliseconds when the user responded (None if pending/expired).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responded_at: Option<u64>,
-    /// The user's response text (None if pending/expired).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default, PartialEq)]
-pub enum ToolCallStatus {
-    #[default]
-    Pending,
-    Responded,
-    Expired,
-}
-
 #[async_trait]
 pub trait PersistenceStore: Debug + Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<String>>;
@@ -1179,18 +1131,6 @@ pub trait SubmissionValidator: Send + Sync + Debug {
             None => Ok(proposal),
         }
     }
-}
-
-#[async_trait]
-pub trait UserToolHandlerTrait: Send + Sync + Debug {
-    /// Handle a user tool call: publish to KV, wait for response, return result string.
-    async fn handle_call(
-        &self,
-        tool_name: &str,
-        arguments_json: &str,
-        round: u32,
-        phase: DeliberationPhase,
-    ) -> String;
 }
 
 // =============================================================================
