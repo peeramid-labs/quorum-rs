@@ -5,18 +5,22 @@ read them (`quorum_rs::plans`).
 
 | Type | Holds |
 |---|---|
-| `OperatorPlan` | `free` (default), `basic`, `pro`; ordered by what each grants |
-| `PlanLimits` | `agents`, `storage_bytes`, `listed`, `lists` (default `0`) |
-| `PlanConfig` | `free`, `basic`, `pro` limits; each defaults when absent |
+| `OperatorPlan` | `free` (default), `basic`, `pro`, ordered by what each grants, then `own` |
+| `PlanLimits` | `agents`, `storage_bytes`, `listed`, `lists` (default `0`), `own_only` (default `false`) |
+| `PlanConfig` | `free`, `basic`, `pro`, `own` limits; each defaults when absent |
 | `PlanRecord` | `{ plan, limits }`, what the node answers for an operator |
 
-| Plan | agents | storage | listed | lists |
-|---|---|---|---|---|
-| free | 1 | 100 MiB | no | 0 |
-| basic | 1 | 100 MiB | yes | 1 |
-| pro | 10 | 20 GiB | yes | 5 |
+| Plan | agents | storage | listed | lists | own_only |
+|---|---|---|---|---|---|
+| free | 1 | 100 MiB | no | 0 | no |
+| basic | 1 | 100 MiB | yes | 1 | no |
+| pro | 10 | 20 GiB | yes | 5 | no |
+| own | 10 | 100 MiB | no | 0 | yes |
 
-Defaults; a deployment overrides them in its `PlanConfig`.
+Defaults; a deployment overrides them in its `PlanConfig`. An administrator
+gives the `own` plan by hand. Under `own_only` every Sphera job of the holder
+is seated on their own agents alone, those on their own keys and machines,
+and refused when none of them is online.
 
 Reading rules:
 

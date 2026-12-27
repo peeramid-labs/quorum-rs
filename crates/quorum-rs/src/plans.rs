@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 
 /// Which plan an operator is on.
 ///
-/// Ordered by what it grants, so a comparison reads the way the pricing page
-/// does. `Free` is every account that has never paid, and what an operator
-/// falls back to when a subscription lapses.
+/// `Free`, `Basic` and `Pro` are ordered by what each grants, so a
+/// comparison of two of them reads the way the pricing page does. `Free` is
+/// every account that has never paid, and what an operator falls back to
+/// when a subscription lapses. `Own` is given by an administrator: its
+/// holder's Sphera jobs run on their own agents alone
+/// ([`PlanLimits::own_only`]); it orders after `Pro`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OperatorPlan {
@@ -24,6 +27,7 @@ pub enum OperatorPlan {
     Free,
     Basic,
     Pro,
+    Own,
 }
 
 impl OperatorPlan {
@@ -33,6 +37,7 @@ impl OperatorPlan {
             Self::Free => "free",
             Self::Basic => "basic",
             Self::Pro => "pro",
+            Self::Own => "own",
         }
     }
 
@@ -43,6 +48,7 @@ impl OperatorPlan {
             "free" => Some(Self::Free),
             "basic" => Some(Self::Basic),
             "pro" => Some(Self::Pro),
+            "own" => Some(Self::Own),
             _ => None,
         }
     }
@@ -58,7 +64,7 @@ impl OperatorPlan {
 }
 
 /// What one plan allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanLimits {
     /// How many agents the operator may have registered at once.
     pub agents: usize,
@@ -73,6 +79,11 @@ pub struct PlanLimits {
     /// all the good ones.
     #[serde(default)]
     pub lists: usize,
+    /// Whether every Sphera job of this operator is seated on their own
+    /// agents alone, those on their own keys and machines, and refused when
+    /// none of them is online.
+    #[serde(default)]
+    pub own_only: bool,
 }
 
 impl PlanLimits {
@@ -82,11 +93,12 @@ impl PlanLimits {
             OperatorPlan::Free => config.free,
             OperatorPlan::Basic => config.basic,
             OperatorPlan::Pro => config.pro,
+            OperatorPlan::Own => config.own,
         }
     }
 }
 
-/// The three plans a deployment offers. The numbers are a commercial decision
+/// The four plans a deployment offers. The numbers are a commercial decision
 /// that changes without the code changing, so they are configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanConfig {
@@ -96,6 +108,8 @@ pub struct PlanConfig {
     pub basic: PlanLimits,
     #[serde(default = "default_pro")]
     pub pro: PlanLimits,
+    #[serde(default = "default_own")]
+    pub own: PlanLimits,
 }
 
 impl Default for PlanConfig {
@@ -104,6 +118,7 @@ impl Default for PlanConfig {
             free: default_free(),
             basic: default_basic(),
             pro: default_pro(),
+            own: default_own(),
         }
     }
 }
@@ -114,8 +129,7 @@ fn default_free() -> PlanLimits {
     PlanLimits {
         agents: 1,
         storage_bytes: 100 * 1024 * 1024,
-        listed: false,
-        lists: 0,
+        ..Default::default()
     }
 }
 
@@ -126,6 +140,7 @@ fn default_basic() -> PlanLimits {
         storage_bytes: 100 * 1024 * 1024,
         listed: true,
         lists: 1,
+        ..Default::default()
     }
 }
 
@@ -135,6 +150,18 @@ fn default_pro() -> PlanLimits {
         storage_bytes: 20 * 1024 * 1024 * 1024,
         listed: true,
         lists: 5,
+        ..Default::default()
+    }
+}
+
+/// Ten agents of the holder's own, private to them, and every Sphera job on
+/// them alone: an organisation that brings its own keys and machines.
+fn default_own() -> PlanLimits {
+    PlanLimits {
+        agents: 10,
+        storage_bytes: 100 * 1024 * 1024,
+        own_only: true,
+        ..Default::default()
     }
 }
 
