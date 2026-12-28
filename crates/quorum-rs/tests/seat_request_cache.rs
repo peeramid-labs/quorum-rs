@@ -17,7 +17,7 @@ use quorum_rs::agents::{
 };
 use quorum_rs::llms::OpenAICompatibleModel;
 use quorum_rs::prompts::defaults::DefaultPromptSet;
-use quorum_rs::providers::cache_rules::CacheRules;
+use quorum_rs::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource, CacheRules};
 
 const CYCLES: u32 = 3;
 const JOB: &str = "job-cache-3c";
@@ -28,7 +28,7 @@ struct Route {
     model: &'static str,
 }
 
-const ROUTES: [Route; 4] = [
+const ROUTES: [Route; 11] = [
     Route {
         base_url: "https://openrouter.ai/api/v1",
         model: "qwen/qwen3.6-35b-a3b",
@@ -44,6 +44,34 @@ const ROUTES: [Route; 4] = [
     Route {
         base_url: "https://inference.phala.com/v1",
         model: "openai/gpt-oss-120b",
+    },
+    Route {
+        base_url: "https://api.anthropic.com/v1/",
+        model: "claude-sonnet-5-5",
+    },
+    Route {
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-5.6",
+    },
+    Route {
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-5.5",
+    },
+    Route {
+        base_url: "https://ws-1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        model: "qwen3.7-plus",
+    },
+    Route {
+        base_url: "https://api.deepseek.com",
+        model: "deepseek-v4-pro",
+    },
+    Route {
+        base_url: "https://api.z.ai/api/paas/v4",
+        model: "glm-5.4",
+    },
+    Route {
+        base_url: "https://api.moonshot.ai/v1",
+        model: "kimi-k3.1-pro",
     },
 ];
 
@@ -120,6 +148,8 @@ fn cache_fields(body: &Value) -> Value {
         "cache_control": body.get("cache_control"),
         "requesty": body.get("requesty"),
         "session_id": body.get("session_id"),
+        "prompt_cache_key": body.get("prompt_cache_key"),
+        "prompt_cache_options": body.get("prompt_cache_options"),
     })
 }
 
@@ -128,11 +158,14 @@ async fn each_route_gets_its_marker_and_session_field_on_every_deliberation_requ
     for route in &ROUTES {
         let endpoint = ScriptedEndpoint::start(false).await;
         run(&endpoint, &[seat(&endpoint, route, "Seat_One")]).await;
-        let rules = CacheRules::for_route(route.base_url, route.model);
+        let rules = CacheRuleRegistry::shipped().rules(route.base_url, route.model);
         let bodies = endpoint.bodies();
         assert_eq!(bodies.len(), 2 * CYCLES as usize);
 
-        let session = bodies[0].get("session_id").cloned();
+        let session = rules
+            .session_field
+            .as_deref()
+            .and_then(|field| bodies[0].get(field).cloned());
         for body in &bodies {
             let mut expected = json!({"model": route.model});
             rules.apply(
@@ -140,7 +173,7 @@ async fn each_route_gets_its_marker_and_session_field_on_every_deliberation_requ
                 session.as_ref().and_then(Value::as_str).unwrap_or(""),
                 None,
             );
-            if rules.session_field.is_none() {
+            if rules.session_field.as_deref() != Some("session_id") {
                 assert!(body.get("session_id").is_none(), "{}", route.base_url);
             }
             assert_eq!(
@@ -151,10 +184,64 @@ async fn each_route_gets_its_marker_and_session_field_on_every_deliberation_requ
                 route.model
             );
             assert_eq!(
-                body.get("session_id").cloned(),
+                rules
+                    .session_field
+                    .as_deref()
+                    .and_then(|field| body.get(field).cloned()),
                 session,
                 "one id per seat and job"
             );
+        }
+    }
+}
+
+/// The cache fields a seat's deliberation requests carry on each route; a
+/// route that caches by itself is sent none.
+const SENT: [(&str, &str, &[&str]); 11] = [
+    (
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen3.6-35b-a3b",
+        &["session_id"],
+    ),
+    (
+        "https://eu.openrouter.ai/api/v1",
+        "anthropic/claude-sonnet",
+        &["cache_control", "session_id"],
+    ),
+    (
+        "https://router.eu.requesty.ai/v1",
+        "openai/gpt-oss-120b",
+        &[],
+    ),
+    ("https://inference.phala.com/v1", "openai/gpt-oss-120b", &[]),
+    ("https://api.anthropic.com/v1/", "claude-sonnet-5-5", &[]),
+    ("https://api.openai.com/v1", "gpt-5.6", &[]),
+    ("https://api.openai.com/v1", "gpt-5.5", &[]),
+    (
+        "https://ws-1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "qwen3.7-plus",
+        &[],
+    ),
+    ("https://api.deepseek.com", "deepseek-v4-pro", &[]),
+    ("https://api.z.ai/api/paas/v4", "glm-5.4", &[]),
+    ("https://api.moonshot.ai/v1", "kimi-k3.1-pro", &[]),
+];
+
+#[tokio::test]
+async fn each_route_s_requests_carry_only_the_cache_fields_it_needs() {
+    for (base_url, model, sent) in SENT {
+        let route = Route { base_url, model };
+        let endpoint = ScriptedEndpoint::start(false).await;
+        run(&endpoint, &[seat(&endpoint, &route, "Seat_One")]).await;
+        for body in endpoint.bodies() {
+            let carried: Vec<String> = cache_fields(&body)
+                .as_object()
+                .expect("an object")
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, _)| key.clone())
+                .collect();
+            assert_eq!(carried, sent, "{base_url} {model}");
         }
     }
 }
@@ -197,8 +284,107 @@ async fn a_one_shot_chat_carries_no_marker_and_no_session() {
     let body = &endpoint.bodies()[0];
     assert_eq!(
         cache_fields(body),
-        json!({"cache_control": null, "requesty": null, "session_id": null})
+        json!({"cache_control": null, "requesty": null, "session_id": null,
+               "prompt_cache_key": null, "prompt_cache_options": null})
     );
+}
+
+/// A source that gives every route one rule, as an SDK user's own impl.
+#[derive(Debug)]
+struct Everywhere(CacheRules);
+
+impl CacheRuleSource for Everywhere {
+    fn rules_for(&self, _base_url: &str, _model: &str) -> Option<CacheRules> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_seat_s_requests_follow_a_source_its_builder_was_given() {
+    let route = &ROUTES[3];
+    let rules: CacheRules = serde_yaml::from_str(
+        "marker: {cache: {mode: on}}\nlifetimes: [2m]\nsession_field: conversation\n",
+    )
+    .expect("the rules parse");
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let config = AgentConfig {
+        name: "Seat_Own".to_string(),
+        provider_id: "scripted".to_string(),
+        model_name: route.model.to_string(),
+        use_streaming: false,
+        max_retries: Some(3),
+        ..Default::default()
+    };
+    let seat = ProposerEvaluatorAgent::new(
+        config,
+        Box::new(
+            OpenAICompatibleModel::new(endpoint.server.uri(), "scripted-key".to_string(), None)
+                .with_cache_rules(std::sync::Arc::new(Everywhere(rules.clone()))),
+        ),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    run(&endpoint, &[seat]).await;
+    for body in endpoint.bodies() {
+        let mut expected = json!({});
+        rules.apply(
+            &mut expected,
+            body["conversation"].as_str().expect("a session"),
+            None,
+        );
+        assert_eq!(body["cache"], expected["cache"]);
+    }
+}
+
+#[tokio::test]
+async fn a_fleet_s_cache_rule_reaches_the_requests_of_a_seat_it_builds() {
+    let endpoint = ScriptedEndpoint::start(false).await;
+    let fleet: quorum_rs::config::AgentFleetConfig = serde_yaml::from_str(&format!(
+        r#"
+providers:
+  local:
+    type: openai
+    base_url: "{}"
+    api_key: "sk-test"
+agents:
+  - name: Seat_Fleet
+    provider_id: local
+    model_name: acme-large
+    use_streaming: false
+cache_rules:
+  rules:
+    - hosts: ["127.0.0.1:*", "localhost:*"]
+      models: ["acme-*"]
+      rules:
+        marker: {{cache: {{mode: on}}}}
+        session_field: conversation
+"#,
+        endpoint.server.uri()
+    ))
+    .expect("the fleet parses");
+    let registry = quorum_rs::providers::ProviderRegistry::with_builtins();
+    let (agent, provider) =
+        quorum_rs::config::load_agent_from_config_with_registry(&fleet, "Seat_Fleet", &registry)
+            .expect("the agent loads");
+    let seat = registry
+        .build_agent(&provider.provider_type, &agent, &provider)
+        .expect("the seat builds")
+        .expect("a seat");
+    let rules = &fleet.cache_rules.rules.rules[0].rules;
+    endpoint.script([Reply::Call(
+        "submit_proposal",
+        json!({"thought_process": "t", "solution_content": "Five minutes."}).to_string(),
+    )]);
+    seat.propose(&context(1, DeliberationPhase::Proposing))
+        .await
+        .expect("propose");
+    let body = &endpoint.bodies()[0];
+    assert_eq!(
+        body["cache"],
+        rules.marker.as_ref().expect("a marker")["cache"]
+    );
+    assert!(body["conversation"].is_string(), "{body}");
 }
 
 mod tracking {

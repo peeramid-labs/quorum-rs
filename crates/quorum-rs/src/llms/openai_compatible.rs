@@ -33,6 +33,7 @@ pub struct OpenAICompatibleModel {
     engine: Option<String>,
     cache_lifetime: Option<String>,
     cache_route: Option<String>,
+    cache_rules: Arc<dyn crate::providers::cache_rules::CacheRuleSource>,
     /// What each model on this endpoint has refused, learned from its own
     /// refusals rather than configured.
     ///
@@ -92,6 +93,7 @@ impl OpenAICompatibleModel {
             engine,
             cache_lifetime: None,
             cache_route: None,
+            cache_rules: Arc::new(crate::providers::cache_rules::CacheRuleRegistry::shipped()),
             quirks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -111,6 +113,16 @@ impl OpenAICompatibleModel {
     /// endpoint's own, for an endpoint that fronts that route.
     pub fn with_cache_rules_of(mut self, base_url: impl Into<String>) -> Self {
         self.cache_route = Some(base_url.into());
+        self
+    }
+
+    /// Looks up this endpoint's cache rules in `rules`; unset, the shipped
+    /// rules decide.
+    pub fn with_cache_rules(
+        mut self,
+        rules: Arc<dyn crate::providers::cache_rules::CacheRuleSource>,
+    ) -> Self {
+        self.cache_rules = rules;
         self
     }
 
@@ -226,7 +238,7 @@ impl AiModel for OpenAICompatibleModel {
             // followed by another that repeats its prefix, which is what a
             // cache write pays for.
             if let Some(session) = agent.cache_session.as_deref() {
-                let rules = crate::providers::cache_rules::CacheRules::for_route(
+                let rules = self.cache_rules.rules(
                     self.cache_route.as_deref().unwrap_or(&self.base_url),
                     &agent.model_name,
                 );

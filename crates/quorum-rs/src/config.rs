@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
 use crate::agents::AgentConfig;
 use crate::nats_utils::OrchestratorEntry;
+use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSet, CacheRuleSource};
 use crate::telemetry::{TelemetryConfig, TelemetryEndpointConfig};
 
 /// LLM model definition within a provider.
@@ -96,6 +98,71 @@ pub struct ProviderEntry {
     /// offer, or none, leaves the route's default (`5m` on most routes).
     #[serde(default)]
     pub cache_lifetime: Option<String>,
+    /// The cache rules of this provider's routes, set when an agent is
+    /// loaded from a fleet: the provider registry's sources, then the
+    /// fleet's `cache_rules`. `None` is the shipped rules.
+    #[serde(skip)]
+    pub cache_rules: Option<Arc<dyn CacheRuleSource>>,
+}
+
+impl ProviderEntry {
+    /// The source of this provider's cache rules: [`ProviderEntry::cache_rules`],
+    /// else the shipped rules.
+    pub fn cache_rule_source(&self) -> Arc<dyn CacheRuleSource> {
+        self.cache_rules
+            .clone()
+            .unwrap_or_else(|| Arc::new(CacheRuleRegistry::shipped()))
+    }
+
+    /// The route a seat of this provider caches on: its `base_url`, or its
+    /// provider type when it has none, as a seat that runs a CLI.
+    pub fn cache_route(&self) -> &str {
+        if self.base_url.is_empty() {
+            &self.provider_type
+        } else {
+            &self.base_url
+        }
+    }
+}
+
+/// The cache rules a fleet loads, consulted after the sources registered in
+/// code: `rules` first, then the shipped rules unless `shipped` is false.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRulesConfig {
+    /// Rule entries, in the order they are consulted, in the format of the
+    /// shipped file `src/providers/cache_rules/shipped.yml`.
+    #[serde(default)]
+    pub rules: CacheRuleSet,
+    /// Whether the shipped rules follow `rules`; `false` makes `rules` the
+    /// whole set.
+    #[serde(default = "shipped_cache_rules")]
+    pub shipped: bool,
+}
+
+fn shipped_cache_rules() -> bool {
+    true
+}
+
+impl Default for CacheRulesConfig {
+    fn default() -> Self {
+        Self {
+            rules: CacheRuleSet::default(),
+            shipped: shipped_cache_rules(),
+        }
+    }
+}
+
+impl CacheRulesConfig {
+    /// `front`, then `rules`, then the shipped rules when `shipped` is set.
+    pub fn registry(&self, front: &[Arc<dyn CacheRuleSource>]) -> CacheRuleRegistry {
+        let mut sources = front.to_vec();
+        sources.push(Arc::new(self.rules.clone()));
+        if self.shipped {
+            sources.push(CacheRuleSet::shipped());
+        }
+        CacheRuleRegistry::new(sources)
+    }
 }
 
 fn default_provider_type() -> String {
@@ -131,6 +198,7 @@ impl From<ProviderOverlay> for ProviderEntry {
             latency_ms: o.latency_ms.unwrap_or(0),
             models: o.models.unwrap_or_default(),
             cache_lifetime: o.cache_lifetime,
+            cache_rules: None,
         }
     }
 }
@@ -204,6 +272,8 @@ struct FleetConfigOverlay {
     response_sla_secs: Option<u64>,
     #[serde(default)]
     telemetry: Option<TelemetryConfigOverlay>,
+    #[serde(default)]
+    cache_rules: Option<CacheRulesConfig>,
 }
 
 /// Top-level agent fleet config structure matching agent `config/default.yml`.
@@ -240,6 +310,9 @@ pub struct AgentFleetConfig {
     /// value at runtime; absent both, no dashboard is started.
     #[serde(default)]
     pub dashboard_port: Option<u16>,
+    /// An overlay's `cache_rules` replaces this block whole.
+    #[serde(default)]
+    pub cache_rules: CacheRulesConfig,
 }
 
 /// Load and merge config files from a config path (file or directory).
@@ -308,6 +381,9 @@ pub fn load_config(config_path: &Path) -> anyhow::Result<AgentFleetConfig> {
             if let Some(endpoints) = telemetry.endpoints {
                 config.telemetry.endpoints = endpoints;
             }
+        }
+        if let Some(cache_rules) = overlay.cache_rules {
+            config.cache_rules = cache_rules;
         }
     } else {
         tracing::debug!(path = %overlay_path.display(), "No overlay config found, using defaults only");
@@ -560,6 +636,9 @@ pub fn load_agent_from_config_with_registry(
 
     // Expand ${VAR} references in api_key, then allow env var override.
     let mut provider_entry = provider.clone();
+    provider_entry.cache_rules = Some(Arc::new(
+        config.cache_rules.registry(registry.cache_rule_sources()),
+    ));
     provider_entry.api_key = resolve_env_token("api_key", &provider_entry.api_key);
     provider_entry.base_url = resolve_env_token("base_url", &provider_entry.base_url);
 
@@ -1283,6 +1362,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, provider) = load_agent_from_config(&config, "alpha").unwrap();
@@ -1330,6 +1410,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "MISSING").unwrap_err();
@@ -1350,6 +1431,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "ALPHA").unwrap_err();
@@ -1385,6 +1467,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (_, provider) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -1424,6 +1507,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         // Non-OpenAI provider should NOT get OPENAI_API_KEY fallback
@@ -1454,6 +1538,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         }
     }
 
@@ -1687,6 +1772,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -1828,6 +1914,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, provider) = load_agent_from_config(&config, "Researcher").unwrap();
@@ -1886,6 +1973,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (a, _) = load_agent_from_config(&config, "FULL").unwrap();
@@ -1946,6 +2034,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, _) = load_agent_from_config(&config, "OVERRIDER").unwrap();
@@ -1969,6 +2058,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -1991,6 +2081,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -2013,6 +2104,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -2054,6 +2146,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, _) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -2078,6 +2171,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, _) = load_agent_from_config(&config, "OLD_STYLE").unwrap();
@@ -2116,6 +2210,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, _) = load_agent_from_config(&config, "BOTH").unwrap();
@@ -2290,6 +2385,7 @@ providers:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
+            cache_rules: Default::default(),
         };
 
         let (agent, _) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -2298,3 +2394,6 @@ providers:
         assert_eq!(agent.temperature, 0.3);
     }
 }
+
+#[cfg(test)]
+mod cache_rules_tests;

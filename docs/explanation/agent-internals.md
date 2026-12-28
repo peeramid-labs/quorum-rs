@@ -190,9 +190,9 @@ one run per attempt. Its `deliberation_context_assembled` event counts those
 runs: `requests` is the runs behind the call, `cache_reads` the resumed runs
 whose result reported at least half the previous run's input as cached
 (`DEFAULT_CLI_RESUME_READ_SHARE`), and `cache_reads_expected` the runs that
-resumed the session within the provider's cache lifetime, five minutes for
-Claude Code and ten for Codex, counted from the end of the session's previous
-run. A run that starts a new session expects no read. A resumed run whose
+resumed the session within the cache lifetime the rules give the seat's
+provider type, five minutes for Claude Code and ten for Codex in the shipped
+rules, counted from the end of the session's previous run. A run that starts a new session expects no read. A resumed run whose
 session prefix has left the cache still reads the CLI's own system prompt and
 tool definitions from cache, a small part of what the previous run sent, so
 that count alone is no read. `longest_request_gap_ms`
@@ -225,6 +225,60 @@ three held theirs past the pause, and their cache rules name that lifetime.
 The Claude run of this design carried Requesty's `auto_cache` marker, which
 added about 26,000 tokens of billed cache writes; the route read from cache
 without it, so its rules send none.
+
+Cache rules are data. The SDK ships one rule file,
+[`crates/quorum-rs/src/providers/cache_rules/shipped.yml`](../../crates/quorum-rs/src/providers/cache_rules/shipped.yml),
+embedded at build time, with each value's source quoted beside it. An entry
+names host patterns and model patterns, where `*` stands for any run of
+characters, and the rules of the routes they cover; the first entry that
+covers a route decides, and a route no entry covers gets the default: the
+provider caches by itself and the request carries nothing. A seat that runs a
+CLI and has no base URL is matched by its provider type, `claude` or `codex`.
+
+A fleet's `cache_rules` block adds entries in the same format, consulted
+before the shipped ones; `shipped: false` makes them the whole set. A program
+can register its own `CacheRuleSource` with
+`ProviderRegistry::register_cache_rules`, consulted before both. An entry that
+is not valid data refuses the fleet's config at load, naming the field.
+`ProviderEntry.cache_lifetime` picks among the lifetimes the route's rules
+offer.
+
+```yaml
+cache_rules:
+  rules:
+    - hosts: ["llm.example.test"]
+      models: ["acme-*"]
+      rules:
+        marker: {cache: {on: true}}
+        lifetimes: ["5m", "1h"]
+        read_renews_lifetime: true
+```
+
+The shipped rules for each provider's own OpenAI-compatible endpoint are the
+ones its documentation states. Price shares are against plain input; a dash
+is a fact the documentation leaves open or states only per model elsewhere,
+and the rules hold it as unknown.
+
+| Provider | Hosts | What the request carries | Lifetime | Minimum | Write / read | Cached count |
+|---|---|---|---|---|---|---|
+| Anthropic | `api.anthropic.com` | nothing: the compatible endpoint caches nothing | – | – | – | none |
+| OpenAI, GPT-5.6 and later | `api.openai.com` | nothing | 30 min, renewed by a read | 1,024 | 1.25 / 0.1 (0.05 on GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Sol and Terra) | `prompt_tokens_details.cached_tokens` |
+| OpenAI, earlier models | `api.openai.com` | nothing | 10 min | – | 1 / – | `prompt_tokens_details.cached_tokens` |
+| Alibaba Model Studio (Qwen) | `*.maas.aliyuncs.com`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`, `cn-hongkong.dashscope.aliyuncs.com` | nothing: the implicit cache | – | 1,024 (GLM models: –) | 1 / – | `prompt_tokens_details.cached_tokens` |
+| DeepSeek | `api.deepseek.com` | nothing | – | – | 1 / 0.02 on `deepseek-flash`, 0.033 on `deepseek-v4-pro` | `prompt_cache_hit_tokens` |
+| Z.ai, Zhipu (GLM) | `api.z.ai`, `open.bigmodel.cn` | nothing | – | – | – | `prompt_tokens_details.cached_tokens` |
+| Moonshot (Kimi K3) | `api.moonshot.ai`, `api.moonshot.cn` | nothing | 5 min, renewed by a read | – | 1 / 0.1 on `kimi-k3.1-pro` | `prompt_tokens_details.cached_tokens` |
+
+Anthropic's compatible endpoint states that prompt caching is supported only
+on the native Claude API, and it returns `prompt_tokens_details` empty, so a
+Claude seat on it reads nothing from cache and its requests report no cached
+count. Model Studio also offers an explicit cache, a `cache_control` marker
+on a message block with a five-minute lifetime; a seat uses the implicit one,
+which needs no marker. The Z.ai caching page bills a hit at "usually 50%" of
+input while its pricing table lists GLM-5.4's cached input at under a fifth,
+so the rules leave that share open. Moonshot sells an hour through
+`prompt_cache_options`; its rules send nothing and offer the five-minute
+default.
 
 ## NATS Worker Lifecycle
 

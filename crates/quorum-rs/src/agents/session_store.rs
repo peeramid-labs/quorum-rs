@@ -18,7 +18,6 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::providers::cache_rules::CacheRules;
 use crate::providers::cache_tracker::{
     self, CacheMissReason, CacheReport, CacheUsage, Opening, RouteLimits,
 };
@@ -118,13 +117,13 @@ pub(crate) const DEFAULT_CLI_RESUME_READ_SHARE: f64 = 0.5;
 
 /// One run of a CLI session: when it started and ended, whether it resumed
 /// the session, and how long the provider behind the CLI keeps a prompt
-/// prefix.
+/// prefix, in seconds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CliRun {
     pub started: Instant,
     pub ended: Instant,
     pub resumed: bool,
-    pub cache_lifetime: &'static str,
+    pub lifetime_secs: u64,
 }
 
 impl RunUsage {
@@ -244,11 +243,7 @@ fn cache_report(
     let tracker = cache_tracker::tracker();
     let limits = RouteLimits {
         min_tokens: 0,
-        ..CacheRules {
-            lifetimes: vec![run.cache_lifetime],
-            ..Default::default()
-        }
-        .limits(None)
+        lifetime_secs: run.lifetime_secs,
     };
     // The CLI builds its own opening, so every run of a session shows the
     // tracker the same empty one and only the gap and resumption decide.

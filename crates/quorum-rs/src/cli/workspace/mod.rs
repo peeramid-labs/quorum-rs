@@ -152,6 +152,7 @@ impl QuorumConfig {
             response_sla_secs: self.response_sla_secs,
             telemetry: self.telemetry.clone(),
             dashboard_port: self.dashboard_port,
+            cache_rules: Default::default(),
         }
     }
 }

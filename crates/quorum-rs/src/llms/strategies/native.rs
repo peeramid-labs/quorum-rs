@@ -1642,47 +1642,98 @@ mod tests {
     }
 
     /// No account id, no stable pseudonym a provider could accumulate across
-    /// sessions, no app-attribution header. Adding one is a one-line change.
+    /// sessions, no app-attribution header, on the request as sent: after
+    /// the route's cache rules are applied to a seat's deliberation request.
+    /// OpenRouter's `session_id`, an opaque id of one job and seat, is the one
+    /// such field a rule adds, and only there. Adding one is a one-line change.
     #[tokio::test]
     async fn outbound_request_carries_no_operator_identifier() {
-        let strategy = NativeStrategy::default();
-        let agent = AgentConfig {
-            name: "Corepunk99".to_string(),
-            model_name: "some/model".to_string(),
-            max_tokens: 128,
-            ..Default::default()
-        };
-        let request_config = RequestConfig {
-            messages: vec![ChatCompletionRequestMessage::User(
-                ChatCompletionRequestUserMessage {
-                    content: ChatCompletionRequestUserMessageContent::Text("Hi".to_string()),
-                    name: None,
-                },
-            )],
-            tools: None,
-            tool_choice: None,
-            presence_penalty: None,
-            service_tier: None,
-        };
-        let body = strategy
-            .prepare_request(&agent, &request_config, &RequestOverrides::default())
-            .await
-            .unwrap();
+        use crate::llms::{AiModel, OpenAICompatibleModel};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for key in [
-            "user",
-            "user_id",
-            "safety_identifier",
-            "prompt_cache_key",
-            "metadata",
-            "session_id",
-            "end_user",
-            "safety_id",
-        ] {
-            assert!(
-                body.get(key).is_none(),
-                "`{key}` identifies the operator to the provider: {body}"
-            );
+        const ROUTES: [(&str, &str); 13] = [
+            ("https://api.openai.com/v1", "gpt-5.5"),
+            ("https://api.openai.com/v1", "gpt-5.6"),
+            ("https://api.anthropic.com/v1/", "claude-sonnet-5-5"),
+            (
+                "https://router.requesty.ai/v1",
+                "vertex/claude-haiku-5-5@eu",
+            ),
+            ("https://router.eu.requesty.ai/v1", "openai/gpt-oss-120b"),
+            ("https://inference.phala.com/v1", "openai/gpt-oss-120b"),
+            (
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen3.7-plus",
+            ),
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://api.z.ai/api/paas/v4", "glm-5.4"),
+            ("https://api.moonshot.ai/v1", "kimi-k3.1-pro"),
+            (
+                "https://openrouter.ai/api/v1",
+                "anthropic/claude-sonnet-5.5",
+            ),
+            ("https://openrouter.ai/api/v1", "qwen/qwen3.6-plus"),
+            ("https://openrouter.ai/api/v1", "openai/gpt-5.5"),
+        ];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "r", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })))
+            .mount(&server)
+            .await;
+        for (route, model) in ROUTES {
+            let agent = AgentConfig {
+                name: "Corepunk99".to_string(),
+                model_name: model.to_string(),
+                max_tokens: 128,
+                use_streaming: false,
+                cache_session: Some("job-seat".to_string()),
+                ..Default::default()
+            };
+            let request_config = RequestConfig {
+                messages: vec![ChatCompletionRequestMessage::User(
+                    ChatCompletionRequestUserMessage {
+                        content: ChatCompletionRequestUserMessageContent::Text("Hi".to_string()),
+                        name: None,
+                    },
+                )],
+                tools: None,
+                tool_choice: None,
+                presence_penalty: None,
+                service_tier: None,
+            };
+            OpenAICompatibleModel::new(server.uri(), "key".to_string(), None)
+                .with_cache_rules_of(route)
+                .chat_completion(&agent, request_config)
+                .await
+                .expect("the provider answers");
+            let requests = server.received_requests().await.expect("recorded");
+            let body: serde_json::Value =
+                serde_json::from_slice(&requests.last().expect("one request").body)
+                    .expect("a JSON body");
+            for key in [
+                "user",
+                "user_id",
+                "safety_identifier",
+                "prompt_cache_key",
+                "metadata",
+                "session_id",
+                "end_user",
+                "safety_id",
+            ] {
+                if key == "session_id" && route.contains("openrouter.ai") {
+                    continue;
+                }
+                assert!(
+                    body.get(key).is_none(),
+                    "`{key}` identifies the operator to {route} {model}: {body}"
+                );
+            }
         }
     }
 

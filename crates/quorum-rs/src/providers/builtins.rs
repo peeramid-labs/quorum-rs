@@ -187,7 +187,7 @@ impl ProviderFactory for ClaudeFactory {
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
-        _provider: &ProviderEntry,
+        provider: &ProviderEntry,
     ) -> Result<Option<Arc<dyn NsedAgent>>> {
         let claude_cfg = match agent_config.claude.clone() {
             Some(cfg) => cfg,
@@ -214,11 +214,21 @@ impl ProviderFactory for ClaudeFactory {
                 "claude.model overrides model_name — model_name is IGNORED for this claude agent; set them equal or drop one to resolve the ambiguity"
             );
         }
-        Ok(Some(Arc::new(ClaudeAgent::new(
-            agent_config.clone(),
-            claude_cfg,
-            Arc::new(DefaultPromptSet::new()),
-        ))))
+        let cache_rules = provider.cache_rule_source().rules(
+            provider.cache_route(),
+            claude_cfg
+                .model
+                .as_deref()
+                .unwrap_or(&agent_config.model_name),
+        );
+        Ok(Some(Arc::new(
+            ClaudeAgent::new(
+                agent_config.clone(),
+                claude_cfg,
+                Arc::new(DefaultPromptSet::new()),
+            )
+            .with_cache_rules(cache_rules),
+        )))
     }
 }
 
@@ -242,7 +252,7 @@ impl ProviderFactory for CodexFactory {
     fn build_agent(
         &self,
         agent_config: &AgentConfig,
-        _provider: &ProviderEntry,
+        provider: &ProviderEntry,
     ) -> Result<Option<Arc<dyn NsedAgent>>> {
         let name = &agent_config.name;
         let codex_cfg: CodexProviderConfig = agent_config.provider_config_as().map_err(|e| {
@@ -271,11 +281,17 @@ impl ProviderFactory for CodexFactory {
                 info!(agent = %name, %version, signed_in, "Codex CLI ready");
             }
         }
-        Ok(Some(Arc::new(CodexAgent::new(
-            agent_config.clone(),
-            codex_cfg,
-            Arc::new(DefaultPromptSet::new()),
-        ))))
+        let cache_rules = provider
+            .cache_rule_source()
+            .rules(provider.cache_route(), &agent_config.model_name);
+        Ok(Some(Arc::new(
+            CodexAgent::new(
+                agent_config.clone(),
+                codex_cfg,
+                Arc::new(DefaultPromptSet::new()),
+            )
+            .with_cache_rules(cache_rules),
+        )))
     }
 }
 
@@ -458,7 +474,8 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         let throttle = self.throttle_for(&base_url, provider);
         let mut llm =
             OpenAICompatibleModel::new(base_url, provider.api_key.clone(), provider.engine.clone())
-                .with_cache_lifetime(provider.cache_lifetime.clone());
+                .with_cache_lifetime(provider.cache_lifetime.clone())
+                .with_cache_rules(provider.cache_rule_source());
         if let Some(sem) = throttle.semaphore {
             llm = llm.with_semaphore(sem);
         }

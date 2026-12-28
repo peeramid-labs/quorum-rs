@@ -183,6 +183,7 @@ fn configured_models(provider: &ProviderEntry) -> Vec<ModelOffer> {
 /// add their own with [`ProviderRegistry::register`].
 pub struct ProviderRegistry {
     factories: HashMap<String, Arc<dyn ProviderFactory>>,
+    cache_rule_sources: Vec<Arc<dyn cache_rules::CacheRuleSource>>,
 }
 
 impl ProviderRegistry {
@@ -191,6 +192,7 @@ impl ProviderRegistry {
     pub fn empty() -> Self {
         Self {
             factories: HashMap::new(),
+            cache_rule_sources: Vec::new(),
         }
     }
 
@@ -223,6 +225,16 @@ impl ProviderRegistry {
     pub fn register(&mut self, factory: Arc<dyn ProviderFactory>) {
         self.factories
             .insert(factory.provider_type().to_string(), factory);
+    }
+
+    /// Adds `source` to the cache rule sources asked before a fleet's
+    /// `cache_rules` and the shipped rules, after those registered earlier.
+    pub fn register_cache_rules(&mut self, source: Arc<dyn cache_rules::CacheRuleSource>) {
+        self.cache_rule_sources.push(source);
+    }
+
+    pub(crate) fn cache_rule_sources(&self) -> &[Arc<dyn cache_rules::CacheRuleSource>] {
+        &self.cache_rule_sources
     }
 
     /// The factory for `provider_type`, if registered.

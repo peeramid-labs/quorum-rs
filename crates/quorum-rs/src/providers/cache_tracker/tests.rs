@@ -64,14 +64,16 @@ fn each_reason_and_the_expected_read() {
 
 #[test]
 fn the_lifetime_passes_when_the_route_s_rule_says_it_does() {
-    use crate::providers::cache_rules::CacheRules;
+    use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource};
     for model in [
         "vertex/claude-haiku-5-5@eu",
         "azure/gpt-5-mini@swedencentral",
         "sference/deepseek-v4-flash-0731",
         "nebius/openai/gpt-oss-120b",
     ] {
-        let limits = CacheRules::for_route("https://router.eu.requesty.ai/v1", model).limits(None);
+        let limits = CacheRuleRegistry::shipped()
+            .rules("https://router.eu.requesty.ai/v1", model)
+            .limits(None);
         let tracker = CacheTracker::default();
         let start = Instant::now();
         let opening = sized(&opening_of(&body("task", "w"), 4.0), limits.min_tokens);
@@ -95,10 +97,14 @@ fn the_lifetime_passes_when_the_route_s_rule_says_it_does() {
 
 #[test]
 fn a_pause_the_anthropic_route_outlives_and_the_others_hold() {
-    use crate::providers::cache_rules::CacheRules;
+    use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource};
     let route = "https://router.eu.requesty.ai/v1";
-    let anthropic = CacheRules::for_route(route, "vertex/claude-haiku-5-5@eu").limits(None);
-    let openai = CacheRules::for_route(route, "azure/gpt-5-mini@swedencentral").limits(None);
+    let anthropic = CacheRuleRegistry::shipped()
+        .rules(route, "vertex/claude-haiku-5-5@eu")
+        .limits(None);
+    let openai = CacheRuleRegistry::shipped()
+        .rules(route, "azure/gpt-5-mini@swedencentral")
+        .limits(None);
     let pause = Duration::from_secs(anthropic.lifetime_secs + 1);
     let tracker = CacheTracker::default();
     let start = Instant::now();

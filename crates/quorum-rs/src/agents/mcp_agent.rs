@@ -1187,6 +1187,7 @@ pub struct ClaudeAgent {
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
     run_usage: super::session_store::RunUsage,
     proposal_schemas: super::session_store::ProposalSchemas,
+    cache_rules: crate::providers::cache_rules::CacheRules,
 }
 
 impl ClaudeAgent {
@@ -1199,8 +1200,10 @@ impl ClaudeAgent {
         claude_config: crate::agents::config::ClaudeProviderConfig,
         prompt_set: Arc<dyn crate::prompts::PromptSet>,
     ) -> Self {
+        use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource};
         Self {
             name: agent_config.name.clone(),
+            cache_rules: CacheRuleRegistry::shipped().rules("claude", &agent_config.model_name),
             prompt_set,
             agent_config,
             claude_config,
@@ -1209,6 +1212,14 @@ impl ClaudeAgent {
             ),
             proposal_schemas: Default::default(),
         }
+    }
+
+    /// The seat with the cache rules of the route its CLI caches on, which
+    /// give the lifetime its expected cache reads count with; unset, the
+    /// shipped rules for the `claude` provider type.
+    pub fn with_cache_rules(mut self, rules: crate::providers::cache_rules::CacheRules) -> Self {
+        self.cache_rules = rules;
+        self
     }
 
     /// Build the CLI argument list (everything after `claude`).
@@ -1746,7 +1757,7 @@ impl ClaudeAgent {
                 started,
                 ended: std::time::Instant::now(),
                 resumed,
-                cache_lifetime: crate::providers::cache_rules::ANTHROPIC_LIFETIME,
+                lifetime_secs: self.cache_rules.lifetime_secs(None),
             };
             self.run_usage
                 .record(session_uuid, session_uuid, &agent, totals, run)

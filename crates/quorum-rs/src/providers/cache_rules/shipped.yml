@@ -1,0 +1,242 @@
+# The cache rules quorum-rs ships, embedded at build time and consulted
+# after the rules of a fleet's `cache_rules` block (or not at all when that
+# block sets `shipped: false`).
+#
+# Each entry covers the routes whose host matches one of `hosts` and whose
+# model id matches one of `models` (every model when `models` is absent); `*`
+# stands for any run of characters. The first entry that covers a route
+# decides its rules; a route no entry covers gets the default: the provider
+# caches by itself and the request carries nothing. A seat with no base URL,
+# such as one that runs a CLI, is matched by its provider type.
+#
+# `rules` fields: `breakpoint` (provider, router_on_request, client_per_block,
+# unavailable), `marker` (top-level request fields), `lifetimes` (default
+# first; a number followed by s, m or h), `min_cacheable_tokens`,
+# `write_price_share`, `read_price_share`, `read_renews_lifetime`,
+# `session_field`. A field left out is unstated.
+
+# OpenRouter, Claude models: the router places the breakpoint when the
+# request carries `cache_control`.
+# Lifetimes are Anthropic's: "5m" is the default and every read renews it;
+# "1h" is the longer one, asked for by `cache_control.ttl`.
+# <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["anthropic/*"]
+  rules:
+    breakpoint: router_on_request
+    marker: {cache_control: {type: ephemeral}}
+    lifetimes: ["5m", "1h"]
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
+# OpenRouter, every other model: the provider caches by itself; `session_id`
+# keeps one conversation on one upstream provider.
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  rules:
+    session_field: session_id
+
+# Requesty caches on every upstream without a marker. Its documentation says
+# `auto_cache: true` "instructs the router to add cache breakpoints to the
+# largest content blocks" and leaves the default of a plain API request
+# unstated (<https://docs.requesty.ai/features/auto-caching>). Measured on
+# 2026-12-25 on Requesty EU, a Claude route read 73% of a tool loop from cache
+# with no marker, and the marker added about 26,000 tokens of billed cache
+# writes, so the request carries none. The lifetime is the upstream's, named
+# by the model id's first segment. On the Claude route a request that changes
+# `tool_choice`, as the forced-submission step does, read nothing from cache.
+#
+# OpenAI and Azure OpenAI keep an unused prefix in memory for the upper end of
+# "The system typically clears caches within 5 to 10 minutes of inactivity
+# and always removes them within one hour of the cache's last use."
+# <https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/prompt-caching>,
+# <https://developers.openai.com/api/docs/guides/prompt-caching>
+- hosts: ["requesty.ai", "*.requesty.ai"]
+  models: ["azure/*", "openai/*"]
+  rules:
+    lifetimes: ["10m"]
+
+# A lower bound: sference documents no cache lifetime. On 2026-12-25 it read
+# a prefix 335 s after the request that last used the prefix.
+- hosts: ["requesty.ai", "*.requesty.ai"]
+  models: ["sference/*"]
+  rules:
+    lifetimes: ["335s"]
+
+# A lower bound, measured: Nebius states "How long a prefix stays cached
+# isn't guaranteed" (<https://docs.tokenfactory.nebius.com/cached-tokens.md>),
+# and on 2026-12-25 it still read a prefix 332 s after the request that last
+# used it. Nebius bills a cached read at the full input rate.
+- hosts: ["requesty.ai", "*.requesty.ai"]
+  models: ["nebius/*"]
+  rules:
+    lifetimes: ["332s"]
+    read_price_share: 1.0
+
+# Requesty, Claude on any other upstream: Anthropic's default lifetime.
+# <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+- hosts: ["requesty.ai", "*.requesty.ai"]
+  models: ["*claude*"]
+  rules:
+    lifetimes: ["5m"]
+
+# Anthropic's OpenAI-compatible endpoint caches nothing: "Prompt caching is
+# not supported. To use prompt caching, use the native Claude API." Its
+# `usage.prompt_tokens_details` is "Always empty", so a request carries no
+# marker and reports no cached count.
+# <https://platform.claude.com/docs/en/api/openai-sdk>
+- hosts: ["api.anthropic.com"]
+  rules:
+    breakpoint: unavailable
+
+# OpenAI from GPT-5.6 on, the models whose reads cost 0.05×: "Cache reads
+# cost 0.1× the ordinary input rate on most of these models and 0.05× on
+# GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Sol, and GPT-6.1 Terra,
+# regardless of the selected lifetime."
+# The rest of this entry is the next one's.
+# <https://developers.openai.com/api/docs/guides/prompt-caching>
+- hosts: ["api.openai.com"]
+  models: ["gpt-6.3-astra*", "gpt-6.2-astra*", "gpt-6.2-sol*", "gpt-6.1-sol*", "gpt-6.1-terra*"]
+  rules:
+    lifetimes: ["30m"]
+    min_cacheable_tokens: 1024
+    write_price_share: 1.25
+    read_price_share: 0.05
+    read_renews_lifetime: true
+
+# OpenAI from GPT-5.6 on. The provider places the breakpoint at the end of
+# the latest eligible message and "A 30-minute read refreshes coverage to at
+# least 30 minutes after that read"; "On GPT-5.6 and later, OpenAI handles
+# cache routing automatically; the key is not needed to optimize caching."
+# "The minimum cacheable prompt length is 1,024 tokens for GPT-5.6 and later";
+# "For GPT-5.6 and later, cache writes cost 1.25× the standard, uncached
+# input-token rate for the default 30-minute lifetime"; reads cost "0.1× the
+# ordinary input rate on most of these models".
+# <https://developers.openai.com/api/docs/guides/prompt-caching>
+# Lifetime: "The `ttl` defaults to `30m`, which is currently the only
+# supported value."
+# <https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>
+- hosts: ["api.openai.com"]
+  models: ["gpt-5.6*", "gpt-5.7*", "gpt-5.8*", "gpt-5.9*", "gpt-6*", "gpt-7*", "gpt-8*", "gpt-9*"]
+  rules:
+    lifetimes: ["30m"]
+    min_cacheable_tokens: 1024
+    write_price_share: 1.25
+    read_price_share: 0.1
+    read_renews_lifetime: true
+
+# OpenAI before GPT-5.6: "Prompt caching is enabled by default for supported
+# OpenAI models"; the minimum length "varies by request settings", a write
+# has "No additional cache-write charge", and the read price is
+# "Model-dependent". The lifetime is the in-memory one, the shorter of the two
+# the retention settings give: the upper end of "The system typically clears
+# caches within 5 to 10 minutes of inactivity". A request carries no
+# `prompt_cache_key`: a seat's requests name no conversation to the provider.
+# <https://developers.openai.com/api/docs/guides/prompt-caching>
+- hosts: ["api.openai.com"]
+  rules:
+    lifetimes: ["10m"]
+    write_price_share: 1.0
+
+# Alibaba Model Studio's implicit cache "is an automatic mode that requires no
+# additional configuration and cannot be disabled"; its validity is "Not
+# fixed. The system periodically clears cache data that has been unused for a
+# long time", and hits are billed "with discount ratios varying by model".
+# "Enabling implicit cache mode incurs no additional fees", and the page's
+# table bills the tokens that create the implicit cache at "100% of the Input
+# Token unit price". For GLM models the page names a second threshold, "For
+# GLM models deployed by Zhipu, the threshold is 512", so theirs stays
+# unstated.
+# <https://www.alibabacloud.com/help/en/model-studio/context-cache>
+- hosts: ["*.maas.aliyuncs.com", "dashscope.aliyuncs.com", "*.dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"]
+  models: ["glm-*"]
+  rules:
+    write_price_share: 1.0
+
+# Every other Model Studio model: "when there is a common prefix of at least
+# 1024 tokens between requests, that common prefix meets the technical
+# conditions for implicit cache writes and hits."
+# <https://www.alibabacloud.com/help/en/model-studio/context-cache>
+- hosts: ["*.maas.aliyuncs.com", "dashscope.aliyuncs.com", "*.dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"]
+  rules:
+    min_cacheable_tokens: 1024
+    write_price_share: 1.0
+
+# DeepSeek's context cache "is enabled by default for all users", and "Once
+# the cache is no longer in use, it will be automatically cleared, usually
+# within a few hours to a few days", a span with no lower bound. Its pricing
+# lists input at a cache-hit and a cache-miss price only, so a write costs
+# plain input.
+# <https://api-docs.deepseek.com/guides/kv_cache>
+# `deepseek-flash`: "1M INPUT TOKENS (CACHE HIT) OFF-PEAK $0.003", "(CACHE
+# MISS) OFF-PEAK $0.15", and peak rates twice both: 0.003 / 0.15.
+# <https://api-docs.deepseek.com/quick_start/pricing>
+- hosts: ["api.deepseek.com"]
+  models: ["deepseek-flash", "deepseek-v4-flash*"]
+  rules:
+    write_price_share: 1.0
+    read_price_share: 0.02
+
+# `deepseek-v4-pro`: "1M INPUT TOKENS (CACHE HIT) OFF-PEAK $0.022", "(CACHE
+# MISS) OFF-PEAK $0.66", and peak rates twice both: 0.022 / 0.66.
+# <https://api-docs.deepseek.com/quick_start/pricing>
+- hosts: ["api.deepseek.com"]
+  models: ["deepseek-v4-pro"]
+  rules:
+    write_price_share: 1.0
+    read_price_share: 0.03333333333333333
+
+# Every other DeepSeek model: the read price stays unstated.
+- hosts: ["api.deepseek.com"]
+  rules:
+    write_price_share: 1.0
+
+# Z.ai and Zhipu cache "without manual configuration", and the cache "has
+# reasonable time limits, will recalculate after expiration". The caching
+# page bills hits "usually 50% of standard price" while the pricing table
+# lists GLM-5.4 at $1.4 input and $0.26 cached input, so the read share stays
+# unstated.
+# <https://docs.z.ai/guides/capabilities/cache>,
+# <https://docs.z.ai/guides/overview/pricing>
+- hosts: ["api.z.ai", "open.bigmodel.cn"]
+  rules: {}
+
+# Moonshot "automatically enables context caching for repeated request
+# prefixes", and "each hit resets the validity"; "When
+# `prompt_cache_options` is omitted, the system uses the `5m` TTL by default".
+# A request carries nothing, so it gets that default.
+# <https://platform.moonshot.ai/docs/guide/context-caching>
+# Prices are stated for `kimi-k3.1-pro`: "Input (cache miss) $2.00", "Cache
+# Write (`5m`) $2.00", "Cached Input (cache hit) $0.20": 0.20 / 2.00.
+# <https://platform.moonshot.ai/docs/api/chat>
+- hosts: ["api.moonshot.ai", "api.moonshot.cn"]
+  models: ["kimi-k3.1-pro"]
+  rules:
+    lifetimes: ["5m"]
+    write_price_share: 1.0
+    read_price_share: 0.1
+    read_renews_lifetime: true
+
+# "Cache Write is supported by `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, and
+# `kimi-k3`", the models the lifetimes are stated for.
+# <https://platform.moonshot.ai/docs/api/chat>
+- hosts: ["api.moonshot.ai", "api.moonshot.cn"]
+  models: ["kimi-k3.1-pro-highspeed", "kimi-k3"]
+  rules:
+    lifetimes: ["5m"]
+    read_renews_lifetime: true
+
+# A seat that runs Claude Code caches on Anthropic's native API: "5m" by
+# default, every read renewing it, and the longer "1h".
+# <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+- hosts: ["claude"]
+  rules:
+    lifetimes: ["5m", "1h"]
+
+# A seat that runs Codex caches on OpenAI's in-memory lifetime, the upper end
+# of "The system typically clears caches within 5 to 10 minutes of
+# inactivity".
+# <https://developers.openai.com/api/docs/guides/prompt-caching>
+- hosts: ["codex"]
+  rules:
+    lifetimes: ["10m"]

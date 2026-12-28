@@ -1,14 +1,12 @@
 use super::{CliRun, DEFAULT_CLI_RESUME_READ_SHARE, RunUsage, SessionStore, UsageTotals};
-use crate::providers::cache_rules::{ANTHROPIC_LIFETIME, CacheRules};
+use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource};
 use std::time::{Duration, Instant};
 
 fn lifetime() -> Duration {
     Duration::from_secs(
-        CacheRules {
-            lifetimes: vec![ANTHROPIC_LIFETIME],
-            ..Default::default()
-        }
-        .lifetime_secs(None),
+        CacheRuleRegistry::shipped()
+            .rules("claude", "sonnet")
+            .lifetime_secs(None),
     )
 }
 
@@ -36,7 +34,7 @@ fn run(started: Instant, took: Duration, resumed: bool) -> CliRun {
         started,
         ended: started + took,
         resumed,
-        cache_lifetime: ANTHROPIC_LIFETIME,
+        lifetime_secs: lifetime().as_secs(),
     }
 }
 

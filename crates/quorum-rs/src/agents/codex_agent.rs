@@ -347,6 +347,7 @@ pub struct CodexAgent {
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
     sessions: SessionStore,
     run_usage: RunUsage,
+    cache_rules: crate::providers::cache_rules::CacheRules,
 }
 
 impl CodexAgent {
@@ -356,14 +357,24 @@ impl CodexAgent {
         codex_config: CodexProviderConfig,
         prompt_set: Arc<dyn crate::prompts::PromptSet>,
     ) -> Self {
+        use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource};
         Self {
             name: agent_config.name.clone(),
+            cache_rules: CacheRuleRegistry::shipped().rules("codex", &agent_config.model_name),
             agent_config,
             codex_config,
             prompt_set,
             sessions: SessionStore::new(),
             run_usage: RunUsage::new(SessionStore::new()),
         }
+    }
+
+    /// The agent with the cache rules of the route Codex caches on, which
+    /// give the lifetime its expected cache reads count with; unset, the
+    /// shipped rules for the `codex` provider type.
+    pub fn with_cache_rules(mut self, rules: crate::providers::cache_rules::CacheRules) -> Self {
+        self.cache_rules = rules;
+        self
     }
 
     #[cfg(test)]
@@ -597,7 +608,7 @@ impl CodexAgent {
                 started,
                 ended: std::time::Instant::now(),
                 resumed: run.args.iter().any(|a| a == "resume"),
-                cache_lifetime: crate::providers::cache_rules::OPENAI_LIFETIME,
+                lifetime_secs: self.cache_rules.lifetime_secs(None),
             };
             self.run_usage
                 .record(run.usage_key, thread, &agent, totals, cli_run)
