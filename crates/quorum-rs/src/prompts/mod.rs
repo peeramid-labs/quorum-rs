@@ -63,6 +63,14 @@ pub trait PromptSet: Send + Sync + Debug + DynClone {
         phase: DeliberationPhase,
     ) -> String;
 
+    /// The system message of a hosted seat that proposes in a job of one
+    /// round: the instructions for proposing alone, without those for
+    /// evaluating peers or answering their critiques. `None`, the default,
+    /// sends [`PromptSet::get_system_message`].
+    fn get_lone_system_message(&self, _agent_name: &str) -> Option<String> {
+        None
+    }
+
     /// The dynamic per-turn header prepended to the user message: the current round,
     /// the phase, and the tool to call, pointing back to the static `<strategy>`
     /// block in the system prompt. Kept OUT of the system message so that prefix

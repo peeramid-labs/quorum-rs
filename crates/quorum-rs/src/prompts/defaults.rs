@@ -123,7 +123,32 @@ impl DefaultPromptSet {
         self.textual_feedback = enabled;
         self
     }
+
+    fn identity_block(&self, agent_name: &str) -> String {
+        let mut block = format!("\n<identity>\nYour name is {agent_name}.\n");
+        if let Some(persona) = &self.persona {
+            block.push_str("Persona: ");
+            block.push_str(persona);
+            block.push('\n');
+        }
+        block.push_str("</identity>\n");
+        block
+    }
 }
+
+const STRATEGY_PROPOSING_OPEN: &str = "\n<strategy phase=\"proposing\">\n\
+    1. **Plan First**: You MUST write your plan to the scratchpad before solving.\n\
+    2. **Step-by-Step**: Solve incrementally. Verify intermediate results.\n";
+
+const RULES_OPEN: &str = "\n<rules>\n\
+    1. Use `update_scratchpad` to store notes. Structure your scratchpad with XML sections:\n\
+    * `<working_memory>` — Ephemeral per-round calculations (cleared after each round).\n\
+    * `<key_findings>` — Persistent discoveries that matter across rounds.\n\
+    * `<strategy>` — Your evolving approach.\n\
+    Use sparingly; only for cross-round records or tool output notes.\n";
+
+const NO_META_COMMENTARY: &str = "**No meta-commentary**: Your proposal content is shown directly to the end user. Never include headers like \"FINAL RECOMMENDATION:\", \"CONCLUSION:\", \"Summary:\", or similar structural artifacts. Do not reference the deliberation process, rounds, or other agents in your output. Write as if you are the sole author delivering a polished answer.\n\
+    </rules>";
 
 impl PromptSet for DefaultPromptSet {
     // The system message is deliberately 100% static across a session: the current
@@ -156,13 +181,7 @@ impl PromptSet for DefaultPromptSet {
         );
 
         // 2. Identity & Persona
-        message.push_str(&format!("\n<identity>\nYour name is {agent_name}.\n"));
-        if let Some(persona) = &self.persona {
-            message.push_str("Persona: ");
-            message.push_str(persona);
-            message.push('\n');
-        }
-        message.push_str("</identity>\n");
+        message.push_str(&self.identity_block(agent_name));
 
         // 3. Protocol & Rules — structure only. The current round + phase are stated
         //    in each user message (`get_turn_header`, `get_turn_footer`), keeping this
@@ -175,11 +194,9 @@ impl PromptSet for DefaultPromptSet {
         ));
 
         // 4. Both phase strategies (static — the user message says which applies now).
+        message.push_str(STRATEGY_PROPOSING_OPEN);
         message.push_str(
-            "\n<strategy phase=\"proposing\">\n\
-            1. **Plan First**: You MUST write your plan to the scratchpad before solving.\n\
-            2. **Step-by-Step**: Solve incrementally. Verify intermediate results.\n\
-            3. **Critique Integration**: If you received feedback, you MUST start your thought process with a 'Critique Integration' section explaining your fixes.\n\
+            "3. **Critique Integration**: If you received feedback, you MUST start your thought process with a 'Critique Integration' section explaining your fixes.\n\
             </strategy>\n"
         );
         message.push_str(
@@ -196,20 +213,35 @@ impl PromptSet for DefaultPromptSet {
         );
 
         // 5. Critical Execution Rules
+        message.push_str(RULES_OPEN);
         message.push_str(
-            "\n<rules>\n\
-           1. Use `update_scratchpad` to store notes. Structure your scratchpad with XML sections:\n\
-              * `<working_memory>` — Ephemeral per-round calculations (cleared after each round).\n\
-              * `<key_findings>` — Persistent discoveries that matter across rounds.\n\
-              * `<strategy>` — Your evolving approach.\n\
-              Use sparingly; only for cross-round records or tool output notes.\n\
-           2. Use `read_proposal` or `search_deliberation` to inspect peer reasoning.\n\
+            "2. Use `read_proposal` or `search_deliberation` to inspect peer reasoning.\n\
            3. Only call `submit` tools when finished.\n\
-           4. **No meta-commentary**: Your proposal content is shown directly to the end user. Never include headers like \"FINAL RECOMMENDATION:\", \"CONCLUSION:\", \"Summary:\", or similar structural artifacts. Do not reference the deliberation process, rounds, or other agents in your output. Write as if you are the sole author delivering a polished answer.\n\
-           </rules>",
+           4. ",
         );
+        message.push_str(NO_META_COMMENTARY);
 
         message
+    }
+
+    fn get_lone_system_message(&self, agent_name: &str) -> Option<String> {
+        let mut message = String::from(
+            "You answer the user's request alone, in one round.\n\
+            Your goal is to produce a **complete, finalized answer** that fully addresses the user's request. \
+            Your answer is delivered directly to the end user — treat it as a polished final draft.\n\
+            If you need additional information to produce a thorough answer, use the tools provided (e.g. user-facing tools to ask clarifying questions). \
+            Do not leave gaps or defer to the user when you can reason through the problem yourself.\n",
+        );
+        message.push_str(&self.identity_block(agent_name));
+        message.push_str(STRATEGY_PROPOSING_OPEN);
+        message.push_str("</strategy>\n");
+        message.push_str(RULES_OPEN);
+        message.push_str(
+            "2. Call `submit_proposal` when finished.\n\
+           3. ",
+        );
+        message.push_str(NO_META_COMMENTARY);
+        Some(message)
     }
 
     fn get_proposer_prompt(
