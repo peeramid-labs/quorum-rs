@@ -166,18 +166,21 @@ pub fn opening_of(body: &Value, chars_per_token: f64) -> Opening {
         .get("messages")
         .or_else(|| body.get("input"))
         .and_then(Value::as_array)
-        .map(|all| {
-            let end = all
-                .iter()
-                .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-                .map_or(all.len(), |i| i + 1);
-            all[..end].to_vec()
-        })
+        .map(|all| all[..opening_len(all)].to_vec())
         .unwrap_or_default();
     let mut bytes = serde_json::to_vec(&body.get("tools")).unwrap_or_default();
     bytes.extend(serde_json::to_vec(&messages).unwrap_or_default());
     let tokens = (bytes.len() as f64 / chars_per_token.max(0.1)) as u32;
     Opening { bytes, tokens }
+}
+
+/// How many of `messages` the stable opening holds: those through the first
+/// user message, or all of them when none is a user message.
+pub(crate) fn opening_len(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .map_or(messages.len(), |i| i + 1)
 }
 
 impl CacheTracker {

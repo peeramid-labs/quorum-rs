@@ -1228,14 +1228,75 @@ async fn the_xml_and_harmony_strategies_keep_a_phase_s_requests_append_only() {
 }
 
 /// Gateway routes whose cache rules add a marker to a seat's requests: one
-/// at the top level of the body, one on every content block.
-const MARKED_ROUTES: [(&str, &str); 2] = [
+/// at the top level of the body, one on every content block, one on the last
+/// block of the stable opening and of the request.
+const MARKED_ROUTES: [(&str, &str); 3] = [
     (
         "https://openrouter.ai/api/v1",
         "anthropic/claude-sonnet-5.5",
     ),
     ("https://openrouter.ai/api/v1", "qwen/qwen3.6-plus"),
+    (
+        "https://router.eu.requesty.ai/v1",
+        "vertex/claude-sonnet-5@eu",
+    ),
 ];
+
+/// The `(message, block)` positions of the content blocks that carry every
+/// field of `marker`.
+fn marked_blocks(body: &Value, marker: &Value) -> Vec<(usize, usize)> {
+    let fields = marker.as_object().expect("an object");
+    let mut marked = Vec::new();
+    for (m, message) in messages(body).iter().enumerate() {
+        for (b, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if fields
+                .iter()
+                .all(|(key, value)| block.get(key) == Some(value))
+            {
+                marked.push((m, b));
+            }
+        }
+    }
+    marked
+}
+
+/// The position of the last block of the last message at or before
+/// `message` that holds a block.
+fn last_block_through(body: &Value, message: usize) -> (usize, usize) {
+    let all = messages(body);
+    (0..=message)
+        .rev()
+        .find_map(|m| {
+            let blocks = all[m]["content"].as_array()?.len();
+            blocks.checked_sub(1).map(|b| (m, b))
+        })
+        .expect("a message with a block")
+}
+
+/// `request` with the fields of `marker` taken off every content block.
+fn without_block_marker(request: &Sent, marker: &Value) -> Sent {
+    let mut body = request.body.clone();
+    for message in body["messages"].as_array_mut().into_iter().flatten() {
+        for block in message["content"].as_array_mut().into_iter().flatten() {
+            for key in marker.as_object().expect("an object").keys() {
+                if let Some(fields) = block.as_object_mut() {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+    Sent {
+        cycle: request.cycle,
+        phase: request.phase,
+        step: request.step,
+        body,
+    }
+}
 
 #[tokio::test]
 async fn a_gateway_route_s_marked_requests_stay_append_only_with_one_stable_prefix() {
@@ -1260,12 +1321,41 @@ async fn a_gateway_route_s_marked_requests_stay_append_only_with_one_stable_pref
                 MarkerPlacement::EachBlock => messages(&request.body)
                     .iter()
                     .all(|m| !m["content"].as_str().is_some_and(|t| !t.is_empty())),
+                MarkerPlacement::OpeningAndLastBlock => {
+                    let all = messages(&request.body);
+                    let task = all
+                        .iter()
+                        .position(|m| m["role"] == "user")
+                        .expect("the task");
+                    let fields = rules.body_fields.as_ref().expect("the route's fields");
+                    all.iter()
+                        .all(|m| !m["content"].as_str().is_some_and(|t| !t.is_empty()))
+                        && marked_blocks(&request.body, &marker)
+                            == [
+                                last_block_through(&request.body, task),
+                                last_block_through(&request.body, all.len() - 1),
+                            ]
+                        && fields
+                            .as_object()
+                            .expect("an object")
+                            .iter()
+                            .all(|(key, value)| request.body.get(key) == Some(value))
+                }
             };
             assert!(carried, "{route} {model}: {}", request.body);
         }
         for pair in sent.windows(2) {
             if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
-                assert_extends(&pair[0], &pair[1]);
+                if rules.marker_on == MarkerPlacement::OpeningAndLastBlock {
+                    // The provider's prefix is the content; the marker moves
+                    // to each request's own last block.
+                    assert_extends(
+                        &without_block_marker(&pair[0], &marker),
+                        &without_block_marker(&pair[1], &marker),
+                    );
+                } else {
+                    assert_extends(&pair[0], &pair[1]);
+                }
             }
         }
         let first = stable_prefix(&sent[0].body);
