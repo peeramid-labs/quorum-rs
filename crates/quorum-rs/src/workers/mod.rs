@@ -2466,6 +2466,11 @@ impl NatsNsedWorker {
                     .is_some()
                 {
                     TaskFailureClass::WriteContract
+                } else if e
+                    .downcast_ref::<crate::agents::refusal::Refused>()
+                    .is_some()
+                {
+                    TaskFailureClass::RequestRefused
                 } else if lowered.contains("parse") {
                     TaskFailureClass::ParseRetryExhausted
                 } else if lowered.contains("empty") {
@@ -3530,10 +3535,12 @@ fn add_failure_reason(payload: &mut serde_json::Value, err: &anyhow::Error, err_
     let write_contract = err
         .downcast_ref::<crate::agents::write_contract::WriteContractExhausted>()
         .is_some();
-    payload["reason"] = match unavailable {
-        Some(u) => u.reason().into(),
-        None if write_contract => "write_contract".into(),
-        None => classify_abstention_reason(err_str).into(),
+    let refused = err.downcast_ref::<crate::agents::refusal::Refused>();
+    payload["reason"] = match (unavailable, refused) {
+        (Some(u), _) => u.reason().into(),
+        (None, Some(r)) => r.reason().into(),
+        (None, None) if write_contract => "write_contract".into(),
+        (None, None) => classify_abstention_reason(err_str).into(),
     };
     if let Some(at) = unavailable.and_then(|u| u.resets()) {
         payload["resets"] = at.into();

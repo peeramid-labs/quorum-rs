@@ -7,10 +7,15 @@ mod llm_stalled_heartbeat;
 mod multi_endpoint_emit;
 mod nats_connection;
 mod object_store;
+#[path = "../support/refusing_claude.rs"]
+mod refusing_claude;
 mod registration;
 mod scratchpad_store;
+mod seat_refusal;
 mod seat_stop;
 mod telemetry_emit;
+#[path = "../support/test_program.rs"]
+mod test_program;
 mod user_tool_wiring;
 mod worker_coverage;
 mod worker_lifecycle;

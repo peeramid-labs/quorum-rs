@@ -2009,15 +2009,15 @@ impl ClaudeAgent {
                         code,
                         false,
                     );
-                    return Err((
-                        anyhow::anyhow!(
-                            "claude agent '{}': process exited with code {code}: {snippet}",
-                            self.name
-                        ),
-                        reported,
-                        code,
-                        None,
-                    ));
+                    let err = anyhow::anyhow!(
+                        "claude agent '{}': process exited with code {code}: {snippet}",
+                        self.name
+                    );
+                    let err = match super::refusal::Refused::from_exit(code, &reported) {
+                        Some(refused) => err.context(refused),
+                        None => err,
+                    };
+                    return Err((err, reported, code, None));
                 }
                 stderr_str
             }
@@ -2243,16 +2243,71 @@ impl ClaudeAgent {
         }
     }
 
-    /// Run a phase (propose or evaluate) via Claude CLI with in-process HTTP MCP server.
-    ///
-    /// Always attempts `--resume` first. If the session doesn't exist (first
-    /// ever invocation), falls back to `--session-id` with full prompts.
+    /// Runs `phase` in the seat's session. A run the provider refuses
+    /// ([`super::refusal`]) is asked once more in a new session; the error
+    /// of a second refusal carries [`super::refusal::Refused`].
     async fn run_phase(
         &self,
         phase: &str,
         prompt: &str,
         full_prompt: &str,
         ctx: &AgentContext,
+    ) -> Result<super::mcp_tools::McpResult> {
+        use super::refusal::{REFUSED_REASON, Refused};
+        let refused =
+            match Box::pin(self.run_phase_in_session(phase, prompt, full_prompt, ctx, false)).await
+            {
+                Err(err) if err.downcast_ref::<Refused>().is_some() => err,
+                other => return other,
+            };
+        tracing::warn!(
+            agent = %self.name,
+            phase = %phase,
+            refusal = REFUSED_REASON,
+            "provider refused the request; asking again once in a new session: {refused:#}"
+        );
+        self.discard_session(ctx);
+        let again =
+            Box::pin(self.run_phase_in_session(phase, prompt, full_prompt, ctx, true)).await;
+        if let Err(err) = &again
+            && err.downcast_ref::<Refused>().is_some()
+        {
+            tracing::error!(
+                agent = %self.name,
+                phase = %phase,
+                refusal = REFUSED_REASON,
+                "provider refused the request in a new session too"
+            );
+        }
+        again
+    }
+
+    /// Removes the seat's session transcript and lock, so the next run
+    /// starts a new session under the same id and no later round resumes
+    /// the refused one.
+    fn discard_session(&self, ctx: &AgentContext) {
+        let uuid = Self::claude_session_uuid_for(&self.name, ctx.claude_session_key());
+        if let Some(path) =
+            super::claude_recovery::session_jsonl_path(&self.phase_working_dir(ctx), &uuid)
+            && let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(error = %e, path = %path.display(), "cannot remove the refused session");
+        }
+        super::claude_recovery::force_clear_session_env_lock(&uuid);
+    }
+
+    /// One run of `phase` via Claude CLI with the in-process HTTP MCP
+    /// server. `fresh` starts a new session with the full prompt; otherwise
+    /// it attempts `--resume` with the delta prompt and, when the session
+    /// does not exist, falls back to `--session-id` with the full prompt.
+    async fn run_phase_in_session(
+        &self,
+        phase: &str,
+        prompt: &str,
+        full_prompt: &str,
+        ctx: &AgentContext,
+        fresh: bool,
     ) -> Result<super::mcp_tools::McpResult> {
         let active_phase = match phase {
             "propose" => ActivePhase::Proposing,
@@ -2268,7 +2323,12 @@ impl ClaudeAgent {
         let mcp_config_file = Self::write_mcp_config_http(port)?;
 
         // Build resumed command (default: --resume, skip system prompts)
-        let (command, _sandbox_dir) = self.build_command(ctx, mcp_config_file.path());
+        let (command, _sandbox_dir) = if fresh {
+            self.build_command_fresh(ctx, mcp_config_file.path())
+        } else {
+            self.build_command(ctx, mcp_config_file.path())
+        };
+        let prompt = if fresh { full_prompt } else { prompt };
 
         let timeout = self.effective_timeout(ctx);
         let phase_start = std::time::Instant::now();

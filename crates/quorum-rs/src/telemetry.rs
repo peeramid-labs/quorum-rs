@@ -449,6 +449,8 @@ pub enum TaskFailureClass {
     /// The proposal's writes still broke the declared contract after the
     /// allowed corrections; the proposal was not handed in.
     WriteContract,
+    /// The model provider refused the seat's request in two sessions.
+    RequestRefused,
 }
 
 /// State transition on the agent's NATS client (G6).

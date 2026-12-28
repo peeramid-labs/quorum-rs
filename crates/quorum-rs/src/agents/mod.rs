@@ -8,6 +8,7 @@ pub mod mcp_agent;
 pub mod mcp_tools;
 pub mod nsed_agent;
 pub mod output_guard;
+pub mod refusal;
 pub mod session_store;
 pub(crate) mod usage_meter;
 pub mod write_contract;
