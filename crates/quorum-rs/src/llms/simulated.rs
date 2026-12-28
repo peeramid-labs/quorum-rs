@@ -1808,6 +1808,8 @@ impl AiModel for SimulatedModel {
         }
 
         // --- Normal content response ---
+        // A re-quote request answering a submission arrives as a tool result
+        // and names the tool to resubmit with, like a phase's own turn.
         let last_msg = request
             .messages
             .last()
@@ -1815,6 +1817,15 @@ impl AiModel for SimulatedModel {
                 async_openai::types::ChatCompletionRequestMessage::User(u) => {
                     if let async_openai::types::ChatCompletionRequestUserMessageContent::Text(t) =
                         &u.content
+                    {
+                        t.clone()
+                    } else {
+                        String::new()
+                    }
+                }
+                async_openai::types::ChatCompletionRequestMessage::Tool(tool) => {
+                    if let async_openai::types::ChatCompletionRequestToolMessageContent::Text(t) =
+                        &tool.content
                     {
                         t.clone()
                     } else {
