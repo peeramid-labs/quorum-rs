@@ -10,9 +10,16 @@
 //! are no range reads left to be slow, and a CDN caches each segment
 //! separately. It also makes object storage that ranges natively a swap rather
 //! than a rescue.
+//!
+//! A video with several audio or subtitle tracks is segmented into one
+//! rendition per track behind a master playlist that names each by language.
 
 use anyhow::{Context as _, Result};
 use std::collections::HashMap;
+
+mod tracks;
+
+pub use tracks::{AUDIO_GROUP, SUBTITLE_GROUP, Track, Tracks, UNDETERMINED_LANGUAGE};
 
 /// Where an upload is in the segmenting pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1217,6 +1224,9 @@ const PLAYLIST_NAME: &str = "index.m3u8";
 /// transcode slot, which would stop every later upload from ever segmenting.
 const TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// How long reading a file's tracks may run before it is killed; ffprobe reads only the container's headers.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Segmenting a video into a directory.
 ///
 /// A trait because the pipeline around it — storing segments, rewriting the
@@ -1230,6 +1240,21 @@ pub trait Transcoder: Send + Sync {
     /// Write one representative frame of `input` to `out` as a JPEG.
     async fn poster(&self, _input: &std::path::Path, _out: &std::path::Path) -> Result<()> {
         anyhow::bail!("this transcoder makes no posters")
+    }
+
+    /// The audio and subtitle tracks `input` carries; the default is no tracks, which segments into the single playlist.
+    async fn tracks(&self, _input: &std::path::Path) -> Result<Tracks> {
+        Ok(Tracks::default())
+    }
+
+    /// Write the segments and media playlist of every rendition of `tracks` into `out_dir`.
+    async fn segment_tracks(
+        &self,
+        _input: &std::path::Path,
+        _out_dir: &std::path::Path,
+        _tracks: &Tracks,
+    ) -> Result<()> {
+        anyhow::bail!("this transcoder makes no renditions")
     }
 }
 
@@ -1322,6 +1347,96 @@ impl Ffmpeg {
         ]
     }
 
+    /// The ffprobe binary installed beside the ffmpeg binary.
+    fn probe_binary(&self) -> String {
+        match self.binary.strip_suffix("ffmpeg") {
+            Some(dir) => format!("{dir}ffprobe"),
+            None => "ffprobe".to_string(),
+        }
+    }
+
+    /// The argument vector that has ffprobe describe the file's streams as JSON.
+    fn probe_args(input: &std::path::Path) -> Vec<String> {
+        vec![
+            "-v".into(),
+            "error".into(),
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-show_entries".into(),
+            "stream=index,codec_type,codec_name,width,height:stream_disposition=default:stream_tags=language,title:format=duration".into(),
+            "-of".into(),
+            "json".into(),
+            input.to_string_lossy().into_owned(),
+        ]
+    }
+
+    /// The argument vector that writes every rendition of `tracks` in one run:
+    /// an HLS output per video and audio stream, a WebVTT file per subtitle.
+    fn track_args(
+        input: &std::path::Path,
+        out_dir: &std::path::Path,
+        tracks: &Tracks,
+    ) -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            "-nostdin".into(),
+            "-y".into(),
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-i".into(),
+            input.to_string_lossy().into_owned(),
+        ];
+        args.extend(Self::rendition_args("0:v:0", tracks::VIDEO_STEM, out_dir));
+        for (position, track) in tracks.audio.iter().enumerate() {
+            let stream = format!("0:{}", track.index);
+            args.extend(Self::rendition_args(
+                &stream,
+                &tracks::audio_stem(position),
+                out_dir,
+            ));
+        }
+        for (position, track) in tracks.subtitles.iter().enumerate() {
+            args.extend([
+                "-map".into(),
+                format!("0:{}", track.index),
+                "-c:s".into(),
+                "webvtt".into(),
+                "-f".into(),
+                "webvtt".into(),
+                out_dir
+                    .join(tracks::subtitle_file(position))
+                    .to_string_lossy()
+                    .into_owned(),
+            ]);
+        }
+        args
+    }
+
+    /// One stream copied into its own HLS media playlist, its files named by `stem`.
+    fn rendition_args(stream: &str, stem: &str, out_dir: &std::path::Path) -> Vec<String> {
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        vec![
+            "-map".into(),
+            stream.into(),
+            "-c".into(),
+            "copy".into(),
+            "-f".into(),
+            "hls".into(),
+            "-hls_time".into(),
+            SEGMENT_SECONDS.to_string(),
+            "-hls_playlist_type".into(),
+            "vod".into(),
+            "-hls_segment_type".into(),
+            "fmp4".into(),
+            "-hls_flags".into(),
+            "independent_segments".into(),
+            "-hls_fmp4_init_filename".into(),
+            format!("{stem}_init.mp4"),
+            "-hls_segment_filename".into(),
+            s(out_dir.join(format!("{stem}_%d.m4s"))),
+            s(out_dir.join(tracks::playlist_of(stem))),
+        ]
+    }
+
     async fn run(&self, args: Vec<String>) -> Result<()> {
         use tokio::io::AsyncReadExt as _;
 
@@ -1381,6 +1496,45 @@ impl Transcoder for Ffmpeg {
     async fn poster(&self, input: &std::path::Path, out: &std::path::Path) -> Result<()> {
         self.run(Self::poster_args(input, out)).await
     }
+
+    async fn tracks(&self, input: &std::path::Path) -> Result<Tracks> {
+        let probe = tokio::process::Command::new(self.probe_binary())
+            .args(Self::probe_args(input))
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let probed = tokio::time::timeout(PROBE_TIMEOUT, probe)
+            .await
+            .with_context(|| {
+                format!(
+                    "ffprobe did not finish within {}s and was killed",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            })?
+            .context("run ffprobe")?;
+        if !probed.status.success() {
+            let stderr = String::from_utf8_lossy(&probed.stderr);
+            anyhow::bail!("ffprobe failed ({}): {}", probed.status, stderr.trim());
+        }
+        Tracks::from_probe(&String::from_utf8_lossy(&probed.stdout))
+            .context("read ffprobe's streams")
+    }
+
+    async fn segment_tracks(
+        &self,
+        input: &std::path::Path,
+        out_dir: &std::path::Path,
+        tracks: &Tracks,
+    ) -> Result<()> {
+        self.run(Self::track_args(input, out_dir, tracks)).await?;
+        for position in 0..tracks.subtitles.len() {
+            let name = tracks::playlist_of(&tracks::subtitle_stem(position));
+            tokio::fs::write(out_dir.join(&name), tracks.subtitle_playlist(position))
+                .await
+                .with_context(|| format!("write {name}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// The media type of a file the transcoder produced.
@@ -1389,6 +1543,7 @@ fn segment_mime(name: &str) -> &'static str {
         "m3u8" => "application/vnd.apple.mpegurl",
         "ts" => "video/mp2t",
         "jpg" => "image/jpeg",
+        "vtt" => "text/vtt",
         _ => "video/mp4",
     }
 }
@@ -1396,7 +1551,7 @@ fn segment_mime(name: &str) -> &'static str {
 /// What segmenting produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segmented {
-    /// The digest to point a player at.
+    /// The digest to point a player at: the master playlist when the video has a rendition per track.
     pub playlist: String,
     /// Every object stored, playlist included — what a caller deletes to undo
     /// this.
@@ -1444,6 +1599,10 @@ pub async fn segment_and_store(
         visibility,
         work_dir,
     } = *spec;
+    let tracks = transcoder.tracks(source).await?;
+    if tracks.has_renditions() {
+        return segment_renditions(blob, transcoder, source, spec, &tracks).await;
+    }
     // ffmpeg writes every segment here before any of it is stored, so this
     // needs room for the whole output. Unset it is the platform temporary
     // directory, which in a container is frequently a tmpfs sized for nothing
@@ -1497,6 +1656,99 @@ pub async fn segment_and_store(
     Ok(Segmented { playlist, stored })
 }
 
+/// Segment `source` into a rendition per track of `tracks` and store them with
+/// a master playlist naming each, removing everything stored if any step fails.
+async fn segment_renditions(
+    blob: &dyn crate::blob::Blob,
+    transcoder: &dyn Transcoder,
+    source: &std::path::Path,
+    spec: &SegmentSpec<'_>,
+    tracks: &Tracks,
+) -> Result<Segmented> {
+    anyhow::ensure!(
+        tracks.duration_seconds > 0.0,
+        "the video states no duration, which its renditions need"
+    );
+    let work = work_in(spec.work_dir)?;
+    transcoder
+        .segment_tracks(source, work.path(), tracks)
+        .await?;
+    let mut stored = Vec::new();
+    match store_renditions(blob, work.path(), spec, tracks, &mut stored).await {
+        Ok(playlist) => Ok(Segmented { playlist, stored }),
+        Err(e) => {
+            remove_all(blob, &stored).await;
+            Err(e)
+        }
+    }
+}
+
+/// Store every produced file, each media playlist rewritten against them, and
+/// the master playlist, recording each digest in `stored` and returning the master's.
+async fn store_renditions(
+    blob: &dyn crate::blob::Blob,
+    work: &std::path::Path,
+    spec: &SegmentSpec<'_>,
+    tracks: &Tracks,
+    stored: &mut Vec<String>,
+) -> Result<String> {
+    let playlists = tracks.media_playlists();
+    let produced = files_in(work).await?;
+    if let Some(missing) = playlists.iter().find(|name| !produced.contains(name)) {
+        anyhow::bail!("the transcoder wrote no {missing}");
+    }
+
+    let mut urls = HashMap::new();
+    let mut sizes = HashMap::new();
+    for name in produced.iter().filter(|name| !playlists.contains(name)) {
+        let path = work.join(name);
+        let digest = store_file(
+            blob,
+            &path,
+            spec.source_digest,
+            name,
+            spec.uploaded_by,
+            spec.visibility,
+        )
+        .await
+        .with_context(|| format!("store segment {name}"))?;
+        sizes.insert(name.clone(), tokio::fs::metadata(&path).await?.len());
+        urls.insert(name.clone(), format!("{}/{digest}", spec.public_base));
+        stored.push(digest);
+    }
+
+    for name in &playlists {
+        let raw = tokio::fs::read_to_string(work.join(name))
+            .await
+            .with_context(|| format!("read {name}"))?;
+        let rewritten = rewrite_playlist(&raw, &urls).with_context(|| format!("rewrite {name}"))?;
+        let digest = store_bytes(
+            blob,
+            rewritten.as_bytes(),
+            spec.source_digest,
+            name,
+            spec.uploaded_by,
+            spec.visibility,
+        )
+        .await?;
+        urls.insert(name.clone(), format!("{}/{digest}", spec.public_base));
+        stored.push(digest);
+    }
+
+    let master = tracks.master_playlist(&urls, tracks.bandwidth(&sizes))?;
+    let digest = store_bytes(
+        blob,
+        master.as_bytes(),
+        spec.source_digest,
+        PLAYLIST_NAME,
+        spec.uploaded_by,
+        spec.visibility,
+    )
+    .await?;
+    stored.push(digest.clone());
+    Ok(digest)
+}
+
 /// Grab a poster frame from `source` and store it, returning its digest.
 ///
 /// Stored under the source's derived prefix, so deleting the video deletes it.
@@ -1538,6 +1790,17 @@ fn work_in(work_dir: Option<&std::path::Path>) -> Result<tempfile::TempDir> {
 
 /// The files the transcoder left behind, checked for a playlist among them.
 async fn produced_files(work: &std::path::Path) -> Result<Vec<String>> {
+    let produced = files_in(work).await?;
+    // ffmpeg can exit zero having written nothing useful; without a playlist
+    // the segments are unreachable and storing them is pure cost.
+    if !produced.iter().any(|name| name == PLAYLIST_NAME) {
+        anyhow::bail!("the transcoder wrote no {PLAYLIST_NAME}");
+    }
+    Ok(produced)
+}
+
+/// The names of the files the transcoder left in `work`.
+async fn files_in(work: &std::path::Path) -> Result<Vec<String>> {
     let mut produced = Vec::new();
     let mut entries = tokio::fs::read_dir(work)
         .await
@@ -1546,11 +1809,6 @@ async fn produced_files(work: &std::path::Path) -> Result<Vec<String>> {
         if entry.path().is_file() {
             produced.push(entry.file_name().to_string_lossy().into_owned());
         }
-    }
-    // ffmpeg can exit zero having written nothing useful; without a playlist
-    // the segments are unreachable and storing them is pure cost.
-    if !produced.iter().any(|name| name == PLAYLIST_NAME) {
-        anyhow::bail!("the transcoder wrote no {PLAYLIST_NAME}");
     }
     Ok(produced)
 }

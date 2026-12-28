@@ -13,7 +13,7 @@ re-exports this crate unchanged.
 |---|---|
 | `blob` | `Blob` (put, ranged get, head, annotations, delete, usage, list), `ObjectMeta`, `Visibility`, `Usage`, `QuotaExceeded`; `NatsBlob` and `open_blob` over a JetStream object store; `parse_byte_range` |
 | `upload` | `spool` (hash while writing to disk, size cap enforced while streaming), `sniff_mime`, `read_upload_form` (axum multipart), `store_upload`, `Refusal` |
-| `hls` | `segment_and_store` over any `Blob` with a `Transcoder` (`Ffmpeg`), `rewrite_playlist`, `HlsState`, derived-object naming (`derived_prefix`), `delete_with_derived` |
+| `hls` | `segment_and_store` over any `Blob` with a `Transcoder` (`Ffmpeg`), `rewrite_playlist`, `HlsState`, derived-object naming (`derived_prefix`), `delete_with_derived`; `Tracks`, which gives a video with several audio or subtitle tracks one rendition per track behind a master playlist that names each by language |
 | (crate root) | `sha256_hex_bytes`, the name a blob is stored under |
 
 A store implements `Blob`; `upload` and `hls` work over the trait, so a new

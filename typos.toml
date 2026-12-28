@@ -10,6 +10,9 @@ extend-exclude = [
     "*.yml",
     "*.yaml",
     "CHANGELOG.md",
+    # ISO 639 language codes, which are not words.
+    "crates/noolog-files/src/hls/tracks/language.rs",
+    "crates/noolog-files/src/hls/tracks/language/",
 ]
 
 [default]
