@@ -35,6 +35,19 @@ pub enum CacheBreakpoint {
     Unavailable,
 }
 
+/// Where a request carries a route's cache marker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerPlacement {
+    #[default]
+    Request,
+    /// The marker's fields sit on every content block of every message that
+    /// has content; a message whose content is text becomes one text block.
+    /// Every request marks the same blocks of the messages it repeats, so a
+    /// request still starts with the previous one, byte for byte.
+    EachBlock,
+}
+
 /// The caching facts of one route. A field left `None` or empty is one the
 /// route does not state.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -42,9 +55,12 @@ pub enum CacheBreakpoint {
 pub struct CacheRules {
     /// Who places the cache breakpoint.
     pub breakpoint: CacheBreakpoint,
-    /// Top-level fields a request carries to ask the route for caching, a
-    /// JSON object.
+    /// The fields a request carries to ask the route for caching, a JSON
+    /// object, placed where [`marker_on`](Self::marker_on) says.
     pub marker: Option<Value>,
+    /// `request`, the default, or `each_block`: the body itself, or every
+    /// content block of every message.
+    pub marker_on: MarkerPlacement,
     /// The cache lifetimes the route offers, its default first, each a
     /// number followed by `s`, `m` or `h`.
     pub lifetimes: Vec<String>,
@@ -94,8 +110,9 @@ impl CacheRules {
     }
 
     /// Adds to a request body what this route needs to cache the prefix of
-    /// a conversation that `session` names: the marker, with `lifetime` as
-    /// the marker's `ttl` when it is not the route's default, and the session
+    /// a conversation that `session` names: the marker where
+    /// [`marker_on`](Self::marker_on) puts it, with `lifetime` as the
+    /// marker's `ttl` when it is not the route's default, and the session
     /// field.
     pub fn apply(&self, body: &mut Value, session: &str, lifetime: Option<&str>) {
         let Some(object) = body.as_object_mut() else {
@@ -104,12 +121,15 @@ impl CacheRules {
         if let Some(Value::Object(marker)) = &self.marker {
             let chosen = self.lifetime(lifetime);
             let ttl = chosen.filter(|_| chosen != self.lifetimes.first().map(String::as_str));
-            for (key, value) in marker {
-                let mut value = value.clone();
-                if let (Some(ttl), Value::Object(options)) = (ttl, &mut value) {
+            let mut fields = marker.clone();
+            for value in fields.values_mut() {
+                if let (Some(ttl), Value::Object(options)) = (ttl, value) {
                     options.insert("ttl".to_string(), json!(ttl));
                 }
-                object.insert(key.clone(), value);
+            }
+            match self.marker_on {
+                MarkerPlacement::Request => object.extend(fields),
+                MarkerPlacement::EachBlock => mark_each_block(object, &fields),
             }
         }
         if let Some(field) = &self.session_field {
@@ -272,6 +292,32 @@ impl CacheRuleSource for CacheRuleRegistry {
         self.sources
             .iter()
             .find_map(|source| source.rules_for(base_url, model))
+    }
+}
+
+/// Puts `fields` on every content block of every message in `body`. Text
+/// content becomes one text block; a message with no content, or empty text,
+/// is left as it is.
+fn mark_each_block(
+    body: &mut serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
+) {
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return;
+    };
+    for content in messages
+        .iter_mut()
+        .filter_map(|message| message.get_mut("content"))
+    {
+        if let Some(message_text) = content.as_str().filter(|written| !written.is_empty()) {
+            *content = json!([{"type": "text", "text": message_text}]);
+        }
+        // slop:allow naming_slop: `content` is the message field of that name
+        if let Value::Array(content_blocks) = content {
+            for content_block in content_blocks.iter_mut().filter_map(Value::as_object_mut) {
+                content_block.extend(fields.clone());
+            }
+        }
     }
 }
 

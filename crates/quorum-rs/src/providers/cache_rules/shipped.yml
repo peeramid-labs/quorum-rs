@@ -10,16 +10,77 @@
 # such as one that runs a CLI, is matched by its provider type.
 #
 # `rules` fields: `breakpoint` (provider, router_on_request, client_per_block,
-# unavailable), `marker` (top-level request fields), `lifetimes` (default
-# first; a number followed by s, m or h), `min_cacheable_tokens`,
-# `write_price_share`, `read_price_share`, `read_renews_lifetime`,
-# `session_field`. A field left out is unstated.
+# unavailable), `marker` (request fields that ask for caching), `marker_on`
+# (request: the top level of the body, the default; each_block: every content
+# block of every message), `lifetimes` (default first; a number followed by
+# s, m or h), `min_cacheable_tokens`, `write_price_share`, `read_price_share`,
+# `read_renews_lifetime`, `session_field`. A field left out is unstated.
 
-# OpenRouter, Claude models: the router places the breakpoint when the
-# request carries `cache_control`.
-# Lifetimes are Anthropic's: "5m" is the default and every read renews it;
-# "1h" is the longer one, asked for by `cache_control.ttl`.
-# <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+# OpenRouter, Claude models: "Add a single `cache_control` field at the top
+# level of your request. The system automatically applies the cache
+# breakpoint to the last cacheable block and advances it forward as
+# conversations grow." "By default, the cache expires after 5 minutes, but
+# you can extend this to 1 hour by specifying `"ttl": "1h"`." Prices: "Cache
+# writes (5-minute TTL): charged at 1.25x", "Cache writes (1-hour TTL):
+# charged at 2x", "Cache reads: charged at 0.1x" the price of the original
+# input; `write_price_share` is the five-minute one. "When `session_id` is
+# set, sticky routing activates on any successful request"; "Sticky sessions
+# expire after 60 minutes of inactivity."
+# Minimums: "Each model has a minimum cacheable prompt length", in four
+# lists of model names, one entry each below; a Claude model no list names
+# has its minimum unstated.
+# <https://openrouter.ai/docs/features/prompt-caching>
+# "512 tokens: Claude Fable 5.1, Claude Opus 5.6, Claude Opus 5.5, Claude
+# Opus 5, Claude Sonnet 5.6, Claude Sonnet 5.5, Claude Fable 5, Claude Haiku
+# 5.5"
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["anthropic/claude-fable-5.1", "anthropic/claude-opus-5.6", "anthropic/claude-opus-5.5", "anthropic/claude-opus-5", "anthropic/claude-sonnet-5.6", "anthropic/claude-sonnet-5.5", "anthropic/claude-fable-5", "anthropic/claude-haiku-5.5"]
+  rules:
+    breakpoint: router_on_request
+    marker: {cache_control: {type: ephemeral}}
+    lifetimes: ["5m", "1h"]
+    min_cacheable_tokens: 512
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
+# "4,096 tokens: Claude Opus 4.6, Claude Opus 4.5, Claude Haiku 4.5"
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["anthropic/claude-opus-4.6", "anthropic/claude-opus-4.5", "anthropic/claude-haiku-4.5"]
+  rules:
+    breakpoint: router_on_request
+    marker: {cache_control: {type: ephemeral}}
+    lifetimes: ["5m", "1h"]
+    min_cacheable_tokens: 4096
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
+# "2,048 tokens: Claude Opus 4.7, Claude Haiku 3.5"
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["anthropic/claude-opus-4.7", "anthropic/claude-3.5-haiku"]
+  rules:
+    breakpoint: router_on_request
+    marker: {cache_control: {type: ephemeral}}
+    lifetimes: ["5m", "1h"]
+    min_cacheable_tokens: 2048
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
+# "1,024 tokens: Claude Opus 4.8, Claude Sonnet 5, Claude Sonnet 4.6, Claude
+# Sonnet 4.5, Claude Opus 4.1, Claude Opus 4, Claude Sonnet 4"
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-sonnet-4.6", "anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.1", "anthropic/claude-opus-4", "anthropic/claude-sonnet-4"]
+  rules:
+    breakpoint: router_on_request
+    marker: {cache_control: {type: ephemeral}}
+    lifetimes: ["5m", "1h"]
+    min_cacheable_tokens: 1024
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
 - hosts: ["openrouter.ai", "*.openrouter.ai"]
   models: ["anthropic/*"]
   rules:
@@ -30,8 +91,51 @@
     read_price_share: 0.1
     session_field: session_id
 
-# OpenRouter, every other model: the provider caches by itself; `session_id`
+# OpenRouter, models served by Alibaba: "Alibaba prompt caching requires
+# explicit cache breakpoints. Add `cache_control: { "type": "ephemeral" }` to
+# content blocks you want to cache"; "Cache writes use a 5-minute TTL." Writes
+# are "charged at 1.25x" and reads "at 0.1x the price of the original input
+# pricing". "Alibaba explicit caching is available on
+# `deepseek/deepseek-v3.2`, `qwen/qwen3-max`, `qwen/qwen-plus`,
+# `qwen/qwen3.6-plus`, `qwen/qwen3-coder-plus`, and `qwen/qwen3-coder-flash`.
+# Snapshot endpoints, including `qwen/qwen3.5-plus-02-15` and
+# `qwen/qwen3.5-flash-02-23`, do not support explicit caching."
+# <https://openrouter.ai/docs/features/prompt-caching>
+# Every block carries the marker, so each request marks the blocks the
+# previous one marked and stays its byte-for-byte extension: "A single request
+# supports adding up to 4 cache markers", and with more "only the last four
+# take effect"; "The system traces back up to 20 `content` blocks from each
+# `cache_control` marker position and attempts to hit the cache." "The content
+# of a cache block must be at least 1024 tokens."
+# <https://www.alibabacloud.com/help/en/model-studio/context-cache>
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["deepseek/deepseek-v3.2", "qwen/qwen3-max", "qwen/qwen-plus", "qwen/qwen3.6-plus", "qwen/qwen3-coder-plus", "qwen/qwen3-coder-flash"]
+  rules:
+    breakpoint: client_per_block
+    marker: {cache_control: {type: ephemeral}}
+    marker_on: each_block
+    lifetimes: ["5m"]
+    min_cacheable_tokens: 1024
+    write_price_share: 1.25
+    read_price_share: 0.1
+    session_field: session_id
+
+# OpenRouter, OpenAI models: "Prompt caching with OpenAI is automated and does
+# not require any additional configuration. There is a minimum prompt size of
+# 1024 tokens."
+# <https://openrouter.ai/docs/features/prompt-caching>
+- hosts: ["openrouter.ai", "*.openrouter.ai"]
+  models: ["openai/*"]
+  rules:
+    min_cacheable_tokens: 1024
+    session_field: session_id
+
+# OpenRouter, every other model: Grok, Moonshot AI, Groq, DeepSeek and Z.AI
+# each state "Prompt caching with ... is automated and does not require any
+# additional configuration", and "Gemini 2.5 series models and newer support
+# implicit caching, which works like OpenAI automatic caching". `session_id`
 # keeps one conversation on one upstream provider.
+# <https://openrouter.ai/docs/features/prompt-caching>
 - hosts: ["openrouter.ai", "*.openrouter.ai"]
   rules:
     session_field: session_id
@@ -45,6 +149,11 @@
 # writes, so the request carries none. The lifetime is the upstream's, named
 # by the model id's first segment. On the Claude route a request that changes
 # `tool_choice`, as the forced-submission step does, read nothing from cache.
+# A block marker's `ttl` "default value is `5m`. You can also set this to
+# `1h` when using Anthropic and Vertex only"; these rules send no marker, so
+# they offer no hour. Requesty documents no session field; the usage reports
+# `usage.prompt_tokens_details.caching_tokens` and `.cached_tokens`.
+# <https://docs.requesty.ai/features/manual-caching>
 #
 # OpenAI and Azure OpenAI keep an unused prefix in memory for the upper end of
 # "The system typically clears caches within 5 to 10 minutes of inactivity
@@ -79,6 +188,15 @@
   models: ["*claude*"]
   rules:
     lifetimes: ["5m"]
+
+# Phala: "Prompt caching happens at the provider. Cache activation depends on
+# the provider; Anthropic caching uses client-supplied `cache_control`
+# markers, which the gateway forwards rather than adding." Cached tokens are
+# "billed at `pricing.input_cache_read` when the model lists one, otherwise at
+# the normal prompt rate", so the shares are each model's.
+# <https://docs.phala.com/phala-cloud/confidential-ai/confidential-model/prompt-caching>
+- hosts: ["inference.phala.com"]
+  rules: {}
 
 # Anthropic's OpenAI-compatible endpoint caches nothing: "Prompt caching is
 # not supported. To use prompt caching, use the native Claude API." Its

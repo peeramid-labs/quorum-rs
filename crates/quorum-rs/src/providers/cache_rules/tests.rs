@@ -31,6 +31,69 @@ mod stated {
         ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"];
     pub const OPENROUTER_ANTHROPIC_WRITE_SHARE: f64 = 1.25;
     pub const OPENROUTER_ANTHROPIC_READ_SHARE: f64 = 0.1;
+    pub const REQUESTY_HOSTS: [&str; 2] = [
+        "https://router.requesty.ai/v1",
+        "https://router.eu.requesty.ai/v1",
+    ];
+    pub const ALIBABA_LIFETIME: &str = "5m";
+    pub const ALIBABA_MIN_CACHEABLE_TOKENS: u32 = 1024;
+    pub const ALIBABA_WRITE_SHARE: f64 = 1.25;
+    pub const ALIBABA_READ_SHARE: f64 = 0.1;
+    pub const OPENROUTER_ALIBABA_MODELS: [&str; 6] = [
+        "deepseek/deepseek-v3.2",
+        "qwen/qwen3-max",
+        "qwen/qwen-plus",
+        "qwen/qwen3.6-plus",
+        "qwen/qwen3-coder-plus",
+        "qwen/qwen3-coder-flash",
+    ];
+    pub const OPENROUTER_ALIBABA_SNAPSHOTS: [&str; 2] =
+        ["qwen/qwen3.5-plus-02-15", "qwen/qwen3.5-flash-02-23"];
+    pub const OPENROUTER_OPENAI_MIN_CACHEABLE_TOKENS: u32 = 1024;
+    pub const ANTHROPIC_MINIMUMS: [(u32, &[&str]); 4] = [
+        (
+            512,
+            &[
+                "anthropic/claude-fable-5.1",
+                "anthropic/claude-opus-5.6",
+                "anthropic/claude-opus-5.5",
+                "anthropic/claude-opus-5",
+                "anthropic/claude-sonnet-5.6",
+                "anthropic/claude-sonnet-5.5",
+                "anthropic/claude-fable-5",
+                "anthropic/claude-haiku-5.5",
+            ],
+        ),
+        (
+            4096,
+            &[
+                "anthropic/claude-opus-4.6",
+                "anthropic/claude-opus-4.5",
+                "anthropic/claude-haiku-4.5",
+            ],
+        ),
+        (
+            2048,
+            &["anthropic/claude-opus-4.7", "anthropic/claude-3.5-haiku"],
+        ),
+        (
+            1024,
+            &[
+                "anthropic/claude-opus-4.8",
+                "anthropic/claude-sonnet-5",
+                "anthropic/claude-sonnet-4.6",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-opus-4.1",
+                "anthropic/claude-opus-4",
+                "anthropic/claude-sonnet-4",
+            ],
+        ),
+    ];
+}
+
+/// The marker Anthropic-style routes put on a block.
+fn ephemeral() -> Value {
+    json!({"type": "ephemeral"})
 }
 use stated::*;
 
@@ -60,20 +123,19 @@ fn a_route_s_lifetime_is_its_offer_and_others_get_the_default() {
 }
 
 #[test]
-fn a_route_without_rules_caches_by_itself_and_adds_nothing() {
-    let rules = shipped("https://inference.phala.com/v1", "openai/gpt-oss-120b");
-    assert_eq!(rules, CacheRules::default());
-    let mut body = json!({"model": "m"});
-    rules.apply(&mut body, "s", None);
-    assert_eq!(body, json!({"model": "m"}));
+fn phala_has_its_own_entry_and_the_request_carries_nothing() {
+    let route = "https://inference.phala.com/v1";
+    let rules = CacheRuleSet::shipped().rules_for(route, "openai/gpt-oss-120b");
+    assert_eq!(rules, Some(CacheRules::default()));
+    let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}]});
+    let unchanged = body.clone();
+    shipped(route, "anthropic/claude-sonnet-5.5").apply(&mut body, "s", None);
+    assert_eq!(body, unchanged);
 }
 
 #[test]
 fn a_requesty_request_carries_nothing_on_any_upstream() {
-    for base in [
-        "https://router.requesty.ai/v1",
-        "https://router.eu.requesty.ai/v1",
-    ] {
+    for base in REQUESTY_HOSTS {
         for model in REQUESTY_ROUTES.map(|(model, _)| model) {
             let mut body = json!({"model": "m"});
             shipped(base, model).apply(&mut body, "s", None);
@@ -100,11 +162,128 @@ const REQUESTY_ROUTES: [(&str, Option<&str>); 5] = [
 
 #[test]
 fn each_requesty_upstream_has_its_own_lifetime() {
-    for (model, lifetime) in REQUESTY_ROUTES {
-        let rules = shipped("https://router.eu.requesty.ai/v1", model);
-        assert_eq!(rules.lifetime(None), lifetime, "{model}");
-        assert_eq!(rules.breakpoint, CacheBreakpoint::Provider, "{model}");
+    for base in REQUESTY_HOSTS {
+        for (model, lifetime) in REQUESTY_ROUTES {
+            let rules = shipped(base, model);
+            assert_eq!(rules.lifetime(None), lifetime, "{base} {model}");
+            assert_eq!(
+                rules.breakpoint,
+                CacheBreakpoint::Provider,
+                "{base} {model}"
+            );
+        }
     }
+}
+
+#[test]
+fn openrouter_marks_each_block_on_alibaba_models_and_keeps_the_session() {
+    for model in OPENROUTER_ALIBABA_MODELS {
+        let rules = shipped("https://openrouter.ai/api/v1", model);
+        assert_eq!(rules.breakpoint, CacheBreakpoint::ClientPerBlock, "{model}");
+        assert_eq!(rules.marker_on, MarkerPlacement::EachBlock, "{model}");
+        assert_eq!(rules.lifetimes, vec![ALIBABA_LIFETIME], "{model}");
+        assert_eq!(
+            rules.min_cacheable_tokens,
+            Some(ALIBABA_MIN_CACHEABLE_TOKENS)
+        );
+        assert_eq!(rules.write_price_share, Some(ALIBABA_WRITE_SHARE));
+        assert_eq!(rules.read_price_share, Some(ALIBABA_READ_SHARE));
+        let mut body = json!({"model": model, "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "q"}
+        ]});
+        rules.apply(&mut body, "s1", None);
+        assert_eq!(body["session_id"], "s1");
+        assert!(body.get("cache_control").is_none(), "{model}");
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": [{"type": "text", "text": "s", "cache_control": ephemeral()}]},
+                {"role": "user", "content": [{"type": "text", "text": "q", "cache_control": ephemeral()}]}
+            ]),
+            "{model}"
+        );
+    }
+    for model in OPENROUTER_ALIBABA_SNAPSHOTS {
+        let rules = shipped("https://openrouter.ai/api/v1", model);
+        assert_eq!(rules.marker, None, "{model}");
+        assert_eq!(rules.session_field.as_deref(), Some("session_id"));
+    }
+}
+
+#[test]
+fn openrouter_states_each_anthropic_model_s_minimum_and_openai_s() {
+    for (minimum, models) in ANTHROPIC_MINIMUMS {
+        for model in models {
+            let rules = shipped("https://openrouter.ai/api/v1", model);
+            assert_eq!(rules.min_cacheable_tokens, Some(minimum), "{model}");
+            assert_eq!(
+                CacheRules {
+                    min_cacheable_tokens: None,
+                    ..rules
+                },
+                shipped("https://openrouter.ai/api/v1", "anthropic/claude"),
+                "{model} keeps the other Anthropic rules"
+            );
+        }
+    }
+    let openai = shipped("https://openrouter.ai/api/v1", "openai/gpt-5.5");
+    assert_eq!(
+        openai.min_cacheable_tokens,
+        Some(OPENROUTER_OPENAI_MIN_CACHEABLE_TOKENS)
+    );
+    assert_eq!(openai.session_field.as_deref(), Some("session_id"));
+    assert_eq!(openai.marker, None);
+}
+
+#[test]
+fn each_block_marking_keeps_every_repeated_message_byte_for_byte() {
+    let rules = rule_set(
+        "- hosts: [h]\n  rules: {marker: {cache_control: {type: ephemeral}}, marker_on: each_block, lifetimes: [5m, 1h]}\n",
+    )
+    .rules
+    .remove(0)
+    .rules;
+    let turn = |n: usize| {
+        let mut messages = vec![json!({"role": "system", "content": "s"})];
+        for i in 0..n {
+            messages.push(json!({"role": "user", "content": format!("q{i}")}));
+            messages.push(json!({"role": "assistant", "content": null,
+                                 "tool_calls": [{"id": format!("c{i}")}]}));
+            messages.push(
+                json!({"role": "tool", "content": [{"type": "text", "text": "r"}],
+                                 "tool_call_id": format!("c{i}")}),
+            );
+            messages.push(json!({"role": "assistant", "content": ""}));
+        }
+        json!({"model": "m", "messages": messages})
+    };
+    let (mut earlier, mut later) = (turn(1), turn(3));
+    rules.apply(&mut earlier, "s", None);
+    rules.apply(&mut later, "s", None);
+    let (earlier, later) = (
+        earlier["messages"].as_array().unwrap().clone(),
+        later["messages"].as_array().unwrap().clone(),
+    );
+    assert_eq!(later[..earlier.len()], earlier[..]);
+    assert_eq!(earlier[2]["content"], json!(null), "no content stays none");
+    assert_eq!(
+        earlier[4]["content"],
+        json!(""),
+        "empty text stays as it is"
+    );
+    assert_eq!(
+        earlier[3]["content"],
+        json!([{"type": "text", "text": "r", "cache_control": ephemeral()}])
+    );
+
+    let mut long = turn(1);
+    rules.apply(&mut long, "s", Some(&rules.lifetimes[1]));
+    assert_eq!(
+        long["messages"][0]["content"][0]["cache_control"]["ttl"],
+        rules.lifetimes[1]
+    );
+    assert!(long.get("cache_control").is_none());
 }
 
 #[test]
@@ -406,6 +585,10 @@ fn malformed_rule_data_is_refused_with_the_field_named() {
         (
             "- hosts: [h]\n  rules: {breakpoint: sometimes}\n",
             "sometimes",
+        ),
+        (
+            "- hosts: [h]\n  rules: {marker_on: everywhere}\n",
+            "everywhere",
         ),
         ("- hosts: [h]\n  rules: {lifetime: \"5m\"}\n", "lifetime"),
         ("- hosts: [h]\n  model: [m]\n", "model"),

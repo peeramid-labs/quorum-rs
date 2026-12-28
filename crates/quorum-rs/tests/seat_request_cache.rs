@@ -28,7 +28,7 @@ struct Route {
     model: &'static str,
 }
 
-const ROUTES: [Route; 11] = [
+const ROUTES: [Route; 13] = [
     Route {
         base_url: "https://openrouter.ai/api/v1",
         model: "qwen/qwen3.6-35b-a3b",
@@ -73,7 +73,19 @@ const ROUTES: [Route; 11] = [
         base_url: "https://api.moonshot.ai/v1",
         model: "kimi-k3.1-pro",
     },
+    Route {
+        base_url: "https://router.requesty.ai/v1",
+        model: "vertex/claude-haiku-5-5@eu",
+    },
+    Route {
+        base_url: "https://openrouter.ai/api/v1",
+        model: "qwen/qwen3.6-plus",
+    },
 ];
+
+/// The OpenRouter route whose upstream caches only blocks that carry a
+/// marker.
+const MARKED_BLOCK_ROUTE: &Route = &ROUTES[12];
 
 fn seat(endpoint: &ScriptedEndpoint, route: &Route, name: &str) -> ProposerEvaluatorAgent {
     let config = AgentConfig {
@@ -197,7 +209,7 @@ async fn each_route_gets_its_marker_and_session_field_on_every_deliberation_requ
 
 /// The cache fields a seat's deliberation requests carry on each route; a
 /// route that caches by itself is sent none.
-const SENT: [(&str, &str, &[&str]); 11] = [
+const SENT: [(&str, &str, &[&str]); 13] = [
     (
         "https://openrouter.ai/api/v1",
         "qwen/qwen3.6-35b-a3b",
@@ -225,6 +237,16 @@ const SENT: [(&str, &str, &[&str]); 11] = [
     ("https://api.deepseek.com", "deepseek-v4-pro", &[]),
     ("https://api.z.ai/api/paas/v4", "glm-5.4", &[]),
     ("https://api.moonshot.ai/v1", "kimi-k3.1-pro", &[]),
+    (
+        "https://router.requesty.ai/v1",
+        "vertex/claude-haiku-5-5@eu",
+        &[],
+    ),
+    (
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen3.6-plus",
+        &["session_id"],
+    ),
 ];
 
 #[tokio::test]
@@ -243,6 +265,35 @@ async fn each_route_s_requests_carry_only_the_cache_fields_it_needs() {
                 .collect();
             assert_eq!(carried, sent, "{base_url} {model}");
         }
+    }
+}
+
+#[tokio::test]
+async fn every_content_block_of_a_deliberation_request_carries_the_block_marker() {
+    let route = MARKED_BLOCK_ROUTE;
+    let rules = CacheRuleRegistry::shipped().rules(route.base_url, route.model);
+    let marker = rules.marker.clone().expect("the route marks blocks");
+    let endpoint = ScriptedEndpoint::start(false).await;
+    run(&endpoint, &[seat(&endpoint, route, "Seat_One")]).await;
+    let bodies = endpoint.bodies();
+    assert_eq!(bodies.len(), 2 * CYCLES as usize);
+    for body in &bodies {
+        assert!(body.get("cache_control").is_none(), "{body}");
+        assert!(body["session_id"].is_string(), "{body}");
+        let mut blocks = 0;
+        for message in body["messages"].as_array().expect("messages") {
+            for block in message["content"].as_array().into_iter().flatten() {
+                for (key, value) in marker.as_object().expect("an object") {
+                    assert_eq!(&block[key], value, "{message}");
+                }
+                blocks += 1;
+            }
+            assert!(
+                !message["content"].is_string(),
+                "text content is a marked block: {message}"
+            );
+        }
+        assert!(blocks > 0, "{body}");
     }
 }
 

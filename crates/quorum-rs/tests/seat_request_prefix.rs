@@ -214,15 +214,23 @@ async fn run_job(path: Path) -> Vec<Sent> {
 }
 
 async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
-    run_job_declaring(config, path, None).await.0
+    run_job_on(config, path, None).await
 }
 
-/// Drives one seat through the whole job; with `declared`, the job declares
-/// the `commit` write tool and the seat calls it first in every phase.
-/// Returns every request and the proposals handed in.
+/// Drives one seat through the whole job with the cache rules of `route`,
+/// when one is named, applied to its requests.
+async fn run_job_on(config: AgentConfig, path: Path, route: Option<&str>) -> Vec<Sent> {
+    run_job_declaring(config, path, route, None).await.0
+}
+
+/// Drives one seat through the whole job with the cache rules of `route`,
+/// when one is named, applied to its requests; with `declared`, the job
+/// declares the `commit` write tool and the seat calls it first in every
+/// phase. Returns every request and the proposals handed in.
 async fn run_job_declaring(
     config: AgentConfig,
     path: Path,
+    route: Option<&str>,
     declared: Option<Arc<Dispatches>>,
 ) -> (Vec<Sent>, Vec<Proposal>) {
     let declare = |mut context: AgentContext| {
@@ -237,13 +245,14 @@ async fn run_job_declaring(
         commit.into_iter().chain(replies).collect()
     };
     let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
+    let mut model =
+        OpenAICompatibleModel::new(endpoint.server.uri(), "scripted-key".to_string(), None);
+    if let Some(route) = route {
+        model = model.with_cache_rules_of(route);
+    }
     let seat = ProposerEvaluatorAgent::new(
         config.clone(),
-        Box::new(OpenAICompatibleModel::new(
-            endpoint.server.uri(),
-            "scripted-key".to_string(),
-            None,
-        )),
+        Box::new(model),
         Box::new(DefaultPromptSet::new()),
         vec![],
         vec![],
@@ -814,9 +823,17 @@ fn stable_prefix(body: &Value) -> (String, Vec<Value>) {
     let all = messages(body);
     let end = all
         .iter()
-        .position(|m| m["content"].as_str().is_some_and(|c| c.contains("<task>")))
+        .position(|m| content_text(m).contains("<task>"))
         .map_or(0, |i| i + 1);
     (serialised(body, "tools"), all[..end].to_vec())
+}
+
+fn content_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        _ => String::new(),
+    }
 }
 
 /// Every request of the job opens with the same tool block, system message
@@ -882,7 +899,8 @@ async fn nous_tool_requests_open_with_one_stable_prefix() {
 /// handler and lands in no proposal.
 async fn assert_a_write_tool_keeps_one_tool_block(path: Path) {
     let handler = Arc::new(Dispatches::default());
-    let (sent, proposals) = run_job_declaring(path.config(), path, Some(handler.clone())).await;
+    let (sent, proposals) =
+        run_job_declaring(path.config(), path, None, Some(handler.clone())).await;
     report(path, &sent);
     let first = stable_prefix(&sent[0].body);
     assert!(!first.1.is_empty(), "the task is in the stable part");
@@ -1205,6 +1223,65 @@ async fn the_xml_and_harmony_strategies_keep_a_phase_s_requests_append_only() {
                 assert_eq!(before[kept..], opening[..], "{at}");
                 assert_eq!(after[..kept], before[..kept], "{at}");
             }
+        }
+    }
+}
+
+/// Gateway routes whose cache rules add a marker to a seat's requests: one
+/// at the top level of the body, one on every content block.
+const MARKED_ROUTES: [(&str, &str); 2] = [
+    (
+        "https://openrouter.ai/api/v1",
+        "anthropic/claude-sonnet-5.5",
+    ),
+    ("https://openrouter.ai/api/v1", "qwen/qwen3.6-plus"),
+];
+
+#[tokio::test]
+async fn a_gateway_route_s_marked_requests_stay_append_only_with_one_stable_prefix() {
+    use quorum_rs::providers::cache_rules::{CacheRuleRegistry, CacheRuleSource, MarkerPlacement};
+    for (route, model) in MARKED_ROUTES {
+        let path = Path::NativeTools;
+        let config = AgentConfig {
+            model_name: model.to_string(),
+            ..path.config()
+        };
+        let sent = run_job_on(config, path, Some(route)).await;
+        report(path, &sent);
+        let rules = CacheRuleRegistry::shipped().rules(route, model);
+        let marker = rules.marker.clone().expect("the route marks its requests");
+        for request in &sent {
+            let carried = match rules.marker_on {
+                MarkerPlacement::Request => marker
+                    .as_object()
+                    .expect("an object")
+                    .iter()
+                    .all(|(key, value)| request.body.get(key) == Some(value)),
+                MarkerPlacement::EachBlock => messages(&request.body)
+                    .iter()
+                    .all(|m| !m["content"].as_str().is_some_and(|t| !t.is_empty())),
+            };
+            assert!(carried, "{route} {model}: {}", request.body);
+        }
+        for pair in sent.windows(2) {
+            if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
+                assert_extends(&pair[0], &pair[1]);
+            }
+        }
+        let first = stable_prefix(&sent[0].body);
+        assert!(
+            !first.1.is_empty(),
+            "{route}: the task is in the stable part"
+        );
+        for request in &sent {
+            assert_eq!(
+                stable_prefix(&request.body),
+                first,
+                "{route} {model} cycle {} {} step {}",
+                request.cycle,
+                request.phase,
+                request.step
+            );
         }
     }
 }

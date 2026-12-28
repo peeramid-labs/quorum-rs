@@ -174,6 +174,10 @@ byte the same:
 - **The route's cache rules.** Where a route needs a marker to cache, or keeps
   a conversation on one upstream by a session field, each deliberation request
   carries them; the session field holds an opaque id of the seat and the job.
+  A rule's `marker_on` puts the marker at the top level of the body or on
+  every content block of every message; marking every block marks the same
+  blocks of each repeated message, so each request of a phase still starts
+  with the previous one, byte for byte.
 
 The cache use is reported on the telemetry stream. Each request's
 `llm_request_complete` event says whether a cached read of the opening was
@@ -254,13 +258,19 @@ cache_rules:
         read_renews_lifetime: true
 ```
 
-The shipped rules for each provider's own OpenAI-compatible endpoint are the
-ones its documentation states. Price shares are against plain input; a dash
+The shipped rules for each gateway and each provider's own OpenAI-compatible
+endpoint are the ones its documentation states. Price shares are against plain input; a dash
 is a fact the documentation leaves open or states only per model elsewhere,
 and the rules hold it as unknown.
 
 | Provider | Hosts | What the request carries | Lifetime | Minimum | Write / read | Cached count |
 |---|---|---|---|---|---|---|
+| OpenRouter, `anthropic/*` | `openrouter.ai`, `*.openrouter.ai` | top-level `cache_control` `{"type": "ephemeral"}`, with `ttl` when the lifetime asked for is the hour, and `session_id` | 5 min or 1 h | 512 to 4,096 by model | 1.25 (2 for the hour) / 0.1 | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
+| OpenRouter, Alibaba (`qwen/qwen3-max`, `qwen/qwen-plus`, `qwen/qwen3.6-plus`, `qwen/qwen3-coder-plus`, `qwen/qwen3-coder-flash`, `deepseek/deepseek-v3.2`) | `openrouter.ai`, `*.openrouter.ai` | `cache_control` `{"type": "ephemeral"}` on every content block, and `session_id` | 5 min | 1,024 | 1.25 / 0.1 | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
+| OpenRouter, OpenAI | `openrouter.ai`, `*.openrouter.ai` | `session_id` | – | 1,024 | – | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
+| OpenRouter, other models | `openrouter.ai`, `*.openrouter.ai` | `session_id` | – | – | – | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
+| Requesty | `router.requesty.ai`, `router.eu.requesty.ai` | nothing: Requesty caches on every upstream by itself | 10 min on `azure/*` and `openai/*`; 335 s on `sference/*` and 332 s on `nebius/*`, measured lower bounds; 5 min on Claude models elsewhere | – | – / 1 on `nebius/*` | `prompt_tokens_details.cached_tokens`, `.caching_tokens` for writes |
+| Phala | `inference.phala.com` | nothing | – | – | the model's `pricing.input_cache_read` | `prompt_tokens_details.cached_tokens` |
 | Anthropic | `api.anthropic.com` | nothing: the compatible endpoint caches nothing | – | – | – | none |
 | OpenAI, GPT-5.6 and later | `api.openai.com` | nothing | 30 min, renewed by a read | 1,024 | 1.25 / 0.1 (0.05 on GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Sol and Terra) | `prompt_tokens_details.cached_tokens` |
 | OpenAI, earlier models | `api.openai.com` | nothing | 10 min | – | 1 / – | `prompt_tokens_details.cached_tokens` |
@@ -272,7 +282,8 @@ and the rules hold it as unknown.
 Anthropic's compatible endpoint states that prompt caching is supported only
 on the native Claude API, and it returns `prompt_tokens_details` empty, so a
 Claude seat on it reads nothing from cache and its requests report no cached
-count. Model Studio also offers an explicit cache, a `cache_control` marker
+count. Requesty sells the hour on Anthropic and Vertex through a `ttl` on a
+block marker; its rules send no marker and offer no hour. Model Studio also offers an explicit cache, a `cache_control` marker
 on a message block with a five-minute lifetime; a seat uses the implicit one,
 which needs no marker. The Z.ai caching page bills a hit at "usually 50%" of
 input while its pricing table lists GLM-5.4's cached input at under a fifth,
