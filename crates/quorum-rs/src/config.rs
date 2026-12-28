@@ -77,6 +77,9 @@ pub struct ProviderEntry {
     pub base_url: String,
     #[serde(default)]
     pub api_key: String,
+    /// The request dialect of the endpoint: `anthropic` for Anthropic's
+    /// Messages API, `vllm`, `vllm_xml_responses`, `gpt-oss` (alias
+    /// `harmony`); any other value or none is chat completions.
     #[serde(default)]
     pub engine: Option<String>,
     /// Max in-flight requests to this endpoint, shared by every agent using

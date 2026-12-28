@@ -164,6 +164,12 @@ pub trait ChatStrategy: Send + Sync {
     fn provider_usage(&self, _response: &serde_json::Value) -> ProviderUsage {
         ProviderUsage::default()
     }
+
+    /// Headers every request carries beside authorisation and the content
+    /// type.
+    fn headers(&self) -> &[(&'static str, &'static str)] {
+        &[]
+    }
 }
 
 /// Remove a `service_tier` async-openai cannot deserialize. Its enum knows
@@ -262,7 +268,6 @@ mod tests {
         let strategy = DefaultStrategy;
         assert!(strategy.supports_streaming());
     }
-
     #[test]
     fn request_overrides_default() {
         let overrides = RequestOverrides::default();

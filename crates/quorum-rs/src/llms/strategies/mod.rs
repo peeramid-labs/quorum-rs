@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+pub mod anthropic;
 pub mod harmony;
 pub mod native;
 pub mod xml_regex;
@@ -61,6 +62,7 @@ impl StrategyResolver {
                 "vllm_responses".to_string(),
             ))),
             Some("gpt-oss") | Some("harmony") => Arc::new(harmony::HarmonyStrategy),
+            Some("anthropic") => Arc::new(anthropic::AnthropicMessagesStrategy),
             // Pass the engine string to NativeStrategy so it can handle minor quirks (e.g. Cloudflare vs Together)
             Some(other) => Arc::new(native::NativeStrategy::new(other)),
             None => Arc::new(native::NativeStrategy::default()),
@@ -176,6 +178,12 @@ mod tests {
         // None -> Native
         let strategy = StrategyResolver::resolve(None);
         assert!(strategy.supports_streaming());
+        assert!(strategy.headers().is_empty());
+
+        // Anthropic -> the Messages API
+        let strategy = StrategyResolver::resolve(Some("anthropic"));
+        assert_eq!(strategy.endpoint_suffix(), "/messages");
+        assert!(!strategy.supports_streaming());
     }
 
     #[test]

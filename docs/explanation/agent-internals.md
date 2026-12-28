@@ -388,6 +388,7 @@ The `OpenAICompatibleModel` delegates provider-specific quirks to strategy imple
 | `NativeStrategy` | Default for most providers | Standard tool calling API, handles Cloudflare/vLLM/Together quirks |
 | `HarmonyStrategy` | gpt-oss via `harmony` engine | Encodes tool schemas into system prompt for models without native tool support |
 | `XmlRegexStrategy` | vLLM with `guided_regex` | Uses XML-based tool calling with regex-guided decoding |
+| `AnthropicMessagesStrategy` | A provider entry with `engine: anthropic`, such as Anthropic's own API at `https://api.anthropic.com/v1` | Sends the request to the Messages API (`/v1/messages`) and reads the answer back as a chat completion: the leading system messages become `system` blocks, each other message one turn, tool calls `tool_use` and tool results `tool_result` blocks. `reasoning_effort` becomes `output_config.effort`; usage counts every input token in `prompt_tokens`, `cache_read_input_tokens` as cached reads and `cache_creation_input_tokens` as writes |
 
 ## Rust Configuration Types
 
@@ -431,6 +432,6 @@ The agent contract is defined by traits in `quorum_rs::agents` and friends. The 
 | `UserToolHandlerTrait` | `UserToolHandler` |
 | `UserToolHandlerFactory` | `NatsUserToolHandlerFactory` |
 | `ChatCapable` | `ProposerEvaluatorAgent` (via `impl ChatCapable`) |
-| `ChatStrategy` | `NativeStrategy`, `HarmonyStrategy`, `XmlRegexStrategy` |
+| `ChatStrategy` | `NativeStrategy`, `HarmonyStrategy`, `XmlRegexStrategy`, `AnthropicMessagesStrategy` |
 
 Custom agents can implement `NsedAgent` directly. To start from a ready-made ReAct loop with rate-limited LLM access, default prompts, and built-in tools, use `ProposerEvaluatorAgent` (see [`how-to/agent-development.md`](../how-to/agent-development.md)).

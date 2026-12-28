@@ -286,9 +286,12 @@ impl AiModel for OpenAICompatibleModel {
             }
 
             // Manually build request to include patched body
-            let response = self
-                .client
-                .post(&endpoint)
+            let response = strategy
+                .headers()
+                .iter()
+                .fold(self.client.post(&endpoint), |request, (name, value)| {
+                    request.header(*name, *value)
+                })
                 .bearer_auth(&self.api_key)
                 .header("Content-Type", "application/json")
                 .body(request_body.clone())
