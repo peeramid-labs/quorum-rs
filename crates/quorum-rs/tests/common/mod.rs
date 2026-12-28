@@ -1,5 +1,6 @@
-//! A scripted chat-completions endpoint for tests that drive a hosted seat
-//! through the real `OpenAICompatibleModel`.
+//! A scripted endpoint for tests that drive a hosted seat through the real
+//! `OpenAICompatibleModel`, answering on the chat-completions wire or on
+//! Anthropic's Messages wire.
 //!
 //! The endpoint answers each request with the next scripted reply and keeps
 //! every request body it received, so a test reads what the request builders
@@ -47,6 +48,7 @@ pub struct ScriptedEndpoint {
 struct Responder {
     state: Arc<Mutex<State>>,
     text_calls: bool,
+    messages_wire: bool,
 }
 
 impl Respond for Responder {
@@ -93,6 +95,13 @@ impl Respond for Responder {
             message["tool_calls"] = tool_calls;
         }
         let prompt_tokens = prompt_chars / CHARS_PER_TOKEN;
+        if self.messages_wire {
+            return ResponseTemplate::new(200).set_body_json(messages_answer(
+                &message,
+                prompt_tokens,
+                cached / CHARS_PER_TOKEN,
+            ));
+        }
         ResponseTemplate::new(200).set_body_json(json!({
             "id": "scripted",
             "object": "chat.completion",
@@ -109,15 +118,63 @@ impl Respond for Responder {
     }
 }
 
+/// A chat-completions reply message as a Messages API answer, its usage in
+/// the API's split: `input_tokens` counts what was not read from cache.
+fn messages_answer(message: &Value, prompt_tokens: usize, cached_tokens: usize) -> Value {
+    let mut content: Vec<Value> = message["content"]
+        .as_str()
+        .map(|text| json!({"type": "text", "text": text}))
+        .into_iter()
+        .collect();
+    for call in message["tool_calls"].as_array().into_iter().flatten() {
+        let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+        content.push(json!({
+            "type": "tool_use",
+            "id": call["id"],
+            "name": call["function"]["name"],
+            "input": serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null),
+        }));
+    }
+    let stop_reason = if message["tool_calls"].is_null() {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({
+        "id": "scripted",
+        "type": "message",
+        "role": "assistant",
+        "model": "scripted",
+        "content": content,
+        "stop_reason": stop_reason,
+        "usage": {
+            "input_tokens": prompt_tokens - cached_tokens,
+            "output_tokens": 10,
+            "cache_read_input_tokens": cached_tokens,
+            "cache_creation_input_tokens": 0
+        }
+    })
+}
+
 impl ScriptedEndpoint {
     /// Starts an endpoint; `text_calls` writes tool calls into the reply text.
     pub async fn start(text_calls: bool) -> Self {
+        Self::mount(text_calls, false).await
+    }
+
+    /// Starts an endpoint that answers on Anthropic's Messages wire.
+    pub async fn start_messages() -> Self {
+        Self::mount(false, true).await
+    }
+
+    async fn mount(text_calls: bool, messages_wire: bool) -> Self {
         let server = MockServer::start().await;
         let state = Arc::new(Mutex::new(State::default()));
         Mock::given(method("POST"))
             .respond_with(Responder {
                 state: state.clone(),
                 text_calls,
+                messages_wire,
             })
             .mount(&server)
             .await;
@@ -136,11 +193,12 @@ impl ScriptedEndpoint {
 }
 
 /// The part of a body a provider's prompt cache is keyed on: the tool block,
-/// then the messages.
+/// the system blocks of a Messages body, then the messages.
 pub fn prompt_text(body: &Value) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
         serialised(body, "tools"),
+        serialised(body, "system"),
         serialised(body, "messages")
     )
 }

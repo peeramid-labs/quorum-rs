@@ -170,6 +170,10 @@ pub trait ChatStrategy: Send + Sync {
     fn headers(&self) -> &[(&'static str, &'static str)] {
         &[]
     }
+
+    /// Marks in a prepared body, after the route's cache rules added their
+    /// top-level marker, the blocks the provider caches.
+    fn mark_cache_prefix(&self, _body: &mut serde_json::Value) {}
 }
 
 /// Remove a `service_tier` async-openai cannot deserialize. Its enum knows

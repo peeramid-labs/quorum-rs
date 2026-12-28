@@ -305,6 +305,24 @@ async fn a_longer_conversation_keeps_every_earlier_turn_byte_for_byte() {
     assert_eq!(earlier["tools"], later["tools"]);
 }
 
+#[tokio::test]
+async fn the_top_level_marker_also_marks_the_end_of_the_opening() {
+    let marker = json!({"type": "ephemeral", "ttl": "1h"});
+    let mut body = prepare(&request(tool_loop()), None).await;
+    body["cache_control"] = marker.clone();
+    AnthropicMessagesStrategy.mark_cache_prefix(&mut body);
+    assert_eq!(body["messages"][0]["content"][0]["cache_control"], marker);
+    assert_eq!(body.to_string().matches("\"cache_control\"").count(), 2);
+}
+
+#[tokio::test]
+async fn a_body_without_a_top_level_marker_is_left_as_prepared() {
+    let prepared = prepare(&request(tool_loop()), None).await;
+    let mut body = prepared.clone();
+    AnthropicMessagesStrategy.mark_cache_prefix(&mut body);
+    assert_eq!(body, prepared);
+}
+
 const TOOL_ANSWER: &str = r#"{
     "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-model",
     "content": [

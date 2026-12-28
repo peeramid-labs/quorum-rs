@@ -438,6 +438,111 @@ cache_rules:
     assert!(body["conversation"].is_string(), "{body}");
 }
 
+/// Anthropic's own API, served by the Messages strategy.
+mod messages_route {
+    use super::*;
+
+    const ROUTE: Route = Route {
+        base_url: "https://api.anthropic.com/v1",
+        model: "claude-sonnet-5-5",
+    };
+
+    fn messages_seat(
+        endpoint: &ScriptedEndpoint,
+        lifetime: Option<&str>,
+    ) -> ProposerEvaluatorAgent {
+        let config = AgentConfig {
+            name: "Seat_Messages".to_string(),
+            provider_id: "scripted".to_string(),
+            model_name: ROUTE.model.to_string(),
+            use_streaming: false,
+            max_retries: Some(3),
+            ..Default::default()
+        };
+        ProposerEvaluatorAgent::new(
+            config,
+            Box::new(
+                OpenAICompatibleModel::new(
+                    endpoint.server.uri(),
+                    "scripted-key".to_string(),
+                    Some("anthropic".to_string()),
+                )
+                .with_cache_rules_of(ROUTE.base_url)
+                .with_cache_lifetime(lifetime.map(str::to_string)),
+            ),
+            Box::new(DefaultPromptSet::new()),
+            vec![],
+            vec![],
+        )
+    }
+
+    /// The marker of every request, top level and on the end of the
+    /// opening, for a seat on a route entry with `lifetime`.
+    async fn markers(lifetime: Option<&str>) -> Vec<(Value, Value)> {
+        let endpoint = ScriptedEndpoint::start_messages().await;
+        run(&endpoint, &[messages_seat(&endpoint, lifetime)]).await;
+        endpoint
+            .bodies()
+            .iter()
+            .map(|body| {
+                let opening = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.iter().find(|m| m["role"] == "user"))
+                    .and_then(|m| m["content"].as_array()?.last().cloned())
+                    .unwrap_or(Value::Null);
+                (
+                    body["cache_control"].clone(),
+                    opening["cache_control"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_entry_s_lifetime_is_the_lifetime_of_both_markers() {
+        let rules = CacheRuleRegistry::shipped()
+            .rules(&format!("{}/messages", ROUTE.base_url), ROUTE.model);
+        let offered: Vec<Option<&str>> = rules.lifetimes.iter().map(|l| Some(l.as_str())).collect();
+        assert!(offered.len() > 1, "the route offers a longer lifetime");
+        for lifetime in [None].into_iter().chain(offered.into_iter().skip(1)) {
+            let mut expected = json!({});
+            rules.apply(&mut expected, "", lifetime);
+            assert!(
+                expected["cache_control"].is_object(),
+                "the route names a marker"
+            );
+            let sent = markers(lifetime).await;
+            assert_eq!(sent.len(), 2 * CYCLES as usize);
+            for (top, opening) in sent {
+                assert_eq!(top, expected["cache_control"], "{lifetime:?}");
+                assert_eq!(opening, expected["cache_control"], "{lifetime:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_at_the_host_on_chat_completions_carries_no_marker() {
+        let endpoint = ScriptedEndpoint::start(false).await;
+        run(&endpoint, &[seat(&endpoint, &ROUTE, "Seat_Compatible")]).await;
+        let bodies = endpoint.bodies();
+        assert_eq!(bodies.len(), 2 * CYCLES as usize);
+        for body in &bodies {
+            assert!(!body.to_string().contains("cache_control"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_chat_carries_no_marker() {
+        let endpoint = ScriptedEndpoint::start_messages().await;
+        endpoint.script([Reply::Text("hello".to_string())]);
+        let seat = messages_seat(&endpoint, None);
+        ChatCapable::chat(&seat, vec![])
+            .await
+            .expect("the chat is answered");
+        assert!(!endpoint.bodies()[0].to_string().contains("cache_control"));
+    }
+}
+
 mod tracking {
     use async_openai::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestSystemMessage,
@@ -492,6 +597,25 @@ mod tracking {
         opening: &str,
         working: &str,
     ) -> CacheReport {
+        send_as(model, session, "system", opening, working).await
+    }
+
+    async fn send_with_system(
+        model: &OpenAICompatibleModel,
+        session: &str,
+        system: &str,
+        opening: &str,
+    ) -> CacheReport {
+        send_as(model, session, system, opening, "round 4").await
+    }
+
+    async fn send_as(
+        model: &OpenAICompatibleModel,
+        session: &str,
+        system: &str,
+        opening: &str,
+        working: &str,
+    ) -> CacheReport {
         let agent = AgentConfig {
             name: "Seat_Track".to_string(),
             model_name: "m".to_string(),
@@ -501,7 +625,7 @@ mod tracking {
         };
         let messages: Vec<ChatCompletionRequestMessage> = vec![
             ChatCompletionRequestSystemMessage {
-                content: "system".to_string().into(),
+                content: system.to_string().into(),
                 ..Default::default()
             }
             .into(),
@@ -571,6 +695,52 @@ mod tracking {
 
         let unreported = send(&silent, session, &cacheable("search"), "round 4").await;
         assert_eq!(unreported.outcome, CacheOutcome::NotReported);
+    }
+
+    /// A Messages answer with this usage block.
+    async fn messages_provider(usage: Value) -> (MockServer, OpenAICompatibleModel) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "recorded", "type": "message", "role": "assistant", "model": "m",
+                "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                "usage": usage
+            })))
+            .mount(&server)
+            .await;
+        let model = OpenAICompatibleModel::new(
+            server.uri(),
+            "scripted-key".to_string(),
+            Some("anthropic".to_string()),
+        )
+        .with_cache_rules_of("https://api.anthropic.com/v1");
+        (server, model)
+    }
+
+    #[tokio::test]
+    async fn the_messages_route_s_cached_reads_settle_the_expectation() {
+        let read = |n: u32| {
+            json!({"input_tokens": 40, "output_tokens": 5,
+                   "cache_read_input_tokens": n, "cache_creation_input_tokens": 0})
+        };
+        let ((_a, unread), (_b, cached)) = (
+            messages_provider(read(0)).await,
+            messages_provider(read(2048)).await,
+        );
+        let session = "tracking-messages";
+        let opening = cacheable("sort");
+        let first = send(&unread, session, &opening, "round 1").await;
+        assert_eq!(first.outcome, CacheOutcome::NotExpected);
+        let again = send(&cached, session, &opening, "round 2").await;
+        assert_eq!(again.outcome, CacheOutcome::ReadAsExpected);
+        let missed = send(&unread, session, &opening, "round 3").await;
+        assert_eq!(missed.outcome, CacheOutcome::ExpectedNotRead);
+        let changed_system = send_with_system(&cached, session, "other", &opening).await;
+        assert_eq!(
+            changed_system.expectation.reason,
+            Some(CacheMissReason::OpeningChanged),
+            "the system blocks are part of the opening"
+        );
     }
 
     #[tokio::test]

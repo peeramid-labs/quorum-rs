@@ -155,13 +155,14 @@ impl CacheRules {
     }
 }
 
-/// A source of cache rules: given a route's base URL and a model, the rules
-/// of that route, when the source covers it. Register one in front of the
+/// A source of cache rules: given the endpoint a route's requests are sent
+/// to and a model, the rules of that route, when the source covers it. Register one in front of the
 /// shipped rules with
 /// [`ProviderRegistry::register_cache_rules`](crate::providers::ProviderRegistry::register_cache_rules).
 pub trait CacheRuleSource: Send + Sync + std::fmt::Debug {
-    /// The rules of the route at `base_url` for `model`, or `None` when this
-    /// source does not cover the route. A seat with no base URL, such as one
+    /// The rules of the route at `base_url`, a base URL or the endpoint a
+    /// request is sent to, for `model`, or `None` when this source does not
+    /// cover the route. A seat with no base URL, such as one
     /// that runs a CLI, passes its provider type as `base_url`.
     fn rules_for(&self, base_url: &str, model: &str) -> Option<CacheRules>;
 
@@ -179,6 +180,9 @@ pub struct CacheRule {
     /// Patterns for the host of a route's base URL, or for the provider type
     /// of a seat with no base URL; `*` stands for any run of characters.
     pub hosts: Vec<String>,
+    /// Patterns for the path of the endpoint a request is sent to, such as
+    /// `*/messages`; an empty list covers every path.
+    pub paths: Vec<String>,
     /// Patterns for the model id; an empty list covers every model.
     pub models: Vec<String>,
     /// The rules of the routes this entry covers.
@@ -189,6 +193,8 @@ pub struct CacheRule {
 #[serde(deny_unknown_fields)]
 struct RawCacheRule {
     hosts: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
     #[serde(default)]
     models: Vec<String>,
     #[serde(default)]
@@ -201,6 +207,9 @@ impl TryFrom<RawCacheRule> for CacheRule {
     fn try_from(raw: RawCacheRule) -> Result<Self, String> {
         if raw.hosts.is_empty() || raw.hosts.iter().any(String::is_empty) {
             return Err("a cache rule needs `hosts`, a list of non-empty patterns".into());
+        }
+        if raw.paths.iter().any(String::is_empty) {
+            return Err("a cache rule's `paths` holds an empty pattern".into());
         }
         if raw.models.iter().any(String::is_empty) {
             return Err("a cache rule's `models` holds an empty pattern".into());
@@ -245,6 +254,7 @@ impl TryFrom<RawCacheRule> for CacheRule {
         }
         Ok(Self {
             hosts: raw.hosts,
+            paths: raw.paths,
             models: raw.models,
             rules: raw.rules,
         })
@@ -252,8 +262,9 @@ impl TryFrom<RawCacheRule> for CacheRule {
 }
 
 impl CacheRule {
-    fn covers(&self, host: &str, model: &str) -> bool {
+    fn covers(&self, host: &str, path: &str, model: &str) -> bool {
         self.hosts.iter().any(|p| glob(p, host))
+            && (self.paths.is_empty() || self.paths.iter().any(|p| glob(p, path)))
             && (self.models.is_empty() || self.models.iter().any(|p| glob(p, model)))
     }
 }
@@ -283,10 +294,10 @@ impl CacheRuleSet {
 
 impl CacheRuleSource for CacheRuleSet {
     fn rules_for(&self, base_url: &str, model: &str) -> Option<CacheRules> {
-        let host = host_of(base_url);
+        let (host, path) = (host_of(base_url), path_of(base_url));
         self.rules
             .iter()
-            .find(|rule| rule.covers(host, model))
+            .find(|rule| rule.covers(host, path, model))
             .map(|rule| rule.rules.clone())
     }
 }
@@ -357,6 +368,18 @@ fn host_of(base_url: &str) -> &str {
         .nth(1)
         .unwrap_or(base_url)
         .split('/')
+        .next()
+        .unwrap_or_default()
+}
+
+/// The path of `base_url` without its query, or an empty path when
+/// `base_url` names no scheme or no path.
+fn path_of(base_url: &str) -> &str {
+    let after_scheme = base_url.split("://").nth(1).unwrap_or_default();
+    after_scheme
+        .find('/')
+        .map_or("", |at| &after_scheme[at..])
+        .split('?')
         .next()
         .unwrap_or_default()
 }

@@ -30,6 +30,31 @@ mod stated {
     pub const MOONSHOT_CACHE_WRITE_MODELS: [&str; 3] =
         ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"];
     pub const OPENROUTER_ANTHROPIC_WRITE_SHARE: f64 = 1.25;
+    pub const ANTHROPIC_WRITE_SHARE: f64 = 1.25;
+    /// "Cache write tokens with a 1-hour TTL are 2 times the base input
+    /// tokens price".
+    pub const ANTHROPIC_HOUR_WRITE_SHARE: f64 = 2.0;
+    pub const ANTHROPIC_READ_SHARE: f64 = 0.1;
+    pub const ANTHROPIC_READ_SHARES_BY_MODEL: [(f64, &[&str]); 2] = [
+        (
+            0.025,
+            &[
+                "claude-fable-5-2",
+                "claude-mythos-5-2",
+                "claude-fable-5-1",
+                "claude-mythos-5-1",
+            ],
+        ),
+        (
+            0.05,
+            &[
+                "claude-opus-5-6",
+                "claude-opus-5-5",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5",
+            ],
+        ),
+    ];
     pub const OPENROUTER_ANTHROPIC_READ_SHARE: f64 = 0.1;
     /// "Cache writes (1-hour TTL): charged at 2x".
     pub const OPENROUTER_ANTHROPIC_HOUR_WRITE_SHARE: f64 = 2.0;
@@ -407,6 +432,79 @@ fn anthropic_s_compatible_endpoint_caches_nothing_and_carries_nothing() {
 }
 
 #[test]
+fn anthropic_s_compatible_endpoint_path_caches_nothing() {
+    let rules = shipped(
+        "https://api.anthropic.com/v1/chat/completions",
+        "claude-sonnet-5-5",
+    );
+    assert_eq!(rules.breakpoint, CacheBreakpoint::Unavailable);
+    assert_eq!(rules.marker, None);
+}
+
+#[test]
+fn anthropic_s_messages_endpoint_takes_the_top_level_marker_and_both_lifetimes() {
+    let rules = shipped("https://api.anthropic.com/v1/messages", "claude-haiku-5-5");
+    assert_eq!(rules.breakpoint, CacheBreakpoint::RouterOnRequest);
+    assert_eq!(rules.marker, Some(json!({"cache_control": ephemeral()})));
+    assert_eq!(rules.marker_on, MarkerPlacement::Request);
+    assert_eq!(
+        rules.lifetimes,
+        vec![ANTHROPIC_LIFETIME, ANTHROPIC_LONG_LIFETIME]
+    );
+    assert_eq!(rules.write_price_share, Some(ANTHROPIC_WRITE_SHARE));
+    assert_eq!(
+        rules.write_price_share_at(Some(ANTHROPIC_LONG_LIFETIME)),
+        Some(ANTHROPIC_HOUR_WRITE_SHARE)
+    );
+    assert_eq!(rules.read_price_share, Some(ANTHROPIC_READ_SHARE));
+    assert_eq!(rules.read_renews_lifetime, Some(true));
+    assert_eq!(rules.session_field, None);
+    let mut body = json!({"model": "m"});
+    rules.apply(&mut body, "s", Some(ANTHROPIC_LONG_LIFETIME));
+    assert_eq!(
+        body,
+        json!({"model": "m", "cache_control": {"type": "ephemeral", "ttl": ANTHROPIC_LONG_LIFETIME}})
+    );
+}
+
+#[test]
+fn anthropic_s_messages_endpoint_states_each_model_s_read_share() {
+    for (share, models) in ANTHROPIC_READ_SHARES_BY_MODEL {
+        for model in models {
+            let rules = shipped("https://api.anthropic.com/v1/messages", model);
+            assert_eq!(rules.read_price_share, Some(share), "{model}");
+            assert_eq!(rules.write_price_share, Some(ANTHROPIC_WRITE_SHARE));
+            assert_eq!(
+                rules.write_price_share_at(Some(ANTHROPIC_LONG_LIFETIME)),
+                Some(ANTHROPIC_HOUR_WRITE_SHARE),
+                "{model}"
+            );
+            assert_eq!(rules.breakpoint, CacheBreakpoint::RouterOnRequest);
+        }
+    }
+}
+
+#[test]
+fn a_rule_with_paths_covers_only_endpoints_whose_path_matches() {
+    let set = rule_set(
+        r#"
+- hosts: ["llm.example.test"]
+  paths: ["*/generate"]
+  rules: {session_field: conversation}
+"#,
+    );
+    let covered = set.rules_for("https://llm.example.test/v2/generate", "m");
+    assert_eq!(covered, Some(set.rules[0].rules.clone()));
+    for other in [
+        "https://llm.example.test/v2/chat/completions",
+        "https://llm.example.test",
+        "llm.example.test",
+    ] {
+        assert_eq!(set.rules_for(other, "m"), None, "{other}");
+    }
+}
+
+#[test]
 fn openai_from_gpt_5_6_caches_thirty_minutes_without_a_key() {
     for model in ["gpt-5.6", "gpt-5.6-mini", "gpt-6.2", "gpt-6.2-sol"] {
         let rules = shipped("https://api.openai.com/v1", model);
@@ -652,6 +750,7 @@ fn malformed_rule_data_is_refused_with_the_field_named() {
         ),
         ("- hosts: [h]\n  rules: {lifetime: \"5m\"}\n", "lifetime"),
         ("- hosts: [h]\n  model: [m]\n", "model"),
+        ("- hosts: [h]\n  paths: [\"\"]\n", "paths"),
     ] {
         let err = serde_yaml::from_str::<CacheRuleSet>(yaml)
             .expect_err(yaml)

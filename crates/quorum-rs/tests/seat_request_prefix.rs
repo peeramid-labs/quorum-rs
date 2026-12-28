@@ -28,11 +28,18 @@ use quorum_rs::agents::{
 };
 use quorum_rs::llms::OpenAICompatibleModel;
 use quorum_rs::prompts::defaults::DefaultPromptSet;
+use quorum_rs::providers::cache_rules::{CacheRuleSet, CacheRuleSource};
 
 const TASK: &str = "Choose a sorting algorithm for a list of a million integers.";
 const CYCLES: u32 = 3;
 const SESSION: &str = "job-prefix-3c";
 const ISSUED_AT: &str = "2026-12-24";
+
+const MESSAGES_ROUTE: &str = "https://api.anthropic.com/v1";
+
+/// "You can define up to 4 cache breakpoints"
+/// (<https://platform.claude.com/docs/en/build-with-claude/prompt-caching>).
+const MESSAGES_BREAKPOINT_LIMIT: usize = 4;
 
 /// The ways a hosted seat builds and sends a request.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +52,8 @@ enum Path {
     TextTools,
     /// Tools described in the system message in the Nous format.
     NousTools,
+    /// Native tool calls on Anthropic's Messages wire.
+    MessagesApi,
 }
 
 impl Path {
@@ -62,7 +71,7 @@ impl Path {
             ..Default::default()
         };
         match self {
-            Path::NativeTools => {}
+            Path::NativeTools | Path::MessagesApi => {}
             Path::MergedSystemPrompt => config.merge_system_prompt = true,
             Path::TextTools => config.disable_native_tools = true,
             Path::NousTools => {
@@ -71,6 +80,26 @@ impl Path {
             }
         }
         config
+    }
+
+    async fn endpoint(self) -> ScriptedEndpoint {
+        match self {
+            Path::MessagesApi => ScriptedEndpoint::start_messages().await,
+            _ => ScriptedEndpoint::start(self.text_calls()).await,
+        }
+    }
+
+    fn model(self, endpoint: &ScriptedEndpoint) -> OpenAICompatibleModel {
+        let uri = endpoint.server.uri();
+        match self {
+            Path::MessagesApi => OpenAICompatibleModel::new(
+                uri,
+                "scripted-key".to_string(),
+                Some("anthropic".into()),
+            )
+            .with_cache_rules_of(MESSAGES_ROUTE),
+            _ => OpenAICompatibleModel::new(uri, "scripted-key".to_string(), None),
+        }
     }
 }
 
@@ -244,9 +273,8 @@ async fn run_job_declaring(
         let commit = declared.as_ref().map(|_| commit_call(path, phase, cycle));
         commit.into_iter().chain(replies).collect()
     };
-    let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
-    let mut model =
-        OpenAICompatibleModel::new(endpoint.server.uri(), "scripted-key".to_string(), None);
+    let endpoint = path.endpoint().await;
+    let mut model = path.model(&endpoint);
     if let Some(route) = route {
         model = model.with_cache_rules_of(route);
     }
@@ -966,14 +994,21 @@ async fn nous_tool_requests_keep_one_tool_block_with_a_write_tool() {
 
 #[tokio::test]
 async fn a_seat_reports_the_cached_input_its_provider_counted() {
-    let endpoint = ScriptedEndpoint::start(false).await;
+    assert_the_seat_reports_the_cached_input(Path::NativeTools).await;
+}
+
+/// The Messages API counts cached reads apart from `input_tokens`; the seat
+/// reports them as cached input all the same.
+#[tokio::test]
+async fn a_messages_seat_reports_the_cached_input_its_provider_counted() {
+    assert_the_seat_reports_the_cached_input(Path::MessagesApi).await;
+}
+
+async fn assert_the_seat_reports_the_cached_input(path: Path) {
+    let endpoint = path.endpoint().await;
     let seat = ProposerEvaluatorAgent::new(
-        Path::NativeTools.config(),
-        Box::new(OpenAICompatibleModel::new(
-            endpoint.server.uri(),
-            "scripted-key".to_string(),
-            None,
-        )),
+        path.config(),
+        Box::new(path.model(&endpoint)),
         Box::new(DefaultPromptSet::new()),
         vec![],
         vec![],
@@ -1008,6 +1043,89 @@ async fn a_seat_reports_the_cached_input_its_provider_counted() {
         "the evaluation repeats the proposal's requests"
     );
     assert_eq!(reported, Some(counted));
+}
+
+fn messages_marker(model: &str) -> Value {
+    let mut body = json!({});
+    CacheRuleSet::shipped()
+        .rules(&format!("{MESSAGES_ROUTE}/messages"), model)
+        .apply(&mut body, "", None);
+    body["cache_control"].clone()
+}
+
+/// The last block of the first user turn: the end of the opening.
+fn opening_block(body: &Value) -> Value {
+    messages(body)
+        .iter()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_array()?.last().cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Across three cycles, every Messages request carries the route's marker at
+/// the top level and on the end of the opening, within the API's breakpoint
+/// limit; the tools, the system blocks and the opening are the same bytes in
+/// every request, and inside a phase each request is the previous one plus
+/// new turns.
+#[tokio::test]
+async fn messages_requests_mark_one_stable_opening_and_stay_append_only() {
+    let path = Path::MessagesApi;
+    let sent = run_job(path).await;
+    report(path, &sent);
+    let marker = messages_marker(&path.config().model_name);
+    assert!(marker.is_object(), "the route's rules name a marker");
+    let first = &sent[0].body;
+    assert!(first["system"].is_array(), "the system message is a block");
+    for request in &sent {
+        let body = &request.body;
+        let at = format!(
+            "cycle {} {} step {}",
+            request.cycle, request.phase, request.step
+        );
+        assert_eq!(body["cache_control"], marker, "{at}");
+        assert_eq!(opening_block(body)["cache_control"], marker, "{at}");
+        let breakpoints = body.to_string().matches("\"cache_control\"").count();
+        assert!(
+            breakpoints <= MESSAGES_BREAKPOINT_LIMIT,
+            "{at}: {breakpoints}"
+        );
+        assert!(body.get("session_id").is_none(), "{at}");
+        assert_eq!(
+            serialised(body, "tools"),
+            serialised(first, "tools"),
+            "{at}"
+        );
+        assert_eq!(body["system"], first["system"], "{at}");
+        assert_eq!(messages(body)[0], messages(first)[0], "{at}");
+    }
+    for pair in sent.windows(2) {
+        if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
+            assert_extends(&pair[0], &pair[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_messages_request_starts_with_what_the_previous_one_cached() {
+    let sent = run_job(Path::MessagesApi).await;
+    let first = &sent[0].body;
+    let opening = format!(
+        "{}{}[{}",
+        serialised(first, "tools"),
+        serialised(first, "system"),
+        serde_json::to_string(&messages(first)[0]).expect("serialises")
+    );
+    for pair in sent.windows(2) {
+        let (before, after) = (prompt_text(&pair[0].body), prompt_text(&pair[1].body));
+        let at = format!(
+            "cycle {} {} step {}",
+            pair[1].cycle, pair[1].phase, pair[1].step
+        );
+        assert!(after.starts_with(&opening), "{at}");
+        if (pair[0].cycle, pair[0].phase) == (pair[1].cycle, pair[1].phase) {
+            assert!(after.starts_with(before.trim_end_matches(']')), "{at}");
+        }
+    }
 }
 
 #[test]

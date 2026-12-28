@@ -219,7 +219,10 @@ impl AiModel for OpenAICompatibleModel {
         let loop_start = std::time::Instant::now();
 
         let cache_rules = self.cache_rules.rules(
-            self.cache_route.as_deref().unwrap_or(&self.base_url),
+            &chat_endpoint(
+                self.cache_route.as_deref().unwrap_or(&self.base_url),
+                strategy.endpoint_suffix(),
+            ),
             &agent.model_name,
         );
         // A request asks for its lifetime on the marker, which only a
@@ -254,6 +257,7 @@ impl AiModel for OpenAICompatibleModel {
             // cache write pays for.
             if let Some(session) = agent.cache_session.as_deref() {
                 cache_rules.apply(&mut request_json, session, self.cache_lifetime.as_deref());
+                strategy.mark_cache_prefix(&mut request_json);
                 if cache_expectation.is_none() {
                     let opening = crate::providers::cache_tracker::opening_of(
                         &request_json,

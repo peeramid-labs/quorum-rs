@@ -118,6 +118,27 @@ impl ChatStrategy for AnthropicMessagesStrategy {
     fn headers(&self) -> &[(&'static str, &'static str)] {
         HEADERS
     }
+
+    /// Puts the top-level `cache_control` the route's rules added on the
+    /// last block of the first user turn as well. The top-level marker
+    /// caches through the request's last block, which the next request of a
+    /// tool loop reads; the marker on the opening, the part every request
+    /// of a seat repeats, is the entry the first request of a phase reads.
+    /// Every request carries both on the same blocks, so no sent byte
+    /// changes, and two breakpoints stay within the API's four.
+    fn mark_cache_prefix(&self, body: &mut Value) {
+        let Some(marker) = body.get("cache_control").cloned() else {
+            return;
+        };
+        let opening = body["messages"]
+            .as_array_mut()
+            .and_then(|turns| turns.iter_mut().find(|t| t["role"] == "user"))
+            .and_then(|turn| turn["content"].as_array_mut())
+            .and_then(|blocks| blocks.last_mut());
+        if let Some(block) = opening {
+            block["cache_control"] = marker;
+        }
+    }
 }
 
 /// Splits chat-completions messages into the Messages API's `system` blocks

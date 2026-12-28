@@ -178,6 +178,21 @@ byte the same:
   every content block of every message; marking every block marks the same
   blocks of each repeated message, so each request of a phase still starts
   with the previous one, byte for byte.
+- **Anthropic's Messages API.** On a provider entry with `engine: anthropic`
+  at `api.anthropic.com` the route's marker, `cache_control` with the entry's
+  `cache_lifetime` (`5m` by default, `1h` when set), rides at the top level,
+  where the API places the breakpoint on the request's last block, and on the
+  last block of the opening. A request of a tool loop reads the previous
+  request's prefix from the entry the top-level marker wrote, and the first
+  request of a phase reads the opening's entry. Every request carries both
+  markers on the same blocks, so the bytes already sent stay the same, and two
+  breakpoints stay within the API's four. The API looks back at most 20 blocks
+  from a breakpoint for an earlier entry, counting a run of tool calls or of
+  tool results as one. A request's rules are looked up by the endpoint it is
+  sent to: the shipped rules for the Messages endpoint match its host and a
+  path ending `/messages`, and an entry at that host on chat completions
+  reaches the OpenAI-compatible endpoint, whose rule is `unavailable`, and
+  carries no marker.
 
 The cache use is reported on the telemetry stream. Each request's
 `llm_request_complete` event says whether a cached read of the opening was
@@ -248,7 +263,8 @@ without it, so its rules send none.
 Cache rules are data. The SDK ships one rule file,
 [`crates/quorum-rs/src/providers/cache_rules/shipped.yml`](../../crates/quorum-rs/src/providers/cache_rules/shipped.yml),
 embedded at build time, with each value's source quoted beside it. An entry
-names host patterns and model patterns, where `*` stands for any run of
+names host patterns, optional patterns for the path of the endpoint a
+request is sent to, and model patterns, where `*` stands for any run of
 characters, and the rules of the routes they cover; the first entry that
 covers a route decides, and a route no entry covers gets the default: the
 provider caches by itself and the request carries nothing. A seat that runs a
@@ -289,7 +305,8 @@ and the rules hold it as unknown.
 | OpenRouter, other models | `openrouter.ai`, `*.openrouter.ai` | `session_id` | – | – | – | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
 | Requesty | `router.requesty.ai`, `router.eu.requesty.ai` | nothing: Requesty caches on every upstream by itself | 10 min on `azure/*` and `openai/*`; 335 s on `sference/*` and 332 s on `nebius/*`, measured lower bounds; 5 min on Claude models elsewhere | – | – / 1 on `nebius/*` | `prompt_tokens_details.cached_tokens`, `.caching_tokens` for writes |
 | Phala | `inference.phala.com` | nothing | – | – | the model's `pricing.input_cache_read` | `prompt_tokens_details.cached_tokens` |
-| Anthropic | `api.anthropic.com` | nothing: the compatible endpoint caches nothing | – | – | – | none |
+| Anthropic, Messages API (`engine: anthropic`) | `api.anthropic.com`, path `*/messages` | top-level `cache_control` `{"type": "ephemeral"}`, with `ttl` when the lifetime asked for is the hour, and the same marker on the last block of the opening | 5 min or 1 h, renewed by a read | – | 1.25 (2 for the hour) / 0.1 (0.05 on Opus 5.6 and 5.5 and Sonnet 5.6 and 5.5; 0.025 on Fable 5.2 and 5.1 and Mythos 5.2 and 5.1) | `cache_read_input_tokens`, `cache_creation_input_tokens` for writes |
+| Anthropic, OpenAI-compatible endpoint | `api.anthropic.com` | nothing: the compatible endpoint caches nothing | – | – | – | none |
 | OpenAI, GPT-5.6 and later | `api.openai.com` | nothing | 30 min, renewed by a read | 1,024 | 1.25 / 0.1 (0.05 on GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Sol and Terra) | `prompt_tokens_details.cached_tokens` |
 | OpenAI, earlier models | `api.openai.com` | nothing | 10 min | – | 1 / – | `prompt_tokens_details.cached_tokens` |
 | Alibaba Model Studio (Qwen) | `*.maas.aliyuncs.com`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`, `cn-hongkong.dashscope.aliyuncs.com` | nothing: the implicit cache | – | 1,024 (GLM models: –) | 1 / – | `prompt_tokens_details.cached_tokens` |

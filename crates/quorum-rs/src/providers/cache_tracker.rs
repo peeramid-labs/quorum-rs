@@ -159,8 +159,9 @@ pub struct RouteLimits {
     pub min_tokens: u32,
 }
 
-/// Cut from a request body at the tool block and the messages through the
-/// first user message, with `chars_per_token` for its length in tokens.
+/// Cut from a request body at the tool block, the system blocks of a
+/// Messages body and the messages through the first user message, with
+/// `chars_per_token` for its length in tokens.
 pub fn opening_of(body: &Value, chars_per_token: f64) -> Opening {
     let messages = body
         .get("messages")
@@ -175,6 +176,9 @@ pub fn opening_of(body: &Value, chars_per_token: f64) -> Opening {
         })
         .unwrap_or_default();
     let mut bytes = serde_json::to_vec(&body.get("tools")).unwrap_or_default();
+    if let Some(system) = body.get("system") {
+        bytes.extend(serde_json::to_vec(system).unwrap_or_default());
+    }
     bytes.extend(serde_json::to_vec(&messages).unwrap_or_default());
     let tokens = (bytes.len() as f64 / chars_per_token.max(0.1)) as u32;
     Opening { bytes, tokens }

@@ -178,3 +178,15 @@ fn the_gap_counts_from_the_end_of_the_previous_request() {
         "ending a session never seen records nothing"
     );
 }
+
+#[test]
+fn the_system_blocks_of_a_messages_body_are_part_of_the_opening() {
+    let messages_body = |system: &str| {
+        json!({"tools": [{"name": "t"}], "system": [{"type": "text", "text": system}],
+               "messages": [{"role": "user", "content": "task"}, {"role": "user", "content": "w"}]})
+    };
+    assert_ne!(
+        opening_of(&messages_body("a"), 4.0).bytes,
+        opening_of(&messages_body("b"), 4.0).bytes
+    );
+}
