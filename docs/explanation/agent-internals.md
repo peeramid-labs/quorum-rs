@@ -159,6 +159,13 @@ byte the same:
   task. The tool block declares the deliberation readers, both submission
   tools and the job's declared tools, write tools included, in every round
   and phase.
+- **A job of one round.** A seat proposing in a job of one round has no
+  earlier round to read and no candidate to judge. Its tool block declares
+  `submit_proposal`, the scratchpad tools and the job's declared tools, and
+  its system message is the prompt set's `get_lone_system_message`: the
+  default one states the goal, the proposing strategy and the rules. The
+  first request of a one-word task is about a third of the size of a council
+  seat's.
 - **The phase's content.** A second user message carries what the phase is
   given, as the prompt set renders it, closed by a `<turn>` block with the
   round, the phase and the submission tool the phase accepts, then the
