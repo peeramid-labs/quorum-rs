@@ -16,6 +16,12 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::Instant;
+
+use crate::providers::cache_rules::CacheRules;
+use crate::providers::cache_tracker::{
+    self, CacheMissReason, CacheReport, CacheUsage, Opening, RouteLimits,
+};
 
 /// Per-agent session entry in the store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -94,25 +100,53 @@ impl UsageTotals {
 #[derive(Debug, Clone)]
 pub(crate) struct RunUsage {
     runs: std::sync::Arc<std::sync::Mutex<HashMap<String, UsageTotals>>>,
+    caches: std::sync::Arc<std::sync::Mutex<HashMap<String, CacheUsage>>>,
+    /// The input tokens of each session's last run.
+    previous_input: std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>,
     store: SessionStore,
+}
+
+/// The share of its previous run's input tokens a resumed CLI run must
+/// report as cached to count as a read of its session's prefix.
+///
+/// A resumed run whose session prefix has left the cache still reads the
+/// CLI's own static prefix (system prompt and tool definitions), a small part
+/// of what the previous run sent. Tuned by the share of resumed runs counted
+/// as reads among those resumed within the lifetime whose reported cache
+/// writes show no rewrite of the session's prefix.
+pub(crate) const DEFAULT_CLI_RESUME_READ_SHARE: f64 = 0.5;
+
+/// One run of a CLI session: when it started and ended, whether it resumed
+/// the session, and how long the provider behind the CLI keeps a prompt
+/// prefix.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CliRun {
+    pub started: Instant,
+    pub ended: Instant,
+    pub resumed: bool,
+    pub cache_lifetime: &'static str,
 }
 
 impl RunUsage {
     pub(crate) fn new(store: SessionStore) -> Self {
         Self {
             runs: Default::default(),
+            caches: Default::default(),
+            previous_input: Default::default(),
             store,
         }
     }
 
-    /// Store the running `totals` a CLI reported after a run of `session`
-    /// and add what that run used to the phase under `phase_key`.
+    /// Store the running `totals` a CLI reported after `run` of `session`
+    /// and add what that run used, and its cache report, to the phase under
+    /// `phase_key`.
     pub(crate) async fn record(
         &self,
         phase_key: &str,
         session: &str,
         agent_name: &str,
         totals: UsageTotals,
+        run: CliRun,
     ) {
         let store = self.store.clone();
         let (key, agent) = (session.to_string(), agent_name.to_string());
@@ -124,12 +158,74 @@ impl RunUsage {
         if let Ok(mut runs) = self.runs.lock() {
             runs.entry(phase_key.to_string()).or_default().add(&added);
         }
+        let previous_input = self
+            .previous_input
+            .lock()
+            .ok()
+            .and_then(|mut inputs| inputs.insert(session.to_string(), added.input_tokens));
+        let report = cache_report(session, &run, &added, previous_input);
+        if let Ok(mut caches) = self.caches.lock() {
+            caches
+                .entry(phase_key.to_string())
+                .or_default()
+                .add(&report);
+        }
     }
 
     /// Take what the runs of the phase under `phase_key` used.
     pub(crate) fn take(&self, phase_key: &str) -> Option<super::TokenUsage> {
         self.runs.lock().ok()?.remove(phase_key).map(Into::into)
     }
+
+    /// Take the cache use of the runs of the phase under `phase_key`.
+    pub(crate) fn take_cache(&self, phase_key: &str) -> CacheUsage {
+        self.caches
+            .lock()
+            .ok()
+            .and_then(|mut caches| caches.remove(phase_key))
+            .unwrap_or_default()
+    }
+}
+
+/// The tracker's report on `run` of `session`, which used `added`; the
+/// session's previous run in this process sent `previous_input` tokens.
+///
+/// A run reads its session's prefix from cache when it resumed the session
+/// and reports at least [`DEFAULT_CLI_RESUME_READ_SHARE`] of the previous
+/// run's input as cached; a run with no previous run reads none of its own.
+fn cache_report(
+    session: &str,
+    run: &CliRun,
+    added: &UsageTotals,
+    previous_input: Option<u64>,
+) -> CacheReport {
+    let tracker = cache_tracker::tracker();
+    let limits = RouteLimits {
+        min_tokens: 0,
+        ..CacheRules {
+            lifetimes: vec![run.cache_lifetime],
+            ..Default::default()
+        }
+        .limits(None)
+    };
+    // The CLI builds its own opening, so every run of a session shows the
+    // tracker the same empty one and only the gap and resumption decide.
+    let opening = Opening {
+        bytes: Vec::new(),
+        tokens: 0,
+    };
+    let mut expectation = tracker.expect(session, &opening, limits, run.started);
+    if !run.resumed {
+        expectation.expected = false;
+        expectation.reason = Some(CacheMissReason::FirstRequest);
+    }
+    tracker.ended(session, run.ended);
+    let read = run.resumed
+        && added.cached_tokens > 0
+        && previous_input.is_some_and(|input| {
+            added.cached_tokens as f64 >= input as f64 * DEFAULT_CLI_RESUME_READ_SHARE
+        });
+    tracker.settle_read(session, expectation, Some(read))
 }
 
 /// Top-level JSON structure: `{ room_id: { agent_name: SessionEntry } }`.
@@ -403,6 +499,9 @@ impl Default for SessionStore {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod cache_use_tests;
 
 #[cfg(test)]
 mod tests {

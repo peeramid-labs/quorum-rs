@@ -181,6 +181,21 @@ that repeat an earlier cycle's. `AgentConfig.conversation` holds the switch; off
 prompt as one user message. To see the requests themselves, [dump the
 outgoing prompts](../how-to/dump-outgoing-prompts.md).
 
+A seat that runs Claude Code or Codex keeps one CLI session per job and
+resumes it in each phase, so the CLI builds the requests and the seat sees
+one run per attempt. Its `deliberation_context_assembled` event counts those
+runs: `requests` is the runs behind the call, `cache_reads` the resumed runs
+whose result reported at least half the previous run's input as cached
+(`DEFAULT_CLI_RESUME_READ_SHARE`), and `cache_reads_expected` the runs that
+resumed the session within the provider's cache lifetime, five minutes for
+Claude Code and ten for Codex, counted from the end of the session's previous
+run. A run that starts a new session expects no read. A resumed run whose
+session prefix has left the cache still reads the CLI's own system prompt and
+tool definitions from cache, a small part of what the previous run sent, so
+that count alone is no read. `longest_request_gap_ms`
+is the longest wait between the end of one run of the session and the start
+of the next, the time the session spent waiting for the other seats.
+
 On 2026-12-25 one task's tool loop ran on four routes of Requesty EU, once
 with the request shape before this design and once with it. *Allowed* is the
 share of the loop's input tokens that repeats the previous request's prefix;

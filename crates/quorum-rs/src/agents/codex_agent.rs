@@ -30,7 +30,7 @@ use super::mcp_agent::{
     start_http_mcp_server, with_batch_usage,
 };
 use super::mcp_tools::McpResult;
-use super::session_store::{RunUsage, SessionStore, UsageTotals};
+use super::session_store::{CliRun, RunUsage, SessionStore, UsageTotals};
 use super::{AgentContext, Evaluation, NsedAgent, Proposal};
 use crate::providers::cli_base::{self, ProcessGroup};
 
@@ -565,6 +565,7 @@ impl CodexAgent {
             resumed = run.args.iter().any(|a| a == "resume"),
             "Spawning Codex CLI"
         );
+        let started = std::time::Instant::now();
         let mut child = self.command(&run).spawn().map_err(|e| {
             AttemptFailure::new(anyhow::Error::from(e).context(format!(
                 "codex agent '{}': failed to start {}",
@@ -592,8 +593,14 @@ impl CodexAgent {
                 .await;
         if let (Some(thread), Some(totals)) = (&events.thread_id, events.totals) {
             let agent = format!("usage:codex:{}", self.name);
+            let cli_run = CliRun {
+                started,
+                ended: std::time::Instant::now(),
+                resumed: run.args.iter().any(|a| a == "resume"),
+                cache_lifetime: crate::providers::cache_rules::OPENAI_LIFETIME,
+            };
             self.run_usage
-                .record(run.usage_key, thread, &agent, totals)
+                .record(run.usage_key, thread, &agent, totals, cli_run)
                 .await;
         }
         if let Ok(result) = result_rx.try_recv() {
@@ -810,18 +817,26 @@ impl NsedAgent for CodexAgent {
             McpResult::Proposal {
                 thought_process,
                 content,
-            } => Ok(Proposal {
-                writes: match &ledger {
-                    Some(ledger) => {
-                        super::write_contract::settle(context, &content, ledger).await?
-                    }
-                    None => Vec::new(),
-                },
-                thought_process,
-                content,
-                token_usage_stats: self.run_usage.take(&usage_key),
-                ..Default::default()
-            }),
+            } => {
+                super::nsed_agent::emit_context_assembled(
+                    context,
+                    None,
+                    0,
+                    &self.run_usage.take_cache(&usage_key),
+                );
+                Ok(Proposal {
+                    writes: match &ledger {
+                        Some(ledger) => {
+                            super::write_contract::settle(context, &content, ledger).await?
+                        }
+                        None => Vec::new(),
+                    },
+                    thought_process,
+                    content,
+                    token_usage_stats: self.run_usage.take(&usage_key),
+                    ..Default::default()
+                })
+            }
             McpResult::Evaluations(_) => bail!(
                 "codex agent '{}': expected Proposal result but got Evaluations",
                 self.name
@@ -836,10 +851,18 @@ impl NsedAgent for CodexAgent {
             .run_phase("evaluate", &prompt, &full_prompt, context, &usage_key)
             .await?
         {
-            McpResult::Evaluations(evals) => Ok(with_batch_usage(
-                evaluations_from_mcp(context, evals),
-                self.run_usage.take(&usage_key),
-            )),
+            McpResult::Evaluations(evals) => {
+                super::nsed_agent::emit_context_assembled(
+                    context,
+                    None,
+                    context.candidates.len() as u32,
+                    &self.run_usage.take_cache(&usage_key),
+                );
+                Ok(with_batch_usage(
+                    evaluations_from_mcp(context, evals),
+                    self.run_usage.take(&usage_key),
+                ))
+            }
             McpResult::Proposal { .. } => bail!(
                 "codex agent '{}': expected Evaluations result but got Proposal",
                 self.name
@@ -879,12 +902,12 @@ if [ -f "$d/out.$n" ]; then cat "$d/out.$n"; fi
 exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
 "#;
 
-    struct Fake {
+    pub(super) struct Fake {
         dir: tempfile::TempDir,
     }
 
     impl Fake {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             crate::test_program::write_program(&dir.path().join("codex"), FAKE_CODEX);
             Self { dir }
@@ -892,7 +915,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
-        fn set(&self, name: &str, body: &str) {
+        pub(super) fn set(&self, name: &str, body: &str) {
             std::fs::write(self.path(name), body).unwrap();
         }
         fn read(&self, name: &str) -> String {
@@ -908,7 +931,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
                 .map(str::to_string)
                 .collect()
         }
-        fn config(&self) -> CodexProviderConfig {
+        pub(super) fn config(&self) -> CodexProviderConfig {
             CodexProviderConfig {
                 binary: Some(self.path("codex")),
                 working_dir: Some(self.dir.path().to_path_buf()),
@@ -919,7 +942,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
                 ..Default::default()
             }
         }
-        fn agent(&self, config: CodexProviderConfig) -> CodexAgent {
+        pub(super) fn agent(&self, config: CodexProviderConfig) -> CodexAgent {
             CodexAgent::new(
                 AgentConfig {
                     name: "codex-a".into(),
@@ -934,7 +957,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
         }
     }
 
-    fn ctx() -> AgentContext {
+    pub(super) fn ctx() -> AgentContext {
         AgentContext {
             task_description: "the full task".to_string(),
             session_id: Some("room-1".into()),
@@ -1508,5 +1531,7 @@ exit $(cat "$d/exit.$n" 2>/dev/null || echo 0)
     }
 }
 
+#[cfg(test)]
+mod cache_use_tests;
 #[cfg(test)]
 mod job_model_tests;

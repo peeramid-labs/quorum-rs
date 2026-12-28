@@ -236,24 +236,47 @@ impl CacheTracker {
         }
     }
 
+    /// Moves the time of `session`'s last request to `at`, when it ended, so
+    /// the gap before the next request counts from there.
+    pub fn ended(&self, session: &str, at: Instant) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(seen) = state.seen.get_mut(session)
+        {
+            seen.at = at;
+        }
+    }
+
     /// Sets an expectation against the cached tokens the provider reported
-    /// and keeps the report for [`Self::take_report`].
+    /// and keeps the report for [`Self::take_report`]. Any cached token is a
+    /// read of the opening.
     pub fn settle(
         &self,
         session: &str,
         expectation: CacheExpectation,
         cached_tokens: Option<u32>,
     ) -> CacheReport {
-        let outcome = match (expectation.expected, cached_tokens) {
+        self.settle_read(session, expectation, cached_tokens.map(|n| n > 0))
+    }
+
+    /// Sets an expectation against whether the provider read the opening
+    /// from cache, `None` when the route reports no cache counts, and keeps
+    /// the report for [`Self::take_report`].
+    pub fn settle_read(
+        &self,
+        session: &str,
+        expectation: CacheExpectation,
+        read: Option<bool>,
+    ) -> CacheReport {
+        let outcome = match (expectation.expected, read) {
             (_, None) => CacheOutcome::NotReported,
-            (true, Some(n)) if n > 0 => CacheOutcome::ReadAsExpected,
-            (true, Some(_)) => CacheOutcome::ExpectedNotRead,
+            (true, Some(true)) => CacheOutcome::ReadAsExpected,
+            (true, Some(false)) => CacheOutcome::ExpectedNotRead,
             (false, Some(_)) => CacheOutcome::NotExpected,
         };
         let report = CacheReport {
             expectation,
             outcome,
-            read: cached_tokens.is_some_and(|n| n > 0),
+            read: read.unwrap_or(false),
         };
         if let Ok(mut state) = self.state.lock() {
             if state.reports.len() > TRACKED_CONVERSATIONS {

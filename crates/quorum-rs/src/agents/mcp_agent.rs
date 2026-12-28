@@ -1733,11 +1733,23 @@ impl ClaudeAgent {
     }
 
     /// Add the usage a finished claude run reported on stdout to its phase.
-    async fn record_usage(&self, session_uuid: &str, stdout: &str) {
+    async fn record_usage(
+        &self,
+        session_uuid: &str,
+        stdout: &str,
+        started: std::time::Instant,
+        resumed: bool,
+    ) {
         if let Some(totals) = claude_usage_totals(stdout) {
             let agent = format!("usage:claude:{}", self.name);
+            let run = super::session_store::CliRun {
+                started,
+                ended: std::time::Instant::now(),
+                resumed,
+                cache_lifetime: crate::providers::cache_rules::ANTHROPIC_LIFETIME,
+            };
             self.run_usage
-                .record(session_uuid, session_uuid, &agent, totals)
+                .record(session_uuid, session_uuid, &agent, totals, run)
                 .await;
         }
     }
@@ -1745,6 +1757,14 @@ impl ClaudeAgent {
     /// What the claude runs of the phase for `ctx` used.
     fn take_usage(&self, ctx: &AgentContext) -> Option<super::TokenUsage> {
         self.run_usage.take(&Self::claude_session_uuid_for(
+            &self.name,
+            ctx.claude_session_key(),
+        ))
+    }
+
+    /// The cache use of the claude runs of the phase for `ctx`.
+    fn take_cache(&self, ctx: &AgentContext) -> crate::providers::cache_tracker::CacheUsage {
+        self.run_usage.take_cache(&Self::claude_session_uuid_for(
             &self.name,
             ctx.claude_session_key(),
         ))
@@ -1975,7 +1995,9 @@ impl ClaudeAgent {
         // and triggers a wasted retry (CR PR #349 outside-diff
         // finding 1280-1348).
         if let (Ok(Ok((stdout, _, _))), Some(uuid)) = (&process_result, claude_session_uuid) {
-            self.record_usage(uuid, stdout).await;
+            let resumed = command.iter().any(|a| a == "--resume");
+            self.record_usage(uuid, stdout, spawn_instant, resumed)
+                .await;
         }
         if let Ok(result) = result_rx.try_recv() {
             // Cancel the MCP server up front; on the happy path
@@ -3253,18 +3275,26 @@ impl NsedAgent for ClaudeAgent {
             super::mcp_tools::McpResult::Proposal {
                 thought_process,
                 content,
-            } => Ok(Proposal {
-                writes: match &ledger {
-                    Some(ledger) => {
-                        super::write_contract::settle(context, &content, ledger).await?
-                    }
-                    None => Vec::new(),
-                },
-                thought_process,
-                content,
-                token_usage_stats: self.take_usage(context),
-                ..Default::default()
-            }),
+            } => {
+                super::nsed_agent::emit_context_assembled(
+                    context,
+                    None,
+                    0,
+                    &self.take_cache(context),
+                );
+                Ok(Proposal {
+                    writes: match &ledger {
+                        Some(ledger) => {
+                            super::write_contract::settle(context, &content, ledger).await?
+                        }
+                        None => Vec::new(),
+                    },
+                    thought_process,
+                    content,
+                    token_usage_stats: self.take_usage(context),
+                    ..Default::default()
+                })
+            }
             _ => bail!(
                 "claude agent '{}': expected Proposal result but got Evaluations",
                 self.name
@@ -3278,10 +3308,18 @@ impl NsedAgent for ClaudeAgent {
             .run_phase("evaluate", &prompt, &full_prompt, context)
             .await?;
         match mcp_result {
-            super::mcp_tools::McpResult::Evaluations(evals) => Ok(with_batch_usage(
-                evaluations_from_mcp(context, evals),
-                self.take_usage(context),
-            )),
+            super::mcp_tools::McpResult::Evaluations(evals) => {
+                super::nsed_agent::emit_context_assembled(
+                    context,
+                    None,
+                    context.candidates.len() as u32,
+                    &self.take_cache(context),
+                );
+                Ok(with_batch_usage(
+                    evaluations_from_mcp(context, evals),
+                    self.take_usage(context),
+                ))
+            }
             _ => bail!(
                 "claude agent '{}': expected Evaluations result but got Proposal",
                 self.name
@@ -6564,7 +6602,12 @@ mod tests {
         let uuid = ClaudeAgent::claude_session_uuid_for("usage-agent", ctx.claude_session_key());
 
         agent
-            .record_usage(&uuid, &claude_result(10, 4, 100, 0.25))
+            .record_usage(
+                &uuid,
+                &claude_result(10, 4, 100, 0.25),
+                std::time::Instant::now(),
+                false,
+            )
             .await;
         let first = agent.take_usage(&ctx).expect("first run");
         assert_eq!(first.input_tokens, 116);
@@ -6575,7 +6618,12 @@ mod tests {
         );
 
         agent
-            .record_usage(&uuid, &claude_result(30, 9, 150, 0.40))
+            .record_usage(
+                &uuid,
+                &claude_result(30, 9, 150, 0.40),
+                std::time::Instant::now(),
+                true,
+            )
             .await;
         let second = agent.take_usage(&ctx).expect("second run");
         assert_eq!(second.input_tokens, 70);
@@ -7262,3 +7310,6 @@ printf '%s' '{{"type":"result","subtype":"success","result":"ok","cost_usd":0.0,
         );
     }
 }
+
+#[cfg(test)]
+mod cache_use_tests;

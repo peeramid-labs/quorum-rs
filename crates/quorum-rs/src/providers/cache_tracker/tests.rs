@@ -152,3 +152,23 @@ fn each_outcome_against_what_the_provider_reported() {
     );
     assert_eq!(tracker.take_report("s"), None, "a report is taken once");
 }
+
+#[test]
+fn the_gap_counts_from_the_end_of_the_previous_request() {
+    let tracker = CacheTracker::default();
+    let start = Instant::now();
+    let opening = sized(&opening_of(&body("task", "w"), 4.0), LIMITS.min_tokens);
+    let long_run = Duration::from_secs(LIMITS.lifetime_secs * 2);
+    let wait = Duration::from_secs(LIMITS.lifetime_secs / 2);
+    tracker.expect("s", &opening, LIMITS, start);
+    tracker.ended("s", start + long_run);
+    tracker.ended("unseen", start);
+    let next = tracker.expect("s", &opening, LIMITS, start + long_run + wait);
+    assert!(next.expected, "{next:?}");
+    assert_eq!(next.seconds_since_previous, Some(wait.as_secs_f64()));
+    assert_eq!(
+        tracker.expect("unseen", &opening, LIMITS, start).reason,
+        Some(CacheMissReason::FirstRequest),
+        "ending a session never seen records nothing"
+    );
+}

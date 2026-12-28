@@ -848,7 +848,7 @@ pub struct AgentResponse {
 /// Emit a [`DeliberationContextAssembled`](crate::telemetry::DeliberationContextAssembled)
 /// for a propose/evaluate call. `candidates_count` is the evaluate fan-in (`0`
 /// for propose); `final_scratchpad` is the scratchpad the agent produced, if any.
-fn emit_context_assembled(
+pub(super) fn emit_context_assembled(
     context: &AgentContext,
     final_scratchpad: Option<&str>,
     candidates_count: u32,
