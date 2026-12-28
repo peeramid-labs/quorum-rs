@@ -232,11 +232,9 @@ impl NsedMcpServer {
         if self.context.user_tool_handler.is_none() {
             return Vec::new();
         }
-        // Write tools only while proposing: there is no ledger otherwise.
         self.context
             .user_tools
             .iter()
-            .filter(|def| !def.is_write() || self.context.write_ledger.is_some())
             .map(|def| {
                 let schema: rmcp::model::JsonObject = def
                     .parameters
@@ -298,28 +296,28 @@ impl NsedMcpServer {
     }
 
     /// The exact tool list an MCP client (the claude subprocess) receives from
-    /// `list_tools`: the static protocol tools — with `nsed_propose`'s schema
-    /// overridden by any middleware-declared proposal schema during the propose
-    /// phase — PLUS the operator-declared user tools (e.g. `ask_user`). Kept sync
-    /// and self-contained so the set claude actually sees is testable without an
+    /// `list_tools`: the static protocol tools, with `nsed_propose`'s schema
+    /// replaced by the context's middleware-declared proposal schema in every
+    /// phase, plus the operator-declared user tools (e.g. `ask_user`). The list
+    /// is the same in each phase of a job, so a resumed CLI session keeps its
+    /// cached prefix; the tool handlers check the phase. Kept sync and
+    /// self-contained so the set claude actually sees is testable without an
     /// MCP client / `RequestContext`.
     fn advertised_tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.tool_router.list_all();
-        if self.phase == ActivePhase::Proposing {
-            if let Some(schema) = self
-                .context
-                .forced_proposal_schema
-                .as_ref()
-                .and_then(|s| s.as_object())
-            {
-                for t in tools.iter_mut() {
-                    if t.name == "nsed_propose" {
-                        t.input_schema = std::sync::Arc::new(schema.clone());
-                        tracing::info!(
-                            schema_keys = ?schema.keys().collect::<Vec<_>>(),
-                            "nsed_propose input_schema overridden with middleware-declared schema"
-                        );
-                    }
+        if let Some(schema) = self
+            .context
+            .forced_proposal_schema
+            .as_ref()
+            .and_then(|s| s.as_object())
+        {
+            for t in tools.iter_mut() {
+                if t.name == "nsed_propose" {
+                    t.input_schema = std::sync::Arc::new(schema.clone());
+                    tracing::info!(
+                        schema_keys = ?schema.keys().collect::<Vec<_>>(),
+                        "nsed_propose input_schema overridden with middleware-declared schema"
+                    );
                 }
             }
         }
@@ -1188,6 +1186,7 @@ pub struct ClaudeAgent {
     claude_config: crate::agents::config::ClaudeProviderConfig,
     prompt_set: Arc<dyn crate::prompts::PromptSet>,
     run_usage: super::session_store::RunUsage,
+    proposal_schemas: super::session_store::ProposalSchemas,
 }
 
 impl ClaudeAgent {
@@ -1208,6 +1207,7 @@ impl ClaudeAgent {
             run_usage: super::session_store::RunUsage::new(
                 super::session_store::SessionStore::new(),
             ),
+            proposal_schemas: Default::default(),
         }
     }
 
@@ -1751,6 +1751,36 @@ impl ClaudeAgent {
             self.run_usage
                 .record(session_uuid, session_uuid, &agent, totals, run)
                 .await;
+        }
+    }
+
+    /// `ctx` with its job's proposal schema in every phase. A propose phase
+    /// keeps its schema for the job's CLI session; an evaluate phase whose
+    /// context carries none gets the one its job declared there.
+    fn with_job_proposal_schema<'a>(
+        &self,
+        phase: ActivePhase,
+        ctx: &'a AgentContext,
+    ) -> std::borrow::Cow<'a, AgentContext> {
+        let session = Self::claude_session_uuid_for(&self.name, ctx.claude_session_key());
+        let job = ctx.session_id.as_deref();
+        let recalled = match phase {
+            ActivePhase::Proposing => {
+                self.proposal_schemas
+                    .remember(&session, job, ctx.forced_proposal_schema.as_ref());
+                None
+            }
+            ActivePhase::Evaluating if ctx.forced_proposal_schema.is_none() => {
+                self.proposal_schemas.recall(&session, job)
+            }
+            ActivePhase::Evaluating => None,
+        };
+        match recalled {
+            Some(schema) => std::borrow::Cow::Owned(AgentContext {
+                forced_proposal_schema: Some(schema),
+                ..ctx.clone()
+            }),
+            None => std::borrow::Cow::Borrowed(ctx),
         }
     }
 
@@ -3266,6 +3296,7 @@ impl NsedAgent for ClaudeAgent {
         let ledger =
             super::write_contract::WriteLedger::for_task(context, self.agent_config.write_contract);
         let context = context.with_write_ledger(&ledger);
+        let context = self.with_job_proposal_schema(ActivePhase::Proposing, &context);
         let context = &*context;
         let (prompt, full_prompt) = proposer_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
@@ -3303,6 +3334,8 @@ impl NsedAgent for ClaudeAgent {
     }
 
     async fn evaluate(&self, context: &AgentContext) -> Result<Vec<(String, Evaluation)>> {
+        let context = self.with_job_proposal_schema(ActivePhase::Evaluating, context);
+        let context = &*context;
         let (prompt, full_prompt) = evaluator_prompts(self.prompt_set.as_ref(), context);
         let mcp_result = self
             .run_phase("evaluate", &prompt, &full_prompt, context)
@@ -7196,7 +7229,7 @@ printf '%s' '{{"type":"result","subtype":"success","result":"ok","cost_usd":0.0,
     }
 
     #[tokio::test]
-    async fn a_claude_seat_is_not_offered_writes_while_evaluating() {
+    async fn a_claude_seat_write_while_evaluating_reaches_no_handler() {
         let handler = Arc::new(DispatchCounter::default());
         let (mut ctx, _) = write_context(false, handler.clone());
         ctx.write_ledger = None;
@@ -7208,7 +7241,10 @@ printf '%s' '{{"type":"result","subtype":"success","result":"ok","cost_usd":0.0,
             .iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(names, vec!["user_lookup".to_string()]);
+        assert_eq!(
+            names,
+            vec!["user_commit".to_string(), "user_lookup".to_string()]
+        );
         let reply = server.dispatch_user_tool("user_commit", &None).await;
         assert_eq!(
             reply.as_deref(),
@@ -7313,3 +7349,9 @@ printf '%s' '{{"type":"result","subtype":"success","result":"ok","cost_usd":0.0,
 
 #[cfg(test)]
 mod cache_use_tests;
+
+#[cfg(test)]
+mod tool_list_tests;
+
+#[cfg(test)]
+mod phase_command_tests;

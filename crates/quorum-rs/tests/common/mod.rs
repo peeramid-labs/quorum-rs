@@ -22,12 +22,13 @@ use quorum_rs::agents::{PersistenceStore, Proposal, ProposalRecord};
 /// Characters a scripted token stands for.
 pub const CHARS_PER_TOKEN: usize = 4;
 
-/// One scripted answer: a call to the named tool with these arguments, or
-/// plain text.
+/// One scripted answer: a call to the named tool with these arguments, plain
+/// text, or a `400` refusal with this message.
 #[derive(Clone, Debug)]
 pub enum Reply {
     Call(&'static str, String),
     Text(String),
+    Refuse(&'static str),
 }
 
 #[derive(Default)]
@@ -66,6 +67,10 @@ impl Respond for Responder {
             .pop_front()
             .unwrap_or_else(|| Reply::Text("the script has no reply for this request".into()));
         let (content, tool_calls, finish) = match reply {
+            Reply::Refuse(message) => {
+                return ResponseTemplate::new(400)
+                    .set_body_json(json!({"error": {"message": message}}));
+            }
             Reply::Text(text) => (json!(text), Value::Null, "stop"),
             Reply::Call(name, arguments) if self.text_calls => {
                 let call = format!(

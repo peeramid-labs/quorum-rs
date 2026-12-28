@@ -1008,3 +1008,203 @@ fn the_turn_footer_closes_the_turn_with_round_phase_and_hosted_tool() {
     assert!(c.contains("phase=\"evaluating\""));
     assert!(c.contains("`submit_batch_evaluation`"));
 }
+
+/// A proposal schema a middleware declared, which forces the submission
+/// call (`tool_choice: required`) on a path with native tools.
+fn proposal_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "thought_process": {"type": "string"},
+            "solution_content": {"type": "string"}
+        }
+    })
+}
+
+/// One propose and one evaluate phase of a seat on `path` whose tasks
+/// declare [`proposal_schema`], with `first` answered before the scripts.
+/// Returns each phase's requests in order.
+async fn forced_phases(config: AgentConfig, path: Path, first: Option<Reply>) -> [Vec<Value>; 2] {
+    let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
+    let seat = ProposerEvaluatorAgent::new(
+        config,
+        Box::new(OpenAICompatibleModel::new(
+            endpoint.server.uri(),
+            "scripted-key".to_string(),
+            None,
+        )),
+        Box::new(DefaultPromptSet::new()),
+        vec![],
+        vec![],
+    );
+    let store = Arc::new(common::JobStore::default());
+    let mut propose = propose_context(1, &store, None);
+    propose.forced_proposal_schema = Some(proposal_schema());
+    endpoint.script(first.into_iter().chain(propose_script(1)));
+    let own = seat
+        .propose(&propose)
+        .await
+        .unwrap_or_else(|e| panic!("{path:?} propose: {e:#}"));
+    let proposed = endpoint.bodies().len();
+    let mut evaluate = evaluate_context(1, &store, &own);
+    evaluate.forced_proposal_schema = Some(proposal_schema());
+    endpoint.script(evaluate_script(1));
+    seat.evaluate(&evaluate)
+        .await
+        .unwrap_or_else(|e| panic!("{path:?} evaluate: {e:#}"));
+    let bodies = endpoint.bodies();
+    [bodies[..proposed].to_vec(), bodies[proposed..].to_vec()]
+}
+
+/// Every request of `phase` carries the same `tool_choice` and tool list.
+fn assert_one_choice_and_tool_list(phase: &[Value], at: &str) {
+    let tools = serialised(&phase[0], "tools");
+    for (step, body) in phase.iter().enumerate() {
+        assert_eq!(
+            body.get("tool_choice"),
+            phase[0].get("tool_choice"),
+            "{at} step {step}"
+        );
+        assert!(
+            serialised(body, "tools") == tools,
+            "{at} step {step}: the tool list changed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_request_of_a_phase_carries_one_tool_choice_and_one_tool_list() {
+    for path in [
+        Path::NativeTools,
+        Path::MergedSystemPrompt,
+        Path::TextTools,
+        Path::NousTools,
+    ] {
+        let [propose, evaluate] = forced_phases(path.config(), path, None).await;
+        assert!(propose.len() > 1 && evaluate.len() > 1, "{path:?}");
+        assert_one_choice_and_tool_list(&propose, &format!("{path:?} propose"));
+        assert_one_choice_and_tool_list(&evaluate, &format!("{path:?} evaluate"));
+        if !path.text_calls() {
+            assert_eq!(propose[0]["tool_choice"], "required", "{path:?}");
+        }
+    }
+}
+
+/// A backend that refuses the forced choice gets the same request without
+/// it, and every later request of the job leaves the choice out.
+#[tokio::test]
+async fn a_refused_forced_choice_is_retried_unchanged_and_left_out_for_the_rest_of_the_job() {
+    let mut config = Path::NativeTools.config();
+    config.model_name = "refuses-a-forced-choice".to_string();
+    let refusal = Reply::Refuse("`tool_choice` of `required` is not supported for this model");
+    let [propose, evaluate] = forced_phases(config, Path::NativeTools, Some(refusal)).await;
+
+    let (refused, answered) = propose.split_first().expect("requests");
+    assert_eq!(refused["tool_choice"], "required");
+    let mut relaxed = refused.clone();
+    relaxed
+        .as_object_mut()
+        .expect("an object")
+        .remove("tool_choice");
+    assert_eq!(answered[0], relaxed, "the retry is the refused request");
+    assert_one_choice_and_tool_list(answered, "propose after the refusal");
+    assert!(answered[0].get("tool_choice").is_none());
+    assert_one_choice_and_tool_list(&evaluate, "evaluate");
+    assert!(evaluate[0].get("tool_choice").is_none());
+    for pair in answered.windows(2) {
+        let (before, after) = (messages(&pair[0]), messages(&pair[1]));
+        assert_eq!(after[..before.len()], before[..], "a sent message changed");
+    }
+}
+
+/// The requests of a phase as each text strategy renders them: the
+/// `vllm` XML strategy's messages and the Harmony strategy's tokens, for
+/// every pair of consecutive requests of one phase.
+async fn rendered_pairs(path: Path) -> Vec<(String, [Value; 2])> {
+    use quorum_rs::llms::RequestConfig;
+    use quorum_rs::llms::strategies::harmony::HarmonyStrategy;
+    use quorum_rs::llms::strategies::xml_regex::XmlRegexStrategy;
+    use quorum_rs::llms::strategies::{ChatStrategy, RequestOverrides};
+
+    let config = path.config();
+    let request = |body: &Value| RequestConfig {
+        messages: serde_json::from_value(body["messages"].clone()).expect("messages"),
+        tools: body
+            .get("tools")
+            .map(|t| serde_json::from_value(t.clone()).expect("tools")),
+        tool_choice: None,
+        presence_penalty: None,
+        service_tier: None,
+    };
+    let overrides = RequestOverrides::default();
+    let strategies: [(&str, Box<dyn ChatStrategy>); 2] = [
+        (
+            "xml",
+            Box::new(XmlRegexStrategy::new(Some("vllm".to_string()))),
+        ),
+        ("harmony", Box::new(HarmonyStrategy)),
+    ];
+    let sent = run_job(path).await;
+    let mut pairs = Vec::new();
+    for pair in sent.windows(2) {
+        if (pair[0].cycle, pair[0].phase) != (pair[1].cycle, pair[1].phase) {
+            continue;
+        }
+        for (name, strategy) in &strategies {
+            let mut rendered = Vec::new();
+            for sent in pair {
+                rendered.push(
+                    strategy
+                        .prepare_request(&config, &request(&sent.body), &overrides)
+                        .await
+                        .expect("the strategy renders the request"),
+                );
+            }
+            let at = format!(
+                "{path:?} {name} cycle {} {} step {}",
+                pair[1].cycle, pair[1].phase, pair[1].step
+            );
+            pairs.push((at, [rendered[0].clone(), rendered[1].clone()]));
+        }
+    }
+    pairs
+}
+
+/// The tokens Harmony appends to open the assistant's turn.
+async fn harmony_turn_opening() -> Vec<Value> {
+    use openai_harmony::chat::{Message, Role};
+    use openai_harmony::{HarmonyEncodingName, load_harmony_encoding};
+    let encoding =
+        tokio::task::spawn_blocking(|| load_harmony_encoding(HarmonyEncodingName::HarmonyGptOss))
+            .await
+            .expect("the loader runs")
+            .expect("the encoding loads");
+    encoding
+        .render_conversation_for_completion(&Vec::<Message>::new(), Role::Assistant, None)
+        .expect("renders")
+        .into_iter()
+        .map(|t| json!(t))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_xml_and_harmony_strategies_keep_a_phase_s_requests_append_only() {
+    let opening = harmony_turn_opening().await;
+    for path in [Path::NativeTools, Path::TextTools] {
+        for (at, [before, after]) in rendered_pairs(path).await {
+            if let Some(before) = before["messages"].as_array() {
+                let after = after["messages"].as_array().expect("messages");
+                assert!(after.len() > before.len(), "{at}");
+                assert_eq!(after[..before.len()], before[..], "{at}");
+            } else {
+                let (before, after) = (
+                    before["prompt"].as_array().expect("tokens"),
+                    after["prompt"].as_array().expect("tokens"),
+                );
+                let kept = before.len() - opening.len();
+                assert_eq!(before[kept..], opening[..], "{at}");
+                assert_eq!(after[..kept], before[..kept], "{at}");
+            }
+        }
+    }
+}

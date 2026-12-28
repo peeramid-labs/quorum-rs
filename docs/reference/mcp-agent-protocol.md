@@ -108,7 +108,9 @@ The advertised `input_schema` is **overridden per-instance** when a `before_prom
 middleware declares a `proposal_schema` (see
 [middleware-declared schema](../explanation/middleware.md#structured-output-enforcement-middleware-declared-schema)):
 `NsedMcpServer::list_tools` replaces `nsed_propose`'s schema with the declared one
-during the propose phase, so the agent is told the exact required shape (e.g.
+in every phase whose context carries it (a Claude Code seat keeps the schema its
+job declared in the propose phase for the evaluate phase), so the agent is told
+the exact required shape (e.g.
 `{rationale, ops}`). The handler accepts either shape — the default
 `{thought_process, content}`, a structured `content`, or the whole declared
 envelope (extra fields are forwarded verbatim as the proposal content). An empty

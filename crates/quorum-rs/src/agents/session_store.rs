@@ -187,6 +187,48 @@ impl RunUsage {
     }
 }
 
+/// A proposal schema and the job that declared it.
+type DeclaredSchema = (Option<String>, serde_json::Value);
+
+/// The proposal schema the job on each CLI session declared in its propose
+/// phase, kept for the job's later phases of that session.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProposalSchemas {
+    by_session: std::sync::Arc<std::sync::Mutex<HashMap<String, DeclaredSchema>>>,
+}
+
+impl ProposalSchemas {
+    /// Keep `schema` as the one `job` declared on `session`; `None` drops
+    /// what the session held.
+    pub(crate) fn remember(
+        &self,
+        session: &str,
+        job: Option<&str>,
+        schema: Option<&serde_json::Value>,
+    ) {
+        if let Ok(mut by_session) = self.by_session.lock() {
+            match schema {
+                Some(schema) => {
+                    by_session.insert(
+                        session.to_string(),
+                        (job.map(str::to_string), schema.clone()),
+                    );
+                }
+                None => {
+                    by_session.remove(session);
+                }
+            }
+        }
+    }
+
+    /// The schema `job` declared on `session`, if it declared one.
+    pub(crate) fn recall(&self, session: &str, job: Option<&str>) -> Option<serde_json::Value> {
+        let by_session = self.by_session.lock().ok()?;
+        let (declared_by, schema) = by_session.get(session)?;
+        (declared_by.as_deref() == job).then(|| schema.clone())
+    }
+}
+
 /// The tracker's report on `run` of `session`, which used `added`; the
 /// session's previous run in this process sent `previous_input` tokens.
 ///
@@ -502,6 +544,9 @@ impl Default for SessionStore {
 
 #[cfg(test)]
 mod cache_use_tests;
+
+#[cfg(test)]
+mod proposal_schemas_tests;
 
 #[cfg(test)]
 mod tests {

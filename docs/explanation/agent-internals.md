@@ -139,7 +139,7 @@ sequenceDiagram
 ```
 
 - While proposing, a call to a write tool reaches no handler; the propose task's ledger records it.
-- A hosted seat offers the declared write tools in every phase, so each request of a job carries one tool block. While evaluating, a call to a write tool reaches no handler, is recorded nowhere and is answered with `WITHHELD_REPLY`. Evaluators see a proposal's writes after its text.
+- A hosted seat offers the declared write tools in every phase, so each request of a job carries one tool block. A seat that runs Claude Code lists them in every phase so its resumed session keeps one tool list. While evaluating, a call to a write tool reaches no handler, is recorded nowhere and is answered with `WITHHELD_REPLY`. Evaluators see a proposal's writes after its text.
 - Before a proposal is handed in, it is assembled whole (through the submission validator, when one is set) and each write is checked. A failed write is removed so the corrected call replaces it.
 - After `write_contract.retries` corrections the task fails with the class `write_contract`, and the seat sits out that cycle.
 - An exec seat runs once and answers once, so it has no session to correct its writes in: it hands them in as the proposal's `writes`, they are checked once, and a failure fails the task with the class `write_contract`.
@@ -167,7 +167,10 @@ byte the same:
 - **The tool loop.** Inside a phase each request is the previous one plus the
   new messages: notes stay as the `update_scratchpad` calls that made them,
   and in the last steps the tools stay while one note says only the
-  submission is accepted.
+  submission is accepted. The tool list and `tool_choice` are the same on
+  every request of a phase. A backend that refuses a forced `tool_choice`
+  gets the same request without it, and the seat leaves the choice out of
+  its later requests to that model.
 - **The route's cache rules.** Where a route needs a marker to cache, or keeps
   a conversation on one upstream by a session field, each deliberation request
   carries them; the session field holds an opaque id of the seat and the job.
@@ -195,6 +198,14 @@ tool definitions from cache, a small part of what the previous run sent, so
 that count alone is no read. `longest_request_gap_ms`
 is the longest wait between the end of one run of the session and the start
 of the next, the time the session spent waiting for the other seats.
+
+Claude Code caches a resumed session's prefix (system prompt, tool
+definitions, messages), and a changed set of tool definitions ends that
+prefix. The tool list a Claude Code seat advertises is therefore the same in
+every phase of a job: `nsed_propose` carries the job's proposal schema in the
+evaluate phase too, taken from the propose phase of the same job and session
+when the evaluate task carries none, and the declared user tools are listed in
+both phases. What a tool call may do still depends on the phase.
 
 On 2026-12-25 one task's tool loop ran on four routes of Requesty EU, once
 with the request shape before this design and once with it. *Allowed* is the
