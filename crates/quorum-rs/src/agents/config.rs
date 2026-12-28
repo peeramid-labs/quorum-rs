@@ -250,7 +250,8 @@ pub struct AgentConfig {
     pub output_price_per_mtok: Option<f64>,
     /// USD per million input tokens the provider served from its cache. When
     /// set, a call the provider did not price counts its cached tokens at this
-    /// rate; unset, they count at `input_price_per_mtok`.
+    /// rate; unset, they count at the read share the route's cache rules
+    /// state of `input_price_per_mtok`, else at `input_price_per_mtok`.
     #[serde(default)]
     pub cached_input_price_per_mtok: Option<f64>,
     /// Characters per token for heuristic estimation when the provider doesn't return

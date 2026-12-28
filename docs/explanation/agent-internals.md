@@ -270,6 +270,9 @@ cache_rules:
       rules:
         marker: {cache: {on: true}}
         lifetimes: ["5m", "1h"]
+        write_price_share: 1.25
+        write_price_share_by_lifetime: {1h: 2.0}
+        read_price_share: 0.1
         read_renews_lifetime: true
 ```
 
@@ -305,6 +308,31 @@ input while its pricing table lists GLM-5.4's cached input at under a fifth,
 so the rules leave that share open. Moonshot sells an hour through
 `prompt_cache_options`; its rules send nothing and offer the five-minute
 default.
+
+A seat on its own key, or on a route that reports no cost, is billed at its
+own estimate, and the estimate prices cache tokens at the route's shares.
+`write_price_share` is the share of a write at the route's default lifetime;
+`write_price_share_by_lifetime` states the share of any other lifetime whose
+writes cost differently, such as `{1h: 2.0}` on OpenRouter's Claude models,
+and a lifetime it names must be one `lifetimes` offers. The model puts the
+shares beside the usage it returns (`ProviderUsage.cache_write_price_share`
+and `.cache_read_price_share`), the write share being that of the lifetime
+the request asked for: the seat's `cache_lifetime` on a deliberation request,
+which carries the marker, and the route's default on any other. The estimate
+prices each token read from cache at the seat's `cached_input_price_per_mtok`
+when it is set, the operator's own figure, else at the read share of
+`input_price_per_mtok`, else at `input_price_per_mtok`; each token written to
+cache at the write share of `input_price_per_mtok`, else at
+`input_price_per_mtok`. A gateway's usage gives one count of written tokens,
+so every write of a call is priced at the share of the lifetime its request
+asked for. A cost the provider reports is billed in place of the estimate.
+
+| Call on OpenRouter `anthropic/claude-sonnet-5.5`, input $3, output $15 per million | Estimate |
+|---|---|
+| 8,000 prompt tokens, 5,000 of them written for five minutes, 200 output | $0.03075 |
+| the same, written for the hour | $0.042 |
+| 8,000 prompt tokens, 5,000 of them read, 200 output | $0.0135 |
+| any of the three on a route whose rules state no share | $0.027 |
 
 ## NATS Worker Lifecycle
 

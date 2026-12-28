@@ -25,6 +25,13 @@ pub struct ProviderUsage {
     /// configured rates ([`Self::price_unreported`]); kept apart from
     /// `cost_usd` so a total always says how much of it was measured.
     pub estimated_cost_usd: Option<f64>,
+    /// The price of a token written to cache as a share of plain input, as
+    /// the route's cache rules state it for the lifetime the request asked
+    /// for; `None` when they state none.
+    pub cache_write_price_share: Option<f64>,
+    /// The price of a token read from cache as a share of plain input, as
+    /// the route's cache rules state it; `None` when they state none.
+    pub cache_read_price_share: Option<f64>,
 }
 
 impl ProviderUsage {
@@ -41,7 +48,7 @@ impl ProviderUsage {
                 .filter(|c| c.is_finite() && *c >= 0.0),
             cached_tokens: first_count(usage, CACHE_READ_FIELDS),
             cache_write_tokens: first_count(usage, CACHE_WRITE_FIELDS),
-            estimated_cost_usd: None,
+            ..Default::default()
         }
     }
 
@@ -57,9 +64,14 @@ impl ProviderUsage {
             .unwrap_or_default()
     }
 
-    /// Whether the provider reported anything at all.
+    /// Whether the provider reported anything at all; the route's price
+    /// shares are no report.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        Self {
+            cache_write_price_share: None,
+            cache_read_price_share: None,
+            ..*self
+        } == Self::default()
     }
 
     /// Price this call at `estimate` when the provider reported no cost for
@@ -245,13 +257,13 @@ mod tests {
             cost_usd: Some(0.001),
             cached_tokens: Some(10),
             cache_write_tokens: None,
-            estimated_cost_usd: None,
+            ..Default::default()
         });
         total.accumulate(&ProviderUsage {
             cost_usd: Some(0.002),
             cached_tokens: Some(5),
             cache_write_tokens: Some(7),
-            estimated_cost_usd: None,
+            ..Default::default()
         });
         assert_eq!(total.cost_usd, Some(0.003));
         assert_eq!(total.cached_tokens, Some(15));

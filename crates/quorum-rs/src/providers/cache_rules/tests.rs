@@ -31,6 +31,8 @@ mod stated {
         ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"];
     pub const OPENROUTER_ANTHROPIC_WRITE_SHARE: f64 = 1.25;
     pub const OPENROUTER_ANTHROPIC_READ_SHARE: f64 = 0.1;
+    /// "Cache writes (1-hour TTL): charged at 2x".
+    pub const OPENROUTER_ANTHROPIC_HOUR_WRITE_SHARE: f64 = 2.0;
     pub const REQUESTY_HOSTS: [&str; 2] = [
         "https://router.requesty.ai/v1",
         "https://router.eu.requesty.ai/v1",
@@ -315,6 +317,56 @@ fn openrouter_s_anthropic_lifetimes_and_prices_are_anthropic_s() {
 }
 
 #[test]
+fn openrouter_s_anthropic_writes_for_the_hour_cost_the_hour_s_share() {
+    for model in ["anthropic/claude", "anthropic/claude-opus-5.5"] {
+        let rules = shipped("https://openrouter.ai/api/v1", model);
+        assert_eq!(
+            rules.write_price_share_at(Some(ANTHROPIC_LONG_LIFETIME)),
+            Some(OPENROUTER_ANTHROPIC_HOUR_WRITE_SHARE),
+            "{model}"
+        );
+        assert_eq!(
+            rules.write_price_share_at(None),
+            Some(OPENROUTER_ANTHROPIC_WRITE_SHARE),
+            "{model}"
+        );
+        assert_eq!(
+            rules.write_price_share_at(Some(ANTHROPIC_LIFETIME)),
+            Some(OPENROUTER_ANTHROPIC_WRITE_SHARE),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_s_write_share_per_lifetime_applies_to_the_lifetime_a_request_gets() {
+    let rules = &rule_set(
+        r#"
+- hosts: [h]
+  rules:
+    lifetimes: ["2m", "20m"]
+    write_price_share: 1.5
+    write_price_share_by_lifetime: {"20m": 3.0}
+"#,
+    )
+    .rules[0]
+        .rules;
+    let long = &rules.lifetimes[1];
+    let stated = rules.write_price_share_by_lifetime[long];
+    assert_eq!(rules.write_price_share_at(Some(long)), Some(stated));
+    assert_eq!(
+        rules.write_price_share_at(Some(&rules.lifetimes[0])),
+        rules.write_price_share
+    );
+    assert_eq!(
+        rules.write_price_share_at(Some("9h")),
+        rules.write_price_share,
+        "a lifetime the route does not offer gets the default's share"
+    );
+    assert_eq!(CacheRules::default().write_price_share_at(Some(long)), None);
+}
+
+#[test]
 fn openrouter_keeps_the_session_and_marks_only_models_that_need_it() {
     let mut body = json!({"model": "m"});
     shipped("https://openrouter.ai/api/v1", "qwen/qwen3.6-35b-a3b").apply(&mut body, "s1", None);
@@ -577,6 +629,14 @@ fn malformed_rule_data_is_refused_with_the_field_named() {
         (
             "- hosts: [h]\n  rules: {write_price_share: .nan}\n",
             "write_price_share",
+        ),
+        (
+            "- hosts: [h]\n  rules: {lifetimes: [\"5m\"], write_price_share_by_lifetime: {\"5m\": -1}}\n",
+            "`write_price_share_by_lifetime` gives `5m`",
+        ),
+        (
+            "- hosts: [h]\n  rules: {lifetimes: [\"5m\"], write_price_share_by_lifetime: {\"1h\": 2}}\n",
+            "`write_price_share_by_lifetime` names `1h`",
         ),
         (
             "- hosts: [h]\n  rules: {session_field: \"\"}\n",

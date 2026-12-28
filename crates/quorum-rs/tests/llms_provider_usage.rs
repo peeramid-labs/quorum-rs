@@ -84,3 +84,13 @@ fn the_nested_family_wins_over_another_provider_s_names() {
         (Some(64), Some(8))
     );
 }
+
+#[test]
+fn a_route_s_price_shares_are_no_report() {
+    let usage = ProviderUsage {
+        cache_write_price_share: Some(1.25),
+        cache_read_price_share: Some(0.1),
+        ..Default::default()
+    };
+    assert!(usage.is_empty());
+}

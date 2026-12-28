@@ -15,6 +15,7 @@
 //! [`CacheRules::default`]: the provider caches by itself and the request
 //! carries nothing.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use serde::Deserialize;
@@ -69,6 +70,11 @@ pub struct CacheRules {
     /// The price of a cache write as a share of plain input: 1.25 is a write
     /// billed at a quarter above plain input.
     pub write_price_share: Option<f64>,
+    /// The price of a cache write as a share of plain input for each lifetime
+    /// it names, one of [`lifetimes`](Self::lifetimes), in place of
+    /// [`write_price_share`](Self::write_price_share): `{1h: 2.0}` is an
+    /// hour's write billed at twice plain input.
+    pub write_price_share_by_lifetime: BTreeMap<String, f64>,
     /// The price of a cache read as a share of plain input: 0.1 is a read
     /// billed at a tenth of plain input.
     pub read_price_share: Option<f64>,
@@ -86,6 +92,17 @@ impl CacheRules {
         configured
             .filter(|l| self.lifetimes.iter().any(|offered| offered == l))
             .or_else(|| self.lifetimes.first().map(String::as_str))
+    }
+
+    /// The price of a cache write as a share of plain input, for a request
+    /// that asks for `configured`: the share
+    /// [`write_price_share_by_lifetime`](Self::write_price_share_by_lifetime)
+    /// states for the lifetime the request gets, else
+    /// [`write_price_share`](Self::write_price_share).
+    pub fn write_price_share_at(&self, configured: Option<&str>) -> Option<f64> {
+        self.lifetime(configured)
+            .and_then(|lifetime| self.write_price_share_by_lifetime.get(lifetime).copied())
+            .or(self.write_price_share)
     }
 
     /// The cache lifetime a request gets, in seconds: `configured` when the
@@ -208,6 +225,18 @@ impl TryFrom<RawCacheRule> for CacheRule {
             if let Some(share) = share.filter(|s| !(s.is_finite() && *s >= 0.0)) {
                 return Err(format!(
                     "`{field}` is {share}; a price share is a number of at least 0"
+                ));
+            }
+        }
+        for (lifetime, share) in &rules.write_price_share_by_lifetime {
+            if !rules.lifetimes.contains(lifetime) {
+                return Err(format!(
+                    "`write_price_share_by_lifetime` names `{lifetime}`, a lifetime `lifetimes` does not offer"
+                ));
+            }
+            if !(share.is_finite() && *share >= 0.0) {
+                return Err(format!(
+                    "`write_price_share_by_lifetime` gives `{lifetime}` a share of {share}; a price share is a number of at least 0"
                 ));
             }
         }

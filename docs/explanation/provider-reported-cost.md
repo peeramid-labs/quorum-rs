@@ -71,10 +71,12 @@ regression to guesswork goes unnoticed for a quarter.
 ## Cache accounting rides along
 
 `cached_tokens` and `cache_write_tokens` come from the same object and are
-captured on the same terms. They are not used for billing here — prompt-cache
-pricing is a separate question — but they were free to read while we were
-already in the JSON, and a cache-hit rate is hard to reconstruct after the
-fact.
+captured on the same terms. A reported `cost` already prices them. The
+estimate prices them at the shares the route's cache rules state, which the
+model puts beside them as `cache_read_price_share` and
+`cache_write_price_share`; the rules and the precedence of a seat's own
+`cached_input_price_per_mtok` are in [What a seat sends on each
+request](agent-internals.md#what-a-seat-sends-on-each-request).
 
 ## CLI agents on their owner's account
 

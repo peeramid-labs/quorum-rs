@@ -218,6 +218,21 @@ impl AiModel for OpenAICompatibleModel {
         let mut attempts = 0;
         let loop_start = std::time::Instant::now();
 
+        let cache_rules = self.cache_rules.rules(
+            self.cache_route.as_deref().unwrap_or(&self.base_url),
+            &agent.model_name,
+        );
+        // A request asks for its lifetime on the marker, which only a
+        // deliberation request carries; any other gets the route's default.
+        let asked_lifetime = agent
+            .cache_session
+            .as_ref()
+            .and(self.cache_lifetime.as_deref());
+        let price_shares = |usage: &mut ProviderUsage| {
+            usage.cache_write_price_share = cache_rules.write_price_share_at(asked_lifetime);
+            usage.cache_read_price_share = cache_rules.read_price_share;
+        };
+
         let mut cache_expectation = None;
         let (response, request_body_out, _request_json, provider_backend) = loop {
             attempts += 1;
@@ -238,11 +253,7 @@ impl AiModel for OpenAICompatibleModel {
             // followed by another that repeats its prefix, which is what a
             // cache write pays for.
             if let Some(session) = agent.cache_session.as_deref() {
-                let rules = self.cache_rules.rules(
-                    self.cache_route.as_deref().unwrap_or(&self.base_url),
-                    &agent.model_name,
-                );
-                rules.apply(&mut request_json, session, self.cache_lifetime.as_deref());
+                cache_rules.apply(&mut request_json, session, self.cache_lifetime.as_deref());
                 if cache_expectation.is_none() {
                     let opening = crate::providers::cache_tracker::opening_of(
                         &request_json,
@@ -251,7 +262,7 @@ impl AiModel for OpenAICompatibleModel {
                     cache_expectation = Some(crate::providers::cache_tracker::tracker().expect(
                         session,
                         &opening,
-                        rules.limits(self.cache_lifetime.as_deref()),
+                        cache_rules.limits(self.cache_lifetime.as_deref()),
                         std::time::Instant::now(),
                     ));
                 }
@@ -507,9 +518,10 @@ impl AiModel for OpenAICompatibleModel {
             // body before it is discarded.
             // The strategy owns this: what a provider reports about cost, and
             // whether it reports anything, is part of its dialect.
-            let provider_usage = serde_json::from_str::<serde_json::Value>(&body)
+            let mut provider_usage = serde_json::from_str::<serde_json::Value>(&body)
                 .map(|v| strategy.provider_usage(&v))
                 .unwrap_or_default();
+            price_shares(&mut provider_usage);
             // Non-streaming has no first-chunk visibility — TTFT and the
             // first-token-to-finish split are unobservable. The span emits
             // the total `latency_ms` separately so dashboards still get
@@ -754,6 +766,7 @@ impl AiModel for OpenAICompatibleModel {
             _ => None,
         };
         settle_cache(agent, cache_expectation, &provider_usage, &final_response);
+        price_shares(&mut provider_usage);
         Ok(ChatCompletionResult {
             response: final_response,
             raw_request: request_body_out,

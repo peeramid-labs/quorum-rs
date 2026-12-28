@@ -1303,8 +1303,8 @@ impl crate::agents::ChatReply {
             usage.price_unreported(configured_cost_usd(
                 config,
                 u.prompt_tokens,
-                usage.cached_tokens.unwrap_or(0),
                 u.completion_tokens,
+                &usage,
             ));
         }
         Self {
@@ -3097,25 +3097,38 @@ fn extract_evaluation_sections(text: &str) -> String {
 }
 
 /// What a call would cost at the seat's configured rates, for a call the
-/// provider did not price. Cached prompt tokens count at the seat's cached
-/// input rate when it has one, else at the full input rate: a fallback that
-/// guesses low would give work away. `None` when the seat has no price at all.
+/// provider did not price. Tokens read from cache count at the seat's cached
+/// input rate when it has one, else at the route's read share of the input
+/// rate, else at the full input rate; tokens written to cache count at the
+/// route's write share of the input rate, else at the full input rate. A
+/// fallback that guesses low would give work away. `None` when the seat has
+/// no price at all.
 fn configured_cost_usd(
     agent_config: &AgentConfig,
     input_tokens: u32,
-    cached_tokens: u32,
     output_tokens: u32,
+    usage: &crate::llms::ProviderUsage,
 ) -> Option<f64> {
     if agent_config.input_price_per_mtok.is_none() && agent_config.output_price_per_mtok.is_none() {
         return None;
     }
     let input_rate = agent_config.input_price_per_mtok.unwrap_or(0.0);
-    let (cached_rate, cached) = match agent_config.cached_input_price_per_mtok {
-        Some(rate) => (rate, cached_tokens.min(input_tokens)),
-        None => (input_rate, 0),
-    };
-    let input_micro_usd =
-        input_rate * f64::from(input_tokens - cached) + cached_rate * f64::from(cached);
+    let read_rate = agent_config
+        .cached_input_price_per_mtok
+        .or(usage.cache_read_price_share.map(|share| share * input_rate));
+    let read = read_rate.map_or(0, |_| usage.cached_tokens.unwrap_or(0).min(input_tokens));
+    let write_rate = usage
+        .cache_write_price_share
+        .map(|share| share * input_rate);
+    let written = write_rate.map_or(0, |_| {
+        usage
+            .cache_write_tokens
+            .unwrap_or(0)
+            .min(input_tokens - read)
+    });
+    let input_micro_usd = input_rate * f64::from(input_tokens - read - written)
+        + read_rate.unwrap_or(0.0) * f64::from(read)
+        + write_rate.unwrap_or(0.0) * f64::from(written);
     let output_micro_usd =
         agent_config.output_price_per_mtok.unwrap_or(0.0) * f64::from(output_tokens);
     Some((input_micro_usd + output_micro_usd) / 1_000_000.0)
@@ -3931,8 +3944,8 @@ async fn react_loop(
             .price_unreported(configured_cost_usd(
                 agent_config,
                 input_tokens,
-                completion.provider_usage.cached_tokens.unwrap_or(0),
                 output_tokens,
+                &completion.provider_usage,
             ));
         total_provider_usage.accumulate(&completion.provider_usage);
         served_by = completion.provider_backend.clone().or(served_by);
@@ -9864,3 +9877,6 @@ mod chat_reported_tests;
 
 #[cfg(test)]
 mod seat_request_tests;
+
+#[cfg(test)]
+mod cache_price_tests;

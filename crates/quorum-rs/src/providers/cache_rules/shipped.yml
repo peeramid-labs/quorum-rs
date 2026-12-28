@@ -14,7 +14,9 @@
 # (request: the top level of the body, the default; each_block: every content
 # block of every message), `lifetimes` (default first; a number followed by
 # s, m or h), `min_cacheable_tokens`, `write_price_share`, `read_price_share`,
-# `read_renews_lifetime`, `session_field`. A field left out is unstated.
+# `write_price_share_by_lifetime` (a lifetime's write share where it differs
+# from `write_price_share`), `read_renews_lifetime`, `session_field`. A field
+# left out is unstated.
 
 # OpenRouter, Claude models: "Add a single `cache_control` field at the top
 # level of your request. The system automatically applies the cache
@@ -23,7 +25,8 @@
 # you can extend this to 1 hour by specifying `"ttl": "1h"`." Prices: "Cache
 # writes (5-minute TTL): charged at 1.25x", "Cache writes (1-hour TTL):
 # charged at 2x", "Cache reads: charged at 0.1x" the price of the original
-# input; `write_price_share` is the five-minute one. "When `session_id` is
+# input; `write_price_share` is the five-minute one and
+# `write_price_share_by_lifetime` the hour's. "When `session_id` is
 # set, sticky routing activates on any successful request"; "Sticky sessions
 # expire after 60 minutes of inactivity."
 # Minimums: "Each model has a minimum cacheable prompt length", in four
@@ -41,6 +44,7 @@
     lifetimes: ["5m", "1h"]
     min_cacheable_tokens: 512
     write_price_share: 1.25
+    write_price_share_by_lifetime: {1h: 2.0}
     read_price_share: 0.1
     session_field: session_id
 
@@ -53,6 +57,7 @@
     lifetimes: ["5m", "1h"]
     min_cacheable_tokens: 4096
     write_price_share: 1.25
+    write_price_share_by_lifetime: {1h: 2.0}
     read_price_share: 0.1
     session_field: session_id
 
@@ -65,6 +70,7 @@
     lifetimes: ["5m", "1h"]
     min_cacheable_tokens: 2048
     write_price_share: 1.25
+    write_price_share_by_lifetime: {1h: 2.0}
     read_price_share: 0.1
     session_field: session_id
 
@@ -78,6 +84,7 @@
     lifetimes: ["5m", "1h"]
     min_cacheable_tokens: 1024
     write_price_share: 1.25
+    write_price_share_by_lifetime: {1h: 2.0}
     read_price_share: 0.1
     session_field: session_id
 
@@ -88,6 +95,7 @@
     marker: {cache_control: {type: ephemeral}}
     lifetimes: ["5m", "1h"]
     write_price_share: 1.25
+    write_price_share_by_lifetime: {1h: 2.0}
     read_price_share: 0.1
     session_field: session_id
 
