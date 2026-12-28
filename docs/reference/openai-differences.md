@@ -239,8 +239,12 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 |---|---|
 | `job_id` | The deliberation's id. |
 | `pending` | `true` on a turn that ends in read calls the caller answers. |
-| `consensus` | How far the seats agreed after the last round, from 0 to 1; `null` before a round is judged. |
-| `settled` | Whether the seats agreed enough to call the answer settled. |
+| `consensus` | How far the seats agreed after the last round, from 0 to 1; `null` before a round is judged and for an answer one seat wrote alone. |
+| `settled` | Whether the seats agreed enough to call the answer settled; `null` for an answer one seat wrote alone. |
+| `answered_by` | `one_seat` when one seat wrote the answer alone, `council` when seats judged one another's proposals. |
+| `checked` | Whether another seat judged a proposal of the job. |
+| `proposed` | How many seats proposed. |
+| `checked_by` | How many seats judged another seat's proposal. |
 | `rounds` | The rounds the job ran. |
 | `seats` | Each seat of the job as `{id}`, with `model` for the caller's own seats. |
 | `claims` | Each claim of the settled answer as `{claim, verdict, reason}`, with the worst verdict its judges gave. |
