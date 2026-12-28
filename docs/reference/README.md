@@ -7,6 +7,7 @@ Authoritative descriptions — API surface, types, schemas. Mirrors the code str
 | [Telemetry event catalog](telemetry.md) | Every published event type, its fields, retention class, and what is *not* sent. |
 | [Sandboxed builtin tools](sandboxed-tools.md) | `read_file`, `grep_search` — argument schema, return shape, shared access policy. |
 | [Chat completions API](chat-completions.md) | OpenAI-compatible `/v1/chat/completions` request/response shapes. |
+| [OpenAI compatibility](openai-differences.md) | What works unchanged for a program written for OpenAI's API, what to know, the `sphera` object, the added error codes, the settings and the routes. |
 | [Exec agent protocol](exec-agent-protocol.md) | Wire protocol for stdin/stdout subprocess agents. |
 | [MCP agent protocol](mcp-agent-protocol.md) | Wire protocol for tool-calling-aware external agents. |
 | [Dashboard configuration](dashboard-config.md) | `--dashboard-port` / `--dashboard-bind` flags, `dashboard_port` yaml field, `QUORUM_DASHBOARD_BIND` env var, `status-server` feature gate. |

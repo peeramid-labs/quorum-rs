@@ -41,6 +41,7 @@ Authoritative descriptions — API surface, types, schemas.
 | [Telemetry event catalog](reference/telemetry.md) | Every event type, its fields, and what is NOT sent |
 | [Sandboxed builtin tools](reference/sandboxed-tools.md) | `read_file`, `grep_search` — args, return shape, shared access policy |
 | [Chat completions API](reference/chat-completions.md) | OpenAI-compatible `/v1/chat/completions` endpoint shape |
+| [OpenAI compatibility](reference/openai-differences.md) | What works unchanged for an OpenAI program, what to know, the `sphera` object, added error codes, settings and routes |
 | [Exec agent protocol](reference/exec-agent-protocol.md) | Wire protocol for stdin/stdout subprocess agents |
 | [MCP agent protocol](reference/mcp-agent-protocol.md) | Wire protocol for tool-calling-aware external agents |
 | [Dashboard config](reference/dashboard-config.md) | Whether the agent dashboard starts, where it binds, how it authenticates |
