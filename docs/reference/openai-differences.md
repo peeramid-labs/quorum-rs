@@ -261,6 +261,7 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 | `tool_call_expired` | 409 | `invalid_request_error` | The tool results name a call no running job of the caller waits on; no job is started. |
 | `deliberation_still_running` | 504 | `api_error` | A non-streaming call outlasted `blocking_limit_secs`; `error.job_id` names the job, which the same call sent again joins. |
 | `cost_ceiling_exceeded` | 403 | `permission_error` | The job's predicted cost is above its ceiling; `error.predicted_cost` and `error.cost_ceiling` state both. |
+| `insufficient_permissions` | 403 | `permission_error` | The key lacks `post_deliberation`, as a key that may only read answers does; no job is started, joined or changed. |
 
 ## Settings
 
