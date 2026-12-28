@@ -209,7 +209,7 @@ async fn each_route_gets_its_marker_and_session_field_on_every_deliberation_requ
 
 /// The cache fields a seat's deliberation requests carry on each route; a
 /// route that caches by itself is sent none.
-const SENT: [(&str, &str, &[&str]); 13] = [
+const SENT: [(&str, &str, &[&str]); 14] = [
     (
         "https://openrouter.ai/api/v1",
         "qwen/qwen3.6-35b-a3b",
@@ -240,7 +240,12 @@ const SENT: [(&str, &str, &[&str]); 13] = [
     (
         "https://router.requesty.ai/v1",
         "vertex/claude-haiku-5-5@eu",
-        &[],
+        &["requesty"],
+    ),
+    (
+        "https://router.eu.requesty.ai/v1",
+        "vertex/claude-sonnet-5@eu",
+        &["requesty"],
     ),
     (
         "https://openrouter.ai/api/v1",
@@ -248,6 +253,43 @@ const SENT: [(&str, &str, &[&str]); 13] = [
         &["session_id"],
     ),
 ];
+
+/// The `(message, block)` positions of the content blocks that carry a
+/// `cache_control` field.
+fn marked_blocks(body: &Value) -> Vec<(usize, usize)> {
+    let mut marked = Vec::new();
+    for (m, message) in body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (b, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if block.get("cache_control").is_some() {
+                marked.push((m, b));
+            }
+        }
+    }
+    marked
+}
+
+/// The position of the last block of the last message at or before
+/// `message` that holds a block.
+fn last_block_through(body: &Value, message: usize) -> (usize, usize) {
+    let messages = body["messages"].as_array().expect("messages");
+    (0..=message)
+        .rev()
+        .find_map(|m| {
+            let blocks = messages[m]["content"].as_array()?.len();
+            blocks.checked_sub(1).map(|b| (m, b))
+        })
+        .expect("a message with a block")
+}
 
 #[tokio::test]
 async fn each_route_s_requests_carry_only_the_cache_fields_it_needs() {
@@ -264,6 +306,30 @@ async fn each_route_s_requests_carry_only_the_cache_fields_it_needs() {
                 .map(|(key, _)| key.clone())
                 .collect();
             assert_eq!(carried, sent, "{base_url} {model}");
+            let marked = marked_blocks(&body);
+            if sent.contains(&"requesty") {
+                assert_eq!(body["requesty"], json!({"auto_cache": false}), "{body}");
+                let messages = body["messages"].as_array().expect("messages");
+                let task = messages
+                    .iter()
+                    .position(|m| m["role"] == "user")
+                    .expect("the task");
+                assert_eq!(
+                    marked,
+                    [
+                        last_block_through(&body, task),
+                        last_block_through(&body, messages.len() - 1)
+                    ],
+                    "the opening's and the request's last block: {body}"
+                );
+            } else if (base_url, model) != (MARKED_BLOCK_ROUTE.base_url, MARKED_BLOCK_ROUTE.model) {
+                assert_eq!(marked, [], "{base_url} {model}: no block marker");
+            }
+            assert_ne!(
+                body.pointer("/requesty/auto_cache"),
+                Some(&json!(true)),
+                "{base_url} {model}"
+            );
         }
     }
 }
@@ -457,6 +523,12 @@ mod tracking {
 
     /// A provider answering every request with this recorded usage block.
     async fn provider(usage: Value) -> (MockServer, OpenAICompatibleModel) {
+        provider_on(AUTOMATIC_ROUTE, usage).await
+    }
+
+    /// A provider on the cache rules of `route` answering every request with
+    /// this recorded usage block.
+    async fn provider_on(route: &str, usage: Value) -> (MockServer, OpenAICompatibleModel) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -468,7 +540,7 @@ mod tracking {
             .mount(&server)
             .await;
         let model = OpenAICompatibleModel::new(server.uri(), "scripted-key".to_string(), None)
-            .with_cache_rules_of(AUTOMATIC_ROUTE);
+            .with_cache_rules_of(route);
         (server, model)
     }
 
@@ -492,9 +564,19 @@ mod tracking {
         opening: &str,
         working: &str,
     ) -> CacheReport {
+        send_as(model, "m", session, opening, working).await
+    }
+
+    async fn send_as(
+        model: &OpenAICompatibleModel,
+        model_name: &str,
+        session: &str,
+        opening: &str,
+        working: &str,
+    ) -> CacheReport {
         let agent = AgentConfig {
             name: "Seat_Track".to_string(),
-            model_name: "m".to_string(),
+            model_name: model_name.to_string(),
             use_streaming: false,
             cache_session: Some(session.to_string()),
             ..Default::default()
@@ -571,6 +653,29 @@ mod tracking {
 
         let unreported = send(&silent, session, &cacheable("search"), "round 4").await;
         assert_eq!(unreported.outcome, CacheOutcome::NotReported);
+    }
+
+    #[tokio::test]
+    async fn the_first_request_of_a_phase_on_a_marked_opening_is_expected_to_read() {
+        const ROUTE: &str = "https://router.eu.requesty.ai/v1";
+        const MODEL: &str = "vertex/claude-sonnet-5@eu";
+        let (server, model) = provider_on(ROUTE, usage(Some(2048))).await;
+        let session = "tracking-marked-opening";
+        let opening = cacheable("sort");
+        let first = send_as(&model, MODEL, session, &opening, "propose").await;
+        assert_eq!(
+            first.expectation.reason,
+            Some(CacheMissReason::FirstRequest)
+        );
+        let next_phase = send_as(&model, MODEL, session, &opening, "evaluate").await;
+        assert_eq!(next_phase.outcome, CacheOutcome::ReadAsExpected);
+        let requests = server.received_requests().await.expect("recorded");
+        let body: Value = serde_json::from_slice(&requests[1].body).expect("a JSON body");
+        assert_eq!(
+            body["messages"][1]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the opening carries the route's marker"
+        );
     }
 
     #[tokio::test]

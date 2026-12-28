@@ -174,10 +174,20 @@ byte the same:
 - **The route's cache rules.** Where a route needs a marker to cache, or keeps
   a conversation on one upstream by a session field, each deliberation request
   carries them; the session field holds an opaque id of the seat and the job.
-  A rule's `marker_on` puts the marker at the top level of the body or on
-  every content block of every message; marking every block marks the same
+  A rule's `marker_on` puts the marker at the top level of the body
+  (`request`), on every content block of every message (`each_block`), or on
+  the last content block of the stable opening and the last content block of
+  the request (`opening_and_last_block`). Marking every block marks the same
   blocks of each repeated message, so each request of a phase still starts
-  with the previous one, byte for byte.
+  with the previous one, byte for byte. With `opening_and_last_block` every
+  text content is one text block and the marker on the request's last block
+  moves to the next request's last block; the content a provider caches
+  stays the previous request's, byte for byte. The stable opening is the tool
+  block and the messages through the first user message, the one that
+  carries the task; a request whose last message holds no block, an
+  assistant turn of tool calls alone, carries the marker on the last message
+  before it that holds one. A rule's `body_fields` are fixed fields at the
+  top level of the body.
 
 The cache use is reported on the telemetry stream. Each request's
 `llm_request_complete` event says whether a cached read of the opening was
@@ -243,7 +253,8 @@ The Claude route held a prefix for its documented five minutes; the other
 three held theirs past the pause, and their cache rules name that lifetime.
 The Claude run of this design carried Requesty's `auto_cache` marker, which
 added about 26,000 tokens of billed cache writes; the route read from cache
-without it, so its rules send none.
+without it, so a Claude request sets `auto_cache` to `false` and places its
+own two markers, as the Requesty measurement below shows.
 
 Cache rules are data. The SDK ships one rule file,
 [`crates/quorum-rs/src/providers/cache_rules/shipped.yml`](../../crates/quorum-rs/src/providers/cache_rules/shipped.yml),
@@ -284,7 +295,8 @@ and the rules hold it as unknown.
 | OpenRouter, Alibaba (`qwen/qwen3-max`, `qwen/qwen-plus`, `qwen/qwen3.6-plus`, `qwen/qwen3-coder-plus`, `qwen/qwen3-coder-flash`, `deepseek/deepseek-v3.2`) | `openrouter.ai`, `*.openrouter.ai` | `cache_control` `{"type": "ephemeral"}` on every content block, and `session_id` | 5 min | 1,024 | 1.25 / 0.1 | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
 | OpenRouter, OpenAI | `openrouter.ai`, `*.openrouter.ai` | `session_id` | – | 1,024 | – | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
 | OpenRouter, other models | `openrouter.ai`, `*.openrouter.ai` | `session_id` | – | – | – | `prompt_tokens_details.cached_tokens`, `.cache_write_tokens` |
-| Requesty | `router.requesty.ai`, `router.eu.requesty.ai` | nothing: Requesty caches on every upstream by itself | 10 min on `azure/*` and `openai/*`; 335 s on `sference/*` and 332 s on `nebius/*`, measured lower bounds; 5 min on Claude models elsewhere | – | – / 1 on `nebius/*` | `prompt_tokens_details.cached_tokens`, `.caching_tokens` for writes |
+| Requesty, Claude models (`*claude*`) | `router.requesty.ai`, `router.eu.requesty.ai` | `requesty` `{"auto_cache": false}` at the top level (`body_fields`) and `cache_control` `{"type": "ephemeral"}` on the last block of the stable opening and on the last block of the request (`marker_on: opening_and_last_block`), as measured on Requesty EU on 28 December 2026 | 5 min | – | – | `prompt_tokens_details.cached_tokens`, `.caching_tokens` for writes |
+| Requesty, other models | `router.requesty.ai`, `router.eu.requesty.ai` | nothing: Requesty caches on these upstreams by itself | 10 min on `azure/*` and `openai/*`; 335 s on `sference/*` and 332 s on `nebius/*`, measured lower bounds | – | – / 1 on `nebius/*` | `prompt_tokens_details.cached_tokens`, `.caching_tokens` for writes |
 | Phala | `inference.phala.com` | nothing | – | – | the model's `pricing.input_cache_read` | `prompt_tokens_details.cached_tokens` |
 | Anthropic | `api.anthropic.com` | nothing: the compatible endpoint caches nothing | – | – | – | none |
 | OpenAI, GPT-5.6 and later | `api.openai.com` | nothing | 30 min, renewed by a read | 1,024 | 1.25 / 0.1 (0.05 on GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Sol and Terra) | `prompt_tokens_details.cached_tokens` |
@@ -298,7 +310,19 @@ Anthropic's compatible endpoint states that prompt caching is supported only
 on the native Claude API, and it returns `prompt_tokens_details` empty, so a
 Claude seat on it reads nothing from cache and its requests report no cached
 count. Requesty sells the hour on Anthropic and Vertex through a `ttl` on a
-block marker; its rules send no marker and offer no hour. Model Studio also offers an explicit cache, a `cache_control` marker
+block marker; its rules offer no hour.
+
+On Requesty EU on 28 December 2026, `vertex/claude-sonnet-5@eu` with an
+opening of 9,279 tokens, a request that carried nothing was forwarded with
+no breakpoint on the first request of every phase: it read and wrote
+nothing and was billed at the full input price. With `requesty.auto_cache:
+false` and the two block markers, the first request of a phase read the
+9,279 tokens of the opening and each later request read the previous one.
+Left unset, `auto_cache` adds Requesty's own breakpoints beside the
+request's, and three of five later requests wrote the whole prompt again, so
+a Claude request sets it to `false`. The seat's expected cache reads count
+the first request of a phase on this route, as on every route whose opening
+repeats within its lifetime. Model Studio also offers an explicit cache, a `cache_control` marker
 on a message block with a five-minute lifetime; a seat uses the implicit one,
 which needs no marker. The Z.ai caching page bills a hit at "usually 50%" of
 input while its pricing table lists GLM-5.4's cached input at under a fifth,

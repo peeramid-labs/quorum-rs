@@ -12,8 +12,11 @@
 # `rules` fields: `breakpoint` (provider, router_on_request, client_per_block,
 # unavailable), `marker` (request fields that ask for caching), `marker_on`
 # (request: the top level of the body, the default; each_block: every content
-# block of every message), `lifetimes` (default first; a number followed by
-# s, m or h), `min_cacheable_tokens`, `write_price_share`, `read_price_share`,
+# block of every message; opening_and_last_block: the last content block of
+# the stable opening, the messages through the first user message, and the
+# last content block of the request), `body_fields` (fixed fields at the top
+# level of the body), `lifetimes` (default first; a number followed by s, m or
+# h), `min_cacheable_tokens`, `write_price_share`, `read_price_share`,
 # `read_renews_lifetime`, `session_field`. A field left out is unstated.
 
 # OpenRouter, Claude models: "Add a single `cache_control` field at the top
@@ -150,8 +153,8 @@
 # by the model id's first segment. On the Claude route a request that changes
 # `tool_choice`, as the forced-submission step does, read nothing from cache.
 # A block marker's `ttl` "default value is `5m`. You can also set this to
-# `1h` when using Anthropic and Vertex only"; these rules send no marker, so
-# they offer no hour. Requesty documents no session field; the usage reports
+# `1h` when using Anthropic and Vertex only"; these rules offer no hour, and
+# the Claude entry below states the marker a Claude request carries. Requesty documents no session field; the usage reports
 # `usage.prompt_tokens_details.caching_tokens` and `.cached_tokens`.
 # <https://docs.requesty.ai/features/manual-caching>
 #
@@ -184,9 +187,24 @@
 
 # Requesty, Claude on any other upstream: Anthropic's default lifetime.
 # <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+# Measured on Requesty EU, 28 December 2026, `vertex/claude-sonnet-5@eu`, an
+# opening of 9,279 tokens: with nothing sent, the first request of a phase
+# read and wrote nothing, on four of four requests. With
+# `requesty.auto_cache: false` and a `cache_control` marker on the last block
+# of the opening and on the last block of the request, the first request of a
+# phase read the 9,279 tokens and later requests read the previous request.
+# Left unset, `auto_cache` adds Requesty's own breakpoints next to the
+# request's, and three of five later requests wrote the whole prompt again.
+# A block marker's `ttl` "default value is `5m`".
+# <https://docs.requesty.ai/features/manual-caching.md>,
+# <https://docs.requesty.ai/features/auto-caching.md>
 - hosts: ["requesty.ai", "*.requesty.ai"]
   models: ["*claude*"]
   rules:
+    breakpoint: client_per_block
+    marker: {cache_control: {type: ephemeral}}
+    marker_on: opening_and_last_block
+    body_fields: {requesty: {auto_cache: false}}
     lifetimes: ["5m"]
 
 # Phala: "Prompt caching happens at the provider. Cache activation depends on

@@ -46,6 +46,13 @@ pub enum MarkerPlacement {
     /// Every request marks the same blocks of the messages it repeats, so a
     /// request still starts with the previous one, byte for byte.
     EachBlock,
+    /// The marker's fields sit on the last content block of the stable
+    /// opening, the messages through the first user message, and on the
+    /// last content block of the request; each sits on the last message at
+    /// or before that point that holds a block. Every message whose content
+    /// is text becomes one text block, so a request repeats the previous
+    /// one's blocks and only the previous request's last marker is gone.
+    OpeningAndLastBlock,
 }
 
 /// The caching facts of one route. A field left `None` or empty is one the
@@ -58,9 +65,13 @@ pub struct CacheRules {
     /// The fields a request carries to ask the route for caching, a JSON
     /// object, placed where [`marker_on`](Self::marker_on) says.
     pub marker: Option<Value>,
-    /// `request`, the default, or `each_block`: the body itself, or every
-    /// content block of every message.
+    /// `request`, the default, `each_block` or `opening_and_last_block`:
+    /// the body itself, every content block of every message, or the last
+    /// block of the stable opening and of the request.
     pub marker_on: MarkerPlacement,
+    /// The top-level request fields the route needs beside the marker,
+    /// written into each request as they stand.
+    pub body_fields: Option<Value>,
     /// The cache lifetimes the route offers, its default first, each a
     /// number followed by `s`, `m` or `h`.
     pub lifetimes: Vec<String>,
@@ -112,8 +123,8 @@ impl CacheRules {
     /// Adds to a request body what this route needs to cache the prefix of
     /// a conversation that `session` names: the marker where
     /// [`marker_on`](Self::marker_on) puts it, with `lifetime` as the
-    /// marker's `ttl` when it is not the route's default, and the session
-    /// field.
+    /// marker's `ttl` when it is not the route's default, the route's
+    /// [`body_fields`](Self::body_fields) and the session field.
     pub fn apply(&self, body: &mut Value, session: &str, lifetime: Option<&str>) {
         let Some(object) = body.as_object_mut() else {
             return;
@@ -130,7 +141,13 @@ impl CacheRules {
             match self.marker_on {
                 MarkerPlacement::Request => object.extend(fields),
                 MarkerPlacement::EachBlock => mark_each_block(object, &fields),
+                MarkerPlacement::OpeningAndLastBlock => {
+                    mark_opening_and_last_block(object, &fields)
+                }
             }
+        }
+        if let Some(Value::Object(fields)) = &self.body_fields {
+            object.extend(fields.clone());
         }
         if let Some(field) = &self.session_field {
             object.insert(field.clone(), json!(session));
@@ -200,6 +217,9 @@ impl TryFrom<RawCacheRule> for CacheRule {
         }
         if rules.marker.as_ref().is_some_and(|m| !m.is_object()) {
             return Err("`marker` must be an object of request fields".into());
+        }
+        if rules.body_fields.as_ref().is_some_and(|f| !f.is_object()) {
+            return Err("`body_fields` must be an object of request fields".into());
         }
         for (field, share) in [
             ("write_price_share", rules.write_price_share),
@@ -309,15 +329,50 @@ fn mark_each_block(
         .iter_mut()
         .filter_map(|message| message.get_mut("content"))
     {
-        if let Some(message_text) = content.as_str().filter(|written| !written.is_empty()) {
-            *content = json!([{"type": "text", "text": message_text}]);
-        }
+        text_as_block(content);
         // slop:allow naming_slop: `content` is the message field of that name
         if let Value::Array(content_blocks) = content {
             for content_block in content_blocks.iter_mut().filter_map(Value::as_object_mut) {
                 content_block.extend(fields.clone());
             }
         }
+    }
+}
+
+/// Puts `fields` on the last content block of the stable opening of `body`
+/// and on the last content block of the request, each on the last message at
+/// or before that point that holds a block. Text content becomes one text
+/// block; a message with no content, or empty text, is left as it is.
+fn mark_opening_and_last_block(
+    body: &mut serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
+) {
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return;
+    };
+    for content in messages
+        .iter_mut()
+        .filter_map(|message| message.get_mut("content"))
+    {
+        text_as_block(content);
+    }
+    let opening = crate::providers::cache_tracker::opening_len(messages);
+    for end in [opening, messages.len()] {
+        if let Some(last_block) = messages[..end].iter_mut().rev().find_map(|message| {
+            message
+                .get_mut("content")?
+                .as_array_mut()?
+                .last_mut()?
+                .as_object_mut()
+        }) {
+            last_block.extend(fields.clone());
+        }
+    }
+}
+
+fn text_as_block(content: &mut Value) {
+    if let Some(message_text) = content.as_str().filter(|written| !written.is_empty()) {
+        *content = json!([{"type": "text", "text": message_text}]);
     }
 }
 

@@ -133,15 +133,95 @@ fn phala_has_its_own_entry_and_the_request_carries_nothing() {
     assert_eq!(body, unchanged);
 }
 
+/// A seat's request on a route: the stable opening (system message and task),
+/// the phase's instructions, a tool call and its result.
+fn phase_request() -> Value {
+    json!({"model": "m", "messages": [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "<task>t</task>"},
+        {"role": "user", "content": "instructions"},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]},
+        {"role": "tool", "content": "r", "tool_call_id": "c1"}
+    ]})
+}
+
+/// The indices of the messages whose content blocks carry a `cache_control`
+/// field, each with the number of such blocks.
+fn marked_messages(body: &Value) -> Vec<(usize, usize)> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, message)| {
+            let marked = message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get("cache_control").is_some())
+                .count();
+            (marked > 0).then_some((i, marked))
+        })
+        .collect()
+}
+
+/// Every Requesty upstream other than a Claude model is sent nothing. A
+/// Claude model is sent `requesty.auto_cache: false` and a marker on the last
+/// block of the stable opening and on the last block of the request, as
+/// measured on Requesty EU on 28 December 2026. No request asks Requesty to
+/// place breakpoints itself.
 #[test]
 fn a_requesty_request_carries_nothing_on_any_upstream() {
     for base in REQUESTY_HOSTS {
         for model in REQUESTY_ROUTES.map(|(model, _)| model) {
-            let mut body = json!({"model": "m"});
+            let mut body = phase_request();
             shipped(base, model).apply(&mut body, "s", None);
-            assert_eq!(body, json!({"model": "m"}), "{base} {model}");
+            if REQUESTY_CLAUDE_MODELS.contains(&model) {
+                continue;
+            }
+            assert_eq!(body, phase_request(), "{base} {model}");
+        }
+        for model in REQUESTY_CLAUDE_MODELS {
+            let mut body = phase_request();
+            shipped(base, model).apply(&mut body, "s", None);
+            assert_eq!(body["requesty"], requesty_claude_fields(), "{base} {model}");
+            let mut rest = body.clone();
+            rest.as_object_mut().expect("an object").remove("requesty");
+            rest["messages"] = phase_request()["messages"].clone();
+            assert_eq!(rest, phase_request(), "{base} {model}: one field added");
+            assert_eq!(marked_messages(&body), [(1, 1), (4, 1)], "{base} {model}");
+            assert_eq!(
+                body["messages"][1]["content"][0]["cache_control"],
+                ephemeral()
+            );
+            assert_eq!(
+                body["messages"][4]["content"][0]["cache_control"],
+                ephemeral()
+            );
+        }
+        for model in REQUESTY_ROUTES
+            .map(|(model, _)| model)
+            .into_iter()
+            .chain(REQUESTY_CLAUDE_MODELS)
+        {
+            let mut body = phase_request();
+            shipped(base, model).apply(&mut body, "s", None);
+            assert_ne!(
+                body.pointer("/requesty/auto_cache"),
+                Some(&json!(true)),
+                "{base} {model}"
+            );
         }
     }
+}
+
+const REQUESTY_CLAUDE_MODELS: [&str; 2] =
+    ["vertex/claude-haiku-5-5@eu", "vertex/claude-sonnet-5@eu"];
+
+/// The `requesty` field a Claude request carries, as measured on Requesty EU
+/// on 28 December 2026.
+fn requesty_claude_fields() -> Value {
+    json!({"auto_cache": false})
 }
 
 /// The Requesty routes seats use and the lifetime each upstream's rule
@@ -166,11 +246,12 @@ fn each_requesty_upstream_has_its_own_lifetime() {
         for (model, lifetime) in REQUESTY_ROUTES {
             let rules = shipped(base, model);
             assert_eq!(rules.lifetime(None), lifetime, "{base} {model}");
-            assert_eq!(
-                rules.breakpoint,
-                CacheBreakpoint::Provider,
-                "{base} {model}"
-            );
+            let breakpoint = if REQUESTY_CLAUDE_MODELS.contains(&model) {
+                CacheBreakpoint::ClientPerBlock
+            } else {
+                CacheBreakpoint::Provider
+            };
+            assert_eq!(rules.breakpoint, breakpoint, "{base} {model}");
         }
     }
 }
@@ -284,6 +365,105 @@ fn each_block_marking_keeps_every_repeated_message_byte_for_byte() {
         rules.lifetimes[1]
     );
     assert!(long.get("cache_control").is_none());
+}
+
+/// The rules of a route that marks the opening's last block and the
+/// request's last block and sends one fixed body field.
+fn opening_and_last_block() -> CacheRules {
+    rule_set(
+        "- hosts: [h]\n  rules: {marker: {cache_control: {type: ephemeral}}, marker_on: opening_and_last_block, body_fields: {gateway: {auto: false}}, lifetimes: [5m, 1h]}\n",
+    )
+    .rules
+    .remove(0)
+    .rules
+}
+
+#[test]
+fn opening_and_last_block_marks_two_blocks_and_makes_every_text_a_block() {
+    let rules = opening_and_last_block();
+    let mut body = phase_request();
+    rules.apply(&mut body, "s", None);
+    assert_eq!(body["gateway"], json!({"auto": false}));
+    assert!(body.get("cache_control").is_none());
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role": "system", "content": [{"type": "text", "text": "s"}]},
+            {"role": "user", "content": [{"type": "text", "text": "<task>t</task>", "cache_control": ephemeral()}]},
+            {"role": "user", "content": [{"type": "text", "text": "instructions"}]},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "content": [{"type": "text", "text": "r", "cache_control": ephemeral()}], "tool_call_id": "c1"}
+        ])
+    );
+
+    let mut long = phase_request();
+    rules.apply(&mut long, "s", Some(&rules.lifetimes[1]));
+    assert_eq!(
+        long["messages"][1]["content"][0]["cache_control"]["ttl"],
+        rules.lifetimes[1]
+    );
+    assert!(
+        long["gateway"].get("ttl").is_none(),
+        "the lifetime rides on the marker"
+    );
+}
+
+#[test]
+fn opening_and_last_block_marks_the_last_message_that_holds_a_block() {
+    let rules = opening_and_last_block();
+    for last in [
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c2"}]}),
+        json!({"role": "assistant", "content": ""}),
+        json!({"role": "assistant", "content": []}),
+    ] {
+        let mut body = phase_request();
+        body["messages"].as_array_mut().unwrap().push(last.clone());
+        rules.apply(&mut body, "s", None);
+        assert_eq!(marked_messages(&body), [(1, 1), (4, 1)], "{last}");
+        assert_eq!(body["messages"][5], last, "{last}");
+    }
+    let mut assistant = phase_request();
+    assistant["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": "a"}));
+    rules.apply(&mut assistant, "s", None);
+    assert_eq!(marked_messages(&assistant), [(1, 1), (5, 1)]);
+
+    let mut blocks = json!({"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
+    ]});
+    rules.apply(&mut blocks, "s", None);
+    assert_eq!(
+        blocks["messages"][0]["content"],
+        json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b", "cache_control": ephemeral()}]),
+        "the opening is the request: one marker, on its last block"
+    );
+}
+
+/// The request that follows marks its own last block, and every message it
+/// repeats is the previous request's with that request's last marker gone.
+#[test]
+fn opening_and_last_block_moves_only_the_last_marker_between_requests() {
+    let rules = opening_and_last_block();
+    let mut earlier = phase_request();
+    let mut later = phase_request();
+    later["messages"].as_array_mut().unwrap().extend([
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c2"}]}),
+        json!({"role": "tool", "content": "r2", "tool_call_id": "c2"}),
+    ]);
+    rules.apply(&mut earlier, "s", None);
+    rules.apply(&mut later, "s", None);
+    let mut unmarked = earlier["messages"].clone();
+    unmarked[4]["content"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    assert_eq!(
+        later["messages"].as_array().unwrap()[..5],
+        unmarked.as_array().unwrap()[..]
+    );
+    assert_eq!(marked_messages(&later), [(1, 1), (6, 1)]);
 }
 
 #[test]
@@ -570,6 +750,10 @@ fn malformed_rule_data_is_refused_with_the_field_named() {
             "lifetimes",
         ),
         ("- hosts: [h]\n  rules: {marker: \"cache\"}\n", "marker"),
+        (
+            "- hosts: [h]\n  rules: {body_fields: \"auto_cache\"}\n",
+            "body_fields",
+        ),
         (
             "- hosts: [h]\n  rules: {read_price_share: -0.1}\n",
             "read_price_share",
