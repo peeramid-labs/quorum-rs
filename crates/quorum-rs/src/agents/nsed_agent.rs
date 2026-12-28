@@ -1093,7 +1093,7 @@ impl ProposerEvaluatorAgent {
         // provider's prefix cache can serve it. A reader with nothing to read yet
         // answers so in a line. Each is built with the current round and
         // candidates; that is what it reads, and its schema is the same.
-        if let Some(store) = &context.store {
+        if let Some(store) = context.store.as_ref().filter(|_| !answers_alone(context)) {
             all_tools.push(Box::new(
                 ReadProposalTool::new(store.clone(), context.round_number)
                     .with_candidates(context.candidates.clone()),
@@ -1790,12 +1790,23 @@ const SUBMISSION_TOOLS: [&str; 2] = ["submit_proposal", "submit_batch_evaluation
 
 /// Both submission tools, declared in every phase so the tool block of a
 /// seat's requests is the same in every phase of a job. The phase's turn
-/// names the one it accepts.
+/// names the one it accepts. A seat that answers alone is declared only
+/// `submit_proposal`.
 fn submission_tools(context: &AgentContext) -> Vec<ChatCompletionTool> {
-    vec![
-        submit_proposal_tool(context.forced_proposal_schema.as_ref()),
-        submit_batch_evaluation_tool(),
-    ]
+    let proposal = submit_proposal_tool(context.forced_proposal_schema.as_ref());
+    if answers_alone(context) {
+        return vec![proposal];
+    }
+    vec![proposal, submit_batch_evaluation_tool()]
+}
+
+/// Whether the seat proposes in a job of one round. Such a seat has no
+/// earlier round to read and no candidate to judge, and the job is answered
+/// by its proposal.
+fn answers_alone(context: &AgentContext) -> bool {
+    context.total_rounds == 1
+        && context.phase == DeliberationPhase::Proposing
+        && context.candidates.is_empty()
 }
 
 /// The re-quote instruction fed back to the model, naming the exact cites that
@@ -3186,9 +3197,13 @@ fn system_message_for(
     context: &AgentContext,
     tool_schemas: &[ChatCompletionTool],
 ) -> String {
+    let lone = answers_alone(context)
+        .then(|| prompt_set.get_lone_system_message(&agent_config.name))
+        .flatten();
     let mut system_message = agent_config
         .system_prompt_override
         .clone()
+        .or(lone)
         .unwrap_or_else(|| {
             prompt_set.get_system_message(
                 &agent_config.name,
