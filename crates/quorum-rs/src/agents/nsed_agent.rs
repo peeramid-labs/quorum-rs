@@ -3260,6 +3260,9 @@ fn system_message_for(
              Tools prefixed 'user_' are serviced outside this system. Responses may be delayed.\n\
              You MUST supply all required parameters defined in the tool schema. \
              For messaging tools, always include your question or message in the 'message' parameter — never call with empty arguments.\n\
+             When a tool gave you a fact, answer from it. \
+             State what the tool results hold; if you add anything they do not hold, say plainly that it is your own guess; \
+             keep the answer as short as the question needs.\n\
              </external_tools>\n",
         );
     }
