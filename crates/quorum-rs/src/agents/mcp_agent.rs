@@ -1166,6 +1166,8 @@ impl NsedAgent for McpAgent {
 
 // ─── ClaudeAgent ─────────────────────────────────────────────────────────────
 
+pub(crate) const PROMPT_CACHE_TTL_ENV: &str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+
 /// An agent that invokes Claude CLI with NSED MCP tools via `--mcp-config`.
 ///
 /// **How it works:**
@@ -1188,6 +1190,7 @@ pub struct ClaudeAgent {
     run_usage: super::session_store::RunUsage,
     proposal_schemas: super::session_store::ProposalSchemas,
     cache_rules: crate::providers::cache_rules::CacheRules,
+    cache_lifetime: Option<String>,
 }
 
 impl ClaudeAgent {
@@ -1211,6 +1214,7 @@ impl ClaudeAgent {
                 super::session_store::SessionStore::new(),
             ),
             proposal_schemas: Default::default(),
+            cache_lifetime: None,
         }
     }
 
@@ -1757,7 +1761,7 @@ impl ClaudeAgent {
                 started,
                 ended: std::time::Instant::now(),
                 resumed,
-                lifetime_secs: self.cache_rules.lifetime_secs(None),
+                lifetime_secs: self.cache_rules.lifetime_secs(self.prompt_cache_lifetime()),
             };
             self.run_usage
                 .record(session_uuid, session_uuid, &agent, totals, run)
@@ -1792,6 +1796,32 @@ impl ClaudeAgent {
                 ..ctx.clone()
             }),
             None => std::borrow::Cow::Borrowed(ctx),
+        }
+    }
+
+    /// The seat with the prompt cache lifetime of its provider entry, which
+    /// it exports to the CLI as [`PROMPT_CACHE_TTL_ENV`]. Fails on a lifetime
+    /// the seat's cache rules do not offer.
+    pub(crate) fn with_cache_lifetime(mut self, lifetime: Option<&str>) -> Result<Self> {
+        let offered = &self.cache_rules.lifetimes;
+        if let Some(value) = lifetime.filter(|value| !offered.iter().any(|l| l == value)) {
+            let accepted: Vec<String> = offered.iter().map(|l| format!("`{l}`")).collect();
+            anyhow::bail!(
+                "`cache_lifetime` is `{value}`, which Claude Code does not accept; set {}",
+                accepted.join(" or ")
+            );
+        }
+        self.cache_lifetime = lifetime.map(str::to_string);
+        Ok(self)
+    }
+
+    /// The lifetime the CLI caches this seat's conversation for: the seat's
+    /// own [`PROMPT_CACHE_TTL_ENV`] entry when it sets one, else the provider
+    /// entry's. `None` leaves Claude Code's default.
+    fn prompt_cache_lifetime(&self) -> Option<&str> {
+        match self.claude_config.env.get(PROMPT_CACHE_TTL_ENV) {
+            Some(value) => Some(value),
+            None => self.cache_lifetime.as_deref(),
         }
     }
 
@@ -1926,6 +1956,9 @@ impl ClaudeAgent {
         // Always set cwd from the resolver so a per-job override (agent_working_dir) wins
         // over the static config and the process launch dir.
         cmd.current_dir(self.phase_working_dir(ctx));
+        if let Some(lifetime) = &self.cache_lifetime {
+            cmd.env(PROMPT_CACHE_TTL_ENV, lifetime);
+        }
         for (k, v) in &self.claude_config.env {
             cmd.env(k, v);
         }
@@ -7366,3 +7399,6 @@ mod tool_list_tests;
 
 #[cfg(test)]
 mod phase_command_tests;
+
+#[cfg(test)]
+mod cache_lifetime_tests;

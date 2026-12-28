@@ -221,14 +221,15 @@ impl ProviderFactory for ClaudeFactory {
                 .as_deref()
                 .unwrap_or(&agent_config.model_name),
         );
-        Ok(Some(Arc::new(
-            ClaudeAgent::new(
-                agent_config.clone(),
-                claude_cfg,
-                Arc::new(DefaultPromptSet::new()),
-            )
-            .with_cache_rules(cache_rules),
-        )))
+        let agent = ClaudeAgent::new(
+            agent_config.clone(),
+            claude_cfg,
+            Arc::new(DefaultPromptSet::new()),
+        )
+        .with_cache_rules(cache_rules)
+        .with_cache_lifetime(provider.cache_lifetime.as_deref())
+        .map_err(|e| anyhow::anyhow!("claude agent '{}': {e}", agent_config.name))?;
+        Ok(Some(Arc::new(agent)))
     }
 }
 
@@ -1343,3 +1344,6 @@ agents:
         );
     }
 }
+
+#[cfg(test)]
+mod claude_cache_lifetime_tests;

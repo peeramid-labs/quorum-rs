@@ -96,6 +96,18 @@ pub struct ProviderEntry {
     pub models: HashMap<String, ModelDef>,
     /// For example `1h` where the route offers it; a value the route does not
     /// offer, or none, leaves the route's default (`5m` on most routes).
+    ///
+    /// On a `claude` provider, a seat that runs Claude Code, the value is one
+    /// its cache rules offer, `5m` or `1h` in the shipped rules, and building
+    /// the seat refuses any other. The seat exports it to
+    /// the CLI as `CLAUDE_CODE_PROMPT_CACHE_TTL` (Claude Code v2.1.242 or
+    /// later), which sets how long the main conversation's prefix stays
+    /// cached, and counts the expected cache reads of its runs with it.
+    /// One-hour cache writes are billed at a higher rate. On a Claude
+    /// subscription within its plan's usage Claude Code requests the hour by
+    /// itself, so there the value only makes the count match. A
+    /// `CLAUDE_CODE_PROMPT_CACHE_TTL` entry in the seat's `claude.env` takes
+    /// precedence.
     #[serde(default)]
     pub cache_lifetime: Option<String>,
     /// The cache rules of this provider's routes, set when an agent is

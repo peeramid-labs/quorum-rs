@@ -195,8 +195,10 @@ runs: `requests` is the runs behind the call, `cache_reads` the resumed runs
 whose result reported at least half the previous run's input as cached
 (`DEFAULT_CLI_RESUME_READ_SHARE`), and `cache_reads_expected` the runs that
 resumed the session within the cache lifetime the rules give the seat's
-provider type, five minutes for Claude Code and ten for Codex in the shipped
-rules, counted from the end of the session's previous run. A run that starts a new session expects no read. A resumed run whose
+provider type, counted from the end of the session's previous run. In the
+shipped rules that lifetime is ten minutes for Codex. For Claude Code it is
+the seat's prompt cache lifetime described below, five minutes when none is
+set. A run that starts a new session expects no read. A resumed run whose
 session prefix has left the cache still reads the CLI's own system prompt and
 tool definitions from cache, a small part of what the previous run sent, so
 that count alone is no read. `longest_request_gap_ms`
@@ -210,6 +212,19 @@ every phase of a job: `nsed_propose` carries the job's proposal schema in the
 evaluate phase too, taken from the propose phase of the same job and session
 when the evaluate task carries none, and the declared user tools are listed in
 both phases. What a tool call may do still depends on the phase.
+
+A Claude Code seat's provider entry may set `cache_lifetime` to a lifetime
+its cache rules offer, `5m` or `1h` in the shipped rules; building the seat
+refuses any other value. The seat exports it to the CLI as
+`CLAUDE_CODE_PROMPT_CACHE_TTL`, which sets how long the provider keeps the
+main conversation's prefix (Claude Code v2.1.242 or later), and counts the
+expected reads of its runs with it. With `1h` a session keeps its cache while
+the seat waits for the other seats; one-hour cache writes are billed at a
+higher rate than five-minute ones. Claude Code requests the hour by itself on
+a Claude subscription within its plan's usage, so there the field only makes
+the count match; on a key billed per token the default is five minutes. A
+`CLAUDE_CODE_PROMPT_CACHE_TTL` entry in the seat's `claude.env` takes
+precedence over the field, for the CLI and for the count.
 
 On 2026-12-25 one task's tool loop ran on four routes of Requesty EU, once
 with the request shape before this design and once with it. *Allowed* is the
