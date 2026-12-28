@@ -139,7 +139,7 @@ sequenceDiagram
 ```
 
 - While proposing, a call to a write tool reaches no handler; the propose task's ledger records it.
-- While evaluating, write tools are not offered. Evaluators see a proposal's writes after its text.
+- A hosted seat offers the declared write tools in every phase, so each request of a job carries one tool block. While evaluating, a call to a write tool reaches no handler, is recorded nowhere and is answered with `WITHHELD_REPLY`. Evaluators see a proposal's writes after its text.
 - Before a proposal is handed in, it is assembled whole (through the submission validator, when one is set) and each write is checked. A failed write is removed so the corrected call replaces it.
 - After `write_contract.retries` corrections the task fails with the class `write_contract`, and the seat sits out that cycle.
 - An exec seat runs once and answers once, so it has no session to correct its writes in: it hands them in as the proposal's `writes`, they are checked once, and a failure fails the task with the class `write_contract`.
@@ -156,8 +156,9 @@ byte the same:
 
 - **The stable opening.** Every request opens with the tool block, the system
   message, then one user message with the date the task was issued and the
-  task. The tool block declares the deliberation readers and both submission
-  tools in every round and phase.
+  task. The tool block declares the deliberation readers, both submission
+  tools and the job's declared tools, write tools included, in every round
+  and phase.
 - **The phase's content.** A second user message carries what the phase is
   given, as the prompt set renders it, closed by a `<turn>` block with the
   round, the phase and the submission tool the phase accepts, then the

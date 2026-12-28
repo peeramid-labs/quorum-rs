@@ -1113,12 +1113,12 @@ impl ProposerEvaluatorAgent {
             ));
         }
 
-        // Inject user-defined tools if handler is available
+        // Inject user-defined tools if handler is available. Write tools are
+        // offered in every phase so the tool block stays the same; without a
+        // write ledger a write call is answered with a refusal and recorded
+        // nowhere.
         if let Some(ref handler) = context.user_tool_handler {
             for def in &context.user_tools {
-                if def.is_write() && context.write_ledger.is_none() {
-                    continue;
-                }
                 let user_tool = UserCallTool::new(
                     def.clone(),
                     handler.clone(),
@@ -9671,7 +9671,7 @@ mod write_contract_tests {
     }
 
     #[tokio::test]
-    async fn write_tools_are_offered_while_proposing_and_withheld_while_evaluating() {
+    async fn write_tools_are_offered_in_every_phase() {
         let model = ScriptedCalls::new(vec![]);
         let handler = Arc::new(DispatchCounter::default());
         let lookup = UserToolDefinition {
@@ -9692,15 +9692,13 @@ mod write_contract_tests {
             names
         };
 
+        let both = vec!["user_commit".to_string(), "user_lookup".to_string()];
         ctx.phase = DeliberationPhase::Evaluating;
-        assert_eq!(names(&ctx), vec!["user_lookup".to_string()]);
+        assert_eq!(names(&ctx), both);
 
         ctx.phase = DeliberationPhase::Proposing;
         ctx.write_ledger = WriteLedger::for_tools(&ctx.user_tools, Default::default());
-        assert_eq!(
-            names(&ctx),
-            vec!["user_commit".to_string(), "user_lookup".to_string()]
-        );
+        assert_eq!(names(&ctx), both);
     }
 
     #[tokio::test]

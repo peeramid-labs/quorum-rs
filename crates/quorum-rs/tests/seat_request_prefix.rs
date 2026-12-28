@@ -15,13 +15,16 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
 use common::{Reply, ScriptedEndpoint, common_prefix, messages, prompt_text, serialised};
 use quorum_rs::agents::config::AgentConfig;
+use quorum_rs::agents::write_contract::WITHHELD_REPLY;
 use quorum_rs::agents::{
-    AgentContext, CandidateProposal, DeliberationPhase, NsedAgent, Proposal, ProposerEvaluatorAgent,
+    AgentContext, CandidateProposal, DeliberationPhase, NsedAgent, Proposal, ProposedWrite,
+    ProposerEvaluatorAgent, ToolEffect, UserToolDefinition, UserToolHandlerTrait,
 };
 use quorum_rs::llms::OpenAICompatibleModel;
 use quorum_rs::prompts::defaults::DefaultPromptSet;
@@ -211,6 +214,28 @@ async fn run_job(path: Path) -> Vec<Sent> {
 }
 
 async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
+    run_job_declaring(config, path, None).await.0
+}
+
+/// Drives one seat through the whole job; with `declared`, the job declares
+/// the `commit` write tool and the seat calls it first in every phase.
+/// Returns every request and the proposals handed in.
+async fn run_job_declaring(
+    config: AgentConfig,
+    path: Path,
+    declared: Option<Arc<Dispatches>>,
+) -> (Vec<Sent>, Vec<Proposal>) {
+    let declare = |mut context: AgentContext| {
+        if let Some(handler) = &declared {
+            context.user_tools = vec![commit_tool()];
+            context.user_tool_handler = Some(handler.clone());
+        }
+        context
+    };
+    let script = |phase: &str, cycle: u32, replies: Vec<Reply>| -> Vec<Reply> {
+        let commit = declared.as_ref().map(|_| commit_call(path, phase, cycle));
+        commit.into_iter().chain(replies).collect()
+    };
     let endpoint = ScriptedEndpoint::start(path.text_calls()).await;
     let seat = ProposerEvaluatorAgent::new(
         config.clone(),
@@ -239,16 +264,17 @@ async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
     };
 
     let mut previous: Option<Proposal> = None;
+    let mut proposals = Vec::new();
     for cycle in 1..=CYCLES {
-        endpoint.script(propose_script(cycle));
+        endpoint.script(script("propose", cycle, propose_script(cycle)));
         let own = seat
-            .propose(&propose_context(cycle, &store, previous.as_ref()))
+            .propose(&declare(propose_context(cycle, &store, previous.as_ref())))
             .await
             .unwrap_or_else(|e| panic!("{path:?} cycle {cycle} propose: {e:#}"));
         label(cycle, "propose", endpoint.bodies());
 
-        endpoint.script(evaluate_script(cycle));
-        seat.evaluate(&evaluate_context(cycle, &store, &own))
+        endpoint.script(script("evaluate", cycle, evaluate_script(cycle)));
+        seat.evaluate(&declare(evaluate_context(cycle, &store, &own)))
             .await
             .unwrap_or_else(|e| panic!("{path:?} cycle {cycle} evaluate: {e:#}"));
         label(cycle, "evaluate", endpoint.bodies());
@@ -260,9 +286,59 @@ async fn run_job_with(config: AgentConfig, path: Path) -> Vec<Sent> {
                 ("Peer_A", &candidate_text("Candidate_A", cycle)),
             ],
         );
+        proposals.push(own.clone());
         previous = Some(own);
     }
-    sent
+    (sent, proposals)
+}
+
+/// A job's write-tool handler, counting the calls that reach it.
+#[derive(Debug, Default)]
+struct Dispatches(AtomicUsize);
+
+#[async_trait::async_trait]
+impl UserToolHandlerTrait for Dispatches {
+    async fn handle_call(
+        &self,
+        _tool_name: &str,
+        _arguments_json: &str,
+        _round: u32,
+        _phase: DeliberationPhase,
+    ) -> String {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        "dispatched".to_string()
+    }
+}
+
+fn commit_tool() -> UserToolDefinition {
+    UserToolDefinition {
+        name: "commit".to_string(),
+        description: "Commit a change to the repository.".to_string(),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"]
+        })),
+        effect: Some(ToolEffect::Write {
+            required: false,
+            check: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn commit_message(phase: &str, cycle: u32) -> String {
+    format!("feat: {phase} cycle {cycle}")
+}
+
+/// A call to the write tool in the form the path reads: the default text
+/// format extracts a declared tool's call from a `{"tool", "args"}` object.
+fn commit_call(path: Path, phase: &str, cycle: u32) -> Reply {
+    let args = json!({"message": commit_message(phase, cycle)});
+    match path {
+        Path::TextTools => Reply::Text(json!({"tool": "user_commit", "args": args}).to_string()),
+        _ => Reply::Call("user_commit", args.to_string()),
+    }
 }
 
 /// Prints the table and returns, per cycle, the share of request bytes that
@@ -798,6 +874,76 @@ async fn text_tool_requests_open_with_one_stable_prefix() {
 #[tokio::test]
 async fn nous_tool_requests_open_with_one_stable_prefix() {
     assert_requests_open_with_one_stable_prefix(Path::NousTools).await;
+}
+
+/// A job that declares a write tool: every request of every phase opens with
+/// the same tool block, write tool included, and the same stable opening; a
+/// write called while evaluating is answered with the refusal, reaches no
+/// handler and lands in no proposal.
+async fn assert_a_write_tool_keeps_one_tool_block(path: Path) {
+    let handler = Arc::new(Dispatches::default());
+    let (sent, proposals) = run_job_declaring(path.config(), path, Some(handler.clone())).await;
+    report(path, &sent);
+    let first = stable_prefix(&sent[0].body);
+    assert!(!first.1.is_empty(), "the task is in the stable part");
+    assert!(
+        serde_json::to_string(&first)
+            .expect("serialises")
+            .contains("user_commit"),
+        "the write tool is declared in the first request"
+    );
+    for request in &sent {
+        assert_eq!(
+            stable_prefix(&request.body),
+            first,
+            "cycle {} {} step {}",
+            request.cycle,
+            request.phase,
+            request.step
+        );
+    }
+    for cycle in 1..=CYCLES {
+        let refused = sent
+            .iter()
+            .filter(|r| (r.cycle, r.phase) == (cycle, "evaluate"))
+            .any(|r| serialised(&r.body, "messages").contains(WITHHELD_REPLY));
+        assert!(refused, "cycle {cycle}: the evaluate write is refused");
+    }
+    assert_eq!(
+        handler.0.load(Ordering::SeqCst),
+        0,
+        "no write reaches the handler"
+    );
+    for (cycle, proposal) in (1..=CYCLES).zip(&proposals) {
+        assert_eq!(
+            proposal.writes,
+            vec![ProposedWrite {
+                tool: "commit".to_string(),
+                arguments: json!({"message": commit_message("propose", cycle)}),
+            }],
+            "cycle {cycle}: only the propose write is recorded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_tool_requests_keep_one_tool_block_with_a_write_tool() {
+    assert_a_write_tool_keeps_one_tool_block(Path::NativeTools).await;
+}
+
+#[tokio::test]
+async fn merged_system_prompt_requests_keep_one_tool_block_with_a_write_tool() {
+    assert_a_write_tool_keeps_one_tool_block(Path::MergedSystemPrompt).await;
+}
+
+#[tokio::test]
+async fn text_tool_requests_keep_one_tool_block_with_a_write_tool() {
+    assert_a_write_tool_keeps_one_tool_block(Path::TextTools).await;
+}
+
+#[tokio::test]
+async fn nous_tool_requests_keep_one_tool_block_with_a_write_tool() {
+    assert_a_write_tool_keeps_one_tool_block(Path::NousTools).await;
 }
 
 #[tokio::test]
