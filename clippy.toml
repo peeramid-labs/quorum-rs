@@ -1,0 +1,3 @@
+disallowed-types = [
+    { path = "async_openai::Client", reason = "its streams panic on a leading byte order mark (RUSTSEC-2026-0733); use async_openai::types with the SDK's own reader" },
+]

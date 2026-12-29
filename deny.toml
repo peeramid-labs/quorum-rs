@@ -28,6 +28,7 @@ ignore = [
     "RUSTSEC-2024-0384",   # instant (via backoff → async-openai)
     "RUSTSEC-2025-0134",   # rustls-pemfile (via bollard, async-nats)
     "RUSTSEC-2025-0012",   # backoff (via async-openai)
+    "RUSTSEC-2026-0733",   # eventsource-stream 0.2.3 panics on a stream that starts with a byte order mark — via async-openai, whose client alone reads streams with it. Our code uses only async_openai::types and reads provider streams itself; clippy.toml refuses async_openai::Client. No fixed release. REMOVE once async-openai is replaced or taken for its types alone.
     "RUSTSEC-2026-0066",   # astral-tokio-tar 0.5.6 (via testcontainers — dev-only, low severity)
     "RUSTSEC-2026-0112",   # astral-tokio-tar 0.5.6 PAX header desync (via testcontainers — dev-only, no upgrade: testcontainers pins 0.5.x)
     "RUSTSEC-2026-0113",   # astral-tokio-tar 0.5.6 unpack_in chmod symlink (via testcontainers — dev-only, no upgrade: testcontainers pins 0.5.x)
