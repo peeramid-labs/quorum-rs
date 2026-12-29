@@ -255,6 +255,11 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 | `tools.assumed_write` | The tools that stated no effect and were taken as writes, in order. |
 | `tools.reads` | The read calls the caller was asked, one per tool and arguments. |
 | `tools.writes` | The writes of the settled answer. |
+| `cost` | What the job cost, as the ledger settled it. |
+| `cost.usd` | `cost.units` in USD; `null` while the job is not settled. |
+| `cost.units` | The units the caller was charged for the job, the jobs it delegated and its repairs; `null` while the job is not settled. |
+| `cost.ceiling_usd` | The cost ceiling in USD the job's predicted cost was checked against before it started; `null` without one and for a job Sphera did not seat. |
+| `cost.own` | `true` for a job held to the caller's own agents and seated on them alone, which costs nothing. |
 
 ## Error codes
 
@@ -275,6 +280,7 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 | `orchestrator.compat.blocking_limit_secs` | 540s | How long a non-streaming call waits for its job before it answers `504` with `deliberation_still_running`. |
 | `orchestrator.compat.structured_repair_attempts` | 1 | How many times a settled answer that fails the call's JSON format is written again before it is refused. |
 | `orchestrator.compat.sphera_max_claims` | 50 | The most claims `sphera.claims` lists. |
+| `orchestrator.compat.charge_wait_ms` | 3000ms | How long a finished answer waits for the ledger to settle its job before `sphera.cost` is given without the charge. |
 
 ## Routes
 
