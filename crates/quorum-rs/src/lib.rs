@@ -18,10 +18,12 @@
 //! The agent runtime is the `agent-runtime` feature, on by default. With
 //! `default-features = false` the crate holds the wire and the caller's
 //! vocabulary: [`caller`], [`plans`], [`pipeline`], [`scheduling`], [`kms`],
-//! [`nats_utils`], [`status`], [`passthrough`] and [`user_tools`].
+//! [`nats_utils`], [`status`], [`passthrough`], [`user_tools`] and
+//! [`address_guard`].
 //!
 //! Dual-licensed Apache-2.0 OR MIT.
 
+pub mod address_guard;
 #[cfg(feature = "agent-runtime")]
 pub mod agent_manager;
 #[cfg(feature = "agent-runtime")]
