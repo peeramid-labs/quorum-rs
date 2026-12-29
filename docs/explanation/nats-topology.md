@@ -26,6 +26,9 @@ The system is built around a "Hub-and-Spoke" model where **NATS JetStream** acts
 | `nsed.{job_id}.toolcall.{agent}` | **Request** | An agent asks for a tool that the caller of the job answers. The relay takes the call only from an agent that sits in the job. | NSED Worker | Tool-call relay |
 | `nsed.agent.{agent}.passthrough` | **Request** | A direct call to one agent, without a deliberation. | Orchestrator | NSED Worker |
 | `agent.events.{agent}` | **Data** | An agent's own log of events, read back through its consumer (`events_…`). | NSED Worker | The same agent |
+| `sphera.agent.heartbeat.{agent_id}` | **Presence** | An agent that runs alone says every ten seconds that it is there, and what it is. | NSED Worker | Orchestrator |
+| `sphera.operator.list.{operator}` | **Presence** | Every agent of an operator, sent when the list changes. | Operator | Orchestrator |
+| `sphera.operator.beat.{operator}` | **Presence** | An operator says that it is there and which of its agents are down. | Operator | Orchestrator |
 | `telemetry.orch.{event_type}` | **Telemetry** | Orchestrator-side metrics-only events. Independent stream from the result/event tree above. | Orchestrator | Forwarder |
 | `telemetry.agent.{agent_id}.{event_type}` | **Telemetry** | Per-agent metrics-only events. The `agent_id` subtree is JWT-bound — the telemetry `Agent { agent_id }` role grants `publish("telemetry.agent.{agent_id}.>")` only, so an agent cannot forge events under a peer's id. Roles are minted by `<orchestrator>::credentials::issue_telemetry_jwt`. | NSED Worker (per agent) | Forwarder |
 
@@ -95,6 +98,7 @@ NATS JetStream streams are configured to capture specific subject patterns:
 | Stream Name | Subjects | Purpose |
 | :---- | :---- | :---- |
 | `sphera_jobs` | `sphera.jobs.submit`, `sphera.jobs.complete.>`, `sphera.jobs.manifest.>`, `sphera.jobs.ack.>`, `nsed.*.task.>` | Global job queue for submission, manifests, ACKs, and task dispatch |
+| `sphera_operator_lists` | `sphera.operator.list.*` | The last list of each operator, so that an orchestrator that restarts gets them all at once. See [the list of an operator's agents](../reference/agent-identity.md#the-list-of-an-operators-agents). |
 | `nsed_results_{job_id}` | `nsed.{job_id}.result.>` | Per-job stream for results and events |
 | `NSED_TELEMETRY` | `telemetry.>` | Drain buffer for telemetry. Stream name matches the `nsed-telemetry-forwarder::config::DEFAULT_STREAM_NAME` constant. Configured separately on dedicated telemetry node(s) via NATS placement tags — MUST NOT share storage with `nsed_results_*` on orchestrator hosts (load isolation + tenancy). Defaults: file storage, 24h time cap / 2 GB size cap, `Discard: old`, drained by the `nsed-telemetry-forwarder` durable consumer. The stream and its placement tags are not yet written up; the constraint above is the part that matters, and a deployment that ignores it puts telemetry retention on the same disk as job results. |
 

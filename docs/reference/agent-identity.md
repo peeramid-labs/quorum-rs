@@ -205,6 +205,40 @@ an agent whose key reference stops resolving announces nothing rather than a key
 it can no longer use. `agent_pubkey` is absent when the agent has neither a
 `signing_key` nor a key derived by its operator.
 
+## The list of an operator's agents
+
+An operator sends the heartbeats of all its agents in one list when they change,
+and a small beat in between (`quorum_rs::operator_list`).
+
+| Message | Subject | Fields |
+| --- | --- | --- |
+| List | `{api_prefix}.operator.list.{operator}` | `operator`, `revision`, `key_scheme`, `agents` |
+| Beat | `{api_prefix}.operator.beat.{operator}` | `operator`, `revision`, `down` |
+
+- An element of `agents` is a heartbeat. Its `agent_id` is the agent's part of
+  the id alone, `model_name` is its model, and `agent_pubkey` is the key its
+  operator derives for it.
+- `key_scheme` names the signature scheme of every `agent_pubkey` in the list,
+  `ed25519` for example. A reader that has no verifier of that name takes the
+  list and leaves the keys aside. The heartbeat of an agent that runs alone names
+  no scheme: its key is an Ed25519 key.
+- A list replaces the one before it. A list that names an agent twice is refused,
+  by the sender and by the reader.
+- `revision` is the time in milliseconds when the list was made, or one more than
+  the revision before where that is higher. The higher revision is the newer
+  list, also after the operator restarted.
+- `down` names the agents that are down now, of the list with the beat's
+  `revision`. The others are up.
+- The broker keeps the last list of each operator in the stream
+  `{api_prefix}_operator_lists`, which the first reader makes. A reader that
+  starts late gets the kept lists first. Beats are not kept.
+- A list must fit in one message. One that is over the server's `max_payload`
+  is refused before it is sent, with both sizes in the error. An agent takes
+  about 600 bytes.
+- The messages are not signed. The operator's id is the last part of the subject,
+  so the broker's credential can hold an operator to its own, and a message that
+  names another operator than its subject is refused.
+
 ## Operator signatures on a held response
 
 An operator editing a buffered response may attach signatures over the edit:

@@ -1214,7 +1214,10 @@ pub fn compute_agent_health(model_down: bool, paused: bool) -> AgentHealth {
 ///
 /// Published to `{prefix}.agent.heartbeat.{agent_id}` every 10 seconds via
 /// core NATS pub/sub (not JetStream — fire-and-forget).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
+///
+/// An operator sends those of its agents in one
+/// [`OperatorList`](crate::operator_list::OperatorList).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema, Default)]
 pub struct AgentHeartbeat {
     pub agent_id: String,
     pub status: AgentLiveStatus,
