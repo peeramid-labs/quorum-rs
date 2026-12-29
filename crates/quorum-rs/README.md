@@ -61,6 +61,7 @@ quorum tui                 Interactive terminal UI (live deliberation view)
 | `middleware` | `AgentMiddleware`, `MiddlewarePipeline`, `MiddlewareConfig`, `RuleBasedMiddleware`, `LlmModerationMiddleware`, `BinaryMiddleware`, `DylibMiddleware` | Pluggable validation/moderation + YAML config + external-process dispatch |
 | `status` | `AgentStatusSnapshot`, `SharedAgentStatus`, `server`, `multi_server` | Real-time status types + optional HTTP dashboard (feature `status-server`) |
 | `nats_utils` | `connect_nats`, `sanitize_subject_component`, `NatsAuth` | NATS helpers + authentication |
+| `participant_id` | `ParticipantId`, `agent_part_for_model` | The id of a participant: `{operator}.{agent}`, or the name of an agent that runs alone |
 | `telemetry` | `TelemetryEvent`, `TelemetryConfig`, `TelemetryEmitter` | Per-agent telemetry event catalog |
 
 ## Quick start — build a custom agent

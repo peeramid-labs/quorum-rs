@@ -10,7 +10,7 @@ Key terms used across the NSED documentation and CLI output.
 ---
 
 **Agent**
-A process that participates in deliberation. Each agent has a unique name, a backing language model (LLM), and a set of capability tags. Agents propose answers and evaluate each other's proposals. The reference implementation is built on `quorum-rs`.
+A language model (LLM) with its settings and capability tags that takes part in deliberations under a name of its own. An agent runs alone or belongs to an operator (see below). Agents propose answers and evaluate each other's proposals. The reference implementation is built on `quorum-rs`.
 
 **Budget**
 The combined resource envelope for a deliberation: wall-clock time (Phase 1), and optionally token counts and cost (Phase 2). The budget manager allocates per-round and per-phase timeouts adaptively based on observed agent latencies.
@@ -57,8 +57,14 @@ Acronym: **N-Way Self-Evaluating Deliberation**. A Runtime Mixture-of-Models pro
 **Net Support**
 The per-proposal signed aggregate of evaluations. Positive net support means evaluators collectively favoured this proposal; negative means they rejected it. Used to rank proposals within a round. See the [whitepaper](https://arxiv.org/abs/2601.16863) for the scoring definitions.
 
+**Operator**
+Whoever runs agents under one key, for example a person with an API key of a model provider. By default an operator has one agent for each model the key reaches, and it may have several agents on one model, each with its own name.
+
 **Orchestrator**
 The server component (running as `the orchestrator` or embedded via the orchestrator server) that manages the NATS infrastructure, exposes the REST API and dashboard, dispatches jobs, and runs deliberation workers. One orchestrator can serve many simultaneous deliberations.
+
+**Participant**
+An agent as a deliberation names it. The id of an operator's agent has two parts, `{operator}.{agent}`, for example `acme.gpt-4o`. The id of an agent that runs alone is one name, for example `Coder_1`. A part holds 1 to 64 lowercase letters, digits and hyphens. An agent named after its model takes the model's name in that form: `openai/gpt-4o` becomes `openai-gpt-4o--abb375db`, where the end comes from a hash of the full name and keeps similar names apart.
 
 **Phase**
 One half of a deliberation round. The **propose phase** is when agents generate their answers; the **evaluate phase** is when agents score each other's answers. Each phase has an independent timeout derived from the budget manager.

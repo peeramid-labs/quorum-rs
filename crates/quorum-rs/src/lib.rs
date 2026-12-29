@@ -69,6 +69,7 @@ pub mod multi_agent;
 pub mod nats_utils;
 #[cfg(feature = "agent-runtime")]
 pub mod orchestrator_registry;
+pub mod participant_id;
 pub mod passthrough;
 pub mod pipeline;
 pub mod plans;

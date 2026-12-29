@@ -53,6 +53,7 @@ use crate::agents::config::{AgentConfig, BuiltinToolGrant};
 use crate::config::{AgentFleetConfig, load_agent_from_config_with_registry, resolve_agent_names};
 use crate::multi_agent::MultiAgentRunner;
 use crate::nats_utils::NatsAuth;
+use crate::participant_id::ParticipantId;
 use crate::providers::ProviderRegistry;
 use crate::tools::{ScopedGrepTool, ScopedReadFileTool, Tool};
 use crate::workers::{NatsNsedWorker, WorkerConfig};
@@ -304,7 +305,7 @@ pub async fn build_worker(
 
     let probe = catalog_probe(&provider, &mut agent_config).await;
 
-    let consumer_name = format!("agent_{}", agent_config.name);
+    let consumer_name = agent_config.name.parse::<ParticipantId>()?.task_consumer();
     let mut worker_config =
         WorkerConfig::new(nats_url.to_string(), stream_name.to_string(), consumer_name)
             .with_api_prefix(api_prefix.to_string());

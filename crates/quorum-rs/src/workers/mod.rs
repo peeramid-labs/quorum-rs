@@ -18,6 +18,7 @@ use crate::agents::{
     PersistenceStore, ProposalRecord, UserToolHandlerTrait,
 };
 use crate::nats_utils::{NatsAuth, connect_nats, ensure_kv_bucket, sanitize_subject_component};
+use crate::participant_id::ParticipantId;
 use crate::providers::{Availability, ModelAvailability};
 use crate::status::agent_events::{AgentEvent, AgentEventKind, AgentEventStore};
 use crate::status::{SharedAgentStatus, TaskLogEntry, new_shared_status};
@@ -393,6 +394,8 @@ pub struct NatsNsedWorker {
     scratchpad_kv: kv::Store,
     config: WorkerConfig,
     agent_id: String,
+    /// The same id in its parts, which name the consumers and buckets.
+    participant: ParticipantId,
     active_jobs: Arc<Mutex<HashSet<String>>>,
     /// Jobs stopped by the orchestrator's `job_stop` event, and the cancel
     /// token of each running task.
@@ -477,14 +480,13 @@ impl NatsNsedWorker {
         telemetry: Option<TelemetryEmitterMux>,
     ) -> Result<Self> {
         let agent_id = agent.name();
+        let participant: ParticipantId = agent_id.parse()?;
         let nats = connect_nats(&config.nats_url, config.nats_auth.as_ref()).await?;
         let js = jetstream::new(nats.clone());
 
         info!("🍃 NATS Leaf Worker Connected: {}", agent_id);
 
-        let safe_id = agent_id.replace(|c: char| !c.is_alphanumeric(), "_");
-
-        let processed_bucket_name = format!("nsed_proc_{}", safe_id);
+        let processed_bucket_name = participant.processed_bucket();
         let processed_kv = ensure_kv_bucket(
             &js,
             kv::Config {
@@ -498,7 +500,7 @@ impl NatsNsedWorker {
         )
         .await?;
 
-        let scratchpad_bucket_name = format!("nsed_local_mem_{}", safe_id);
+        let scratchpad_bucket_name = participant.scratchpad_bucket();
         let scratchpad_ttl = if config.scratchpad_retention_secs > 0 {
             std::time::Duration::from_secs(config.scratchpad_retention_secs)
         } else {
@@ -575,6 +577,7 @@ impl NatsNsedWorker {
             scratchpad_kv,
             config,
             agent_id,
+            participant,
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
             stops,
             start_time: Instant::now(),
@@ -919,7 +922,7 @@ impl NatsNsedWorker {
             .await?;
 
         // Manifest consumer (broadcast to all agents)
-        let manifest_consumer_name = format!("manifest_watcher_{}", self.agent_id);
+        let manifest_consumer_name = self.participant.manifest_consumer();
         let manifest_consumer = stream
             .get_or_create_consumer(
                 &manifest_consumer_name,
@@ -2969,6 +2972,7 @@ impl Clone for NatsNsedWorker {
             scratchpad_kv: self.scratchpad_kv.clone(),
             config: self.config.clone(),
             agent_id: self.agent_id.clone(),
+            participant: self.participant.clone(),
             active_jobs: self.active_jobs.clone(),
             stops: self.stops.clone(),
             start_time: self.start_time,
