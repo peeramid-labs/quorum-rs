@@ -17,7 +17,7 @@ use crate::agents::{
     AgentConfig, AgentContext, AgentHeartbeat, AgentLiveStatus, ChatCapable, NsedAgent,
     PersistenceStore, ProposalRecord, UserToolHandlerTrait,
 };
-use crate::nats_utils::{NatsAuth, connect_nats, ensure_kv_bucket, sanitize_subject_component};
+use crate::nats_utils::{NatsAuth, connect_nats_as, ensure_kv_bucket, sanitize_subject_component};
 use crate::participant_id::ParticipantId;
 use crate::providers::{Availability, ModelAvailability};
 use crate::status::agent_events::{AgentEvent, AgentEventKind, AgentEventStore};
@@ -481,7 +481,7 @@ impl NatsNsedWorker {
     ) -> Result<Self> {
         let agent_id = agent.name();
         let participant: ParticipantId = agent_id.parse()?;
-        let nats = connect_nats(&config.nats_url, config.nats_auth.as_ref()).await?;
+        let nats = connect_nats_as(&config.nats_url, config.nats_auth.as_ref(), &agent_id).await?;
         let js = jetstream::new(nats.clone());
 
         info!("🍃 NATS Leaf Worker Connected: {}", agent_id);
@@ -5102,7 +5102,9 @@ mod tests {
     async fn setup_nats() -> Option<async_nats::Client> {
         let nats_url =
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
-        let client = connect_nats(&nats_url, None).await.ok()?;
+        let client = crate::nats_utils::connect_nats(&nats_url, None)
+            .await
+            .ok()?;
         if client.connection_state() != NatsState::Connected {
             return None;
         }

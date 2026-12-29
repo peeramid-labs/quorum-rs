@@ -231,7 +231,7 @@ For agents that want to redeem at boot without writing files:
 
 ```rust
 use quorum_rs::nats_utils::{
-    redeem_invite_with_orchestrator_with_retry, NatsAuth, connect_nats, RedeemInviteError,
+    redeem_invite_with_orchestrator_with_retry, NatsAuth, connect_nats_as, RedeemInviteError,
 };
 
 let result = match redeem_invite_with_orchestrator_with_retry(
@@ -248,7 +248,7 @@ let result = match redeem_invite_with_orchestrator_with_retry(
 };
 
 let auth = NatsAuth { inline_creds: Some(result.creds), ..Default::default() };
-let nats = connect_nats(&result.nats_url, Some(&auth)).await?;
+let nats = connect_nats_as(&result.nats_url, Some(&auth), "my-agent").await?;
 // Hand `nats` to your NatsNsedWorker.
 ```
 

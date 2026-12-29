@@ -1431,7 +1431,7 @@ pub enum TelemetryConnectError {
     NatsConnect {
         /// Configured endpoint name.
         name: String,
-        /// Underlying connect error from [`connect_nats`].
+        /// Underlying connect error from [`connect_nats_as`].
         #[source]
         source: anyhow::Error,
     },
@@ -1475,7 +1475,7 @@ pub async fn connect_endpoints(
             creds_file: Some(path.clone()),
             ..Default::default()
         });
-        let client = crate::nats_utils::connect_nats(url, auth.as_ref())
+        let client = crate::nats_utils::connect_nats_as(url, auth.as_ref(), agent_id)
             .await
             .map_err(|e| TelemetryConnectError::NatsConnect {
                 name: ep.name.clone(),

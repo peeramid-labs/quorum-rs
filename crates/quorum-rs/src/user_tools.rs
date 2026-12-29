@@ -1236,6 +1236,10 @@ mod tests {
     #[test]
     fn the_relay_answers_only_inboxes() {
         assert!(is_inbox("_INBOX.abc.def"));
+        for name in ["operator-1", "operator.agent", &"long".repeat(100)] {
+            let own = crate::nats_utils::inbox_prefix(name);
+            assert!(is_inbox(&format!("{own}.abc")), "{own}");
+        }
         for bad in [
             "_INBOX.",
             "nsed.job.result.x",

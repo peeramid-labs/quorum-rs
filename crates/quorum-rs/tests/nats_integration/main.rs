@@ -7,6 +7,7 @@ mod llm_stalled_heartbeat;
 mod multi_endpoint_emit;
 mod nats_connection;
 mod object_store;
+mod own_inbox;
 #[path = "../support/refusing_claude.rs"]
 mod refusing_claude;
 mod registration;

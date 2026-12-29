@@ -146,7 +146,17 @@ API prefix:
 | subscribe | `<ap>.orchestrator.ping` | orchestrator pings |
 | subscribe | `<sp>.*.audit.*` | audit trail |
 
-Plus `_INBOX.>` both ways for request-reply.
+Plus an inbox, where every answer arrives: replies to requests, JetStream API
+answers, pulled tasks, and key-value and object store reads. The worker takes
+its answers under `inbox_prefix(agent_id)`, e.g. `_INBOX.my-agent`:
+
+| Direction | Subject | Purpose |
+|---|---|---|
+| subscribe | `_INBOX.<agent_id>.>` | the agent's own answers; `_INBOX.>` covers it, and hears every other inbox too |
+| publish | `_INBOX.>`, or `allow_responses` | replies to whoever asks the agent |
+
+`quorum_rs::nats_utils::connect_nats_as(url, auth, name)` gives a connection of
+your own the same prefix.
 
 ## When something goes wrong
 

@@ -117,11 +117,58 @@ pub struct OrchestratorEntry {
     pub invite_code: Option<String>,
 }
 
+/// Longest encoded name an [`inbox_prefix`] spells out; a longer one is hashed,
+/// which bounds the subjects built on it.
+const MAX_INBOX_NAME_LEN: usize = 64;
+
+/// The prefix `name` takes its answers under: `_INBOX.<name>`, with the name as
+/// one subject token.
+///
+/// `name` is an operator's name, or the id of an agent that runs alone, as it is
+/// spelled before any sanitizing. A credential held to the prefix allows a
+/// subscription to `<prefix>.>`; one that allows `_INBOX.>` covers it too.
+/// Letters, digits, `-` and `_` stand as they are and any other byte is written
+/// as [`nats_kv_key_encode`] writes it, so two names never share a prefix; an
+/// empty name, or one over 64 characters once encoded, gives
+/// `_INBOX.==<sha256 of the name>`. A client without a prefix draws a random
+/// 22-character token in the name's place, which equals a name only by chance.
+pub fn inbox_prefix(name: &str) -> String {
+    let token = nats_kv_key_encode(name);
+    if token.is_empty() || token.len() > MAX_INBOX_NAME_LEN {
+        return format!("_INBOX.=={}", sha256_hex_bytes(name.as_bytes()));
+    }
+    format!("_INBOX.{token}")
+}
+
 /// Connect to NATS with optional authentication.
 ///
 /// If `auth` is `None` or has no fields set, connects without credentials.
 /// Otherwise, builds [`async_nats::ConnectOptions`] from the provided credentials.
+/// Answers arrive under `_INBOX`, the client's default.
 pub async fn connect_nats(url: &str, auth: Option<&NatsAuth>) -> Result<async_nats::Client> {
+    connect(url, auth, None).await
+}
+
+/// [`connect_nats`] for the operator or lone agent called `name`: every answer
+/// arrives under [`inbox_prefix`]`(name)`, be it a reply to a request, a
+/// JetStream API answer, a pulled message, or a key-value or object store read.
+pub async fn connect_nats_as(
+    url: &str,
+    auth: Option<&NatsAuth>,
+    name: &str,
+) -> Result<async_nats::Client> {
+    connect(url, auth, Some(inbox_prefix(name))).await
+}
+
+async fn connect(
+    url: &str,
+    auth: Option<&NatsAuth>,
+    inbox_prefix: Option<String>,
+) -> Result<async_nats::Client> {
+    let on_inbox = |opts: async_nats::ConnectOptions| match inbox_prefix {
+        Some(prefix) => opts.custom_inbox_prefix(prefix),
+        None => opts,
+    };
     match auth.filter(|a| a.is_configured()) {
         Some(auth) => {
             // Priority: token > user/password > inline_creds > credentials file
@@ -140,12 +187,14 @@ pub async fn connect_nats(url: &str, auth: Option<&NatsAuth>) -> Result<async_na
             } else {
                 async_nats::ConnectOptions::new()
             };
-            opts.connect(url)
+            on_inbox(opts)
+                .connect(url)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))
                 .context(format!("Failed to connect to NATS at {} with auth", url))
         }
-        None => async_nats::connect(url)
+        None => on_inbox(async_nats::ConnectOptions::new())
+            .connect(url)
             .await
             .map_err(|e| anyhow::anyhow!(e))
             .context(format!("Failed to connect to NATS at {}", url)),

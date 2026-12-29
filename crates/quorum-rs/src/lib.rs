@@ -132,7 +132,9 @@ pub use events::{
 pub use llms::{
     AiModel, ChatCompletionResult, LlmRequestSpan, RequestConfig, SimpleOpenAIModel, TimingMetadata,
 };
-pub use nats_utils::{NatsAuth, OrchestratorEntry, connect_nats, sha256_hex};
+pub use nats_utils::{
+    NatsAuth, OrchestratorEntry, connect_nats, connect_nats_as, inbox_prefix, sha256_hex,
+};
 #[cfg(feature = "agent-runtime")]
 pub use prompts::PromptSet;
 pub use scheduling::PolicySla;
