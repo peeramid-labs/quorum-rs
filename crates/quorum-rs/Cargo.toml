@@ -60,6 +60,8 @@ cli = [
 ]
 # Interactive terminal UI for `quorum tui` / `quorum run --tui`.
 tui = ["cli", "dep:ratatui", "dep:crossterm"]
+# Fixed texts and a check of the wire that services on both its ends run.
+conformance = []
 
 [dependencies]
 anyhow = "1.0.99"
@@ -106,6 +108,9 @@ axum = { version = "0.8", features = ["multipart"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 schemars = { version = "1", features = ["derive"], optional = true }
 sha2 = "0.10"
+# Both are in every build already, through the TLS of the NATS client.
+ring = "0.17"
+zeroize = "1"
 noolog-files = { path = "../noolog-files", version = "0.1.0" }
 tempfile = "3"
 thiserror = "2"
@@ -151,3 +156,7 @@ http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 assert_cmd = "2"
 predicates = "3"
+
+[[test]]
+name = "own_keys"
+required-features = ["conformance"]

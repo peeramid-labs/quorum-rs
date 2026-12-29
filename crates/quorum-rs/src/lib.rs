@@ -69,6 +69,9 @@ pub mod multi_agent;
 pub mod nats_utils;
 #[cfg(feature = "agent-runtime")]
 pub mod orchestrator_registry;
+// The names of one deployment, left out of the published reference.
+#[doc(hidden)]
+pub mod own_keys;
 pub mod participant_id;
 pub mod passthrough;
 pub mod pipeline;
