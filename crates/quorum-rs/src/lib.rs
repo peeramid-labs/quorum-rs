@@ -69,6 +69,8 @@ pub mod middleware;
 #[cfg(feature = "agent-runtime")]
 pub mod multi_agent;
 pub mod nats_utils;
+#[cfg(feature = "operator-keys")]
+pub mod operator_key;
 #[cfg(feature = "agent-runtime")]
 pub mod orchestrator_registry;
 // The names of one deployment, left out of the published reference.

@@ -61,7 +61,8 @@ quorum tui                 Interactive terminal UI (live deliberation view)
 | `middleware` | `AgentMiddleware`, `MiddlewarePipeline`, `MiddlewareConfig`, `RuleBasedMiddleware`, `LlmModerationMiddleware`, `BinaryMiddleware`, `DylibMiddleware` | Pluggable validation/moderation + YAML config + external-process dispatch |
 | `status` | `AgentStatusSnapshot`, `SharedAgentStatus`, `server`, `multi_server` | Real-time status types + optional HTTP dashboard (feature `status-server`) |
 | `nats_utils` | `connect_nats`, `connect_nats_as`, `inbox_prefix`, `sanitize_subject_component`, `NatsAuth` | NATS helpers + authentication |
-| `participant_id` | `ParticipantId`, `agent_part_for_model` | The id of a participant: `{operator}.{agent}`, or the name of an agent that runs alone |
+| `participant_id` | `ParticipantId`, `agent_part_for_model`, `is_operator_id` | The id of a participant: `{operator}.{agent}`, or the name of an agent that runs alone |
+| `operator_key` | `OperatorKey`, `KeyAlgorithms`, `DerivedKey` | The id of an operator and the keys of its agents, made from the operator's secret (feature `operator-keys`) |
 | `telemetry` | `TelemetryEvent`, `TelemetryConfig`, `TelemetryEmitter` | Per-agent telemetry event catalog |
 
 ## Quick start — build a custom agent
@@ -174,6 +175,7 @@ For agents you don't write in Rust:
 
 - `default = ["agent-runtime", "audit", "cli", "tui", "status-server"]`
 - `agent-runtime` — agents, models, providers, tools, prompts, middleware, telemetry and the NATS worker. Without it the crate holds the wire and the caller's vocabulary: `caller`, `plans`, `pipeline`, `scheduling`, `kms`, `nats_utils`, `status`, `passthrough` and `user_tools`
+- `operator-keys` — an operator's id and keys from its secret, without the agent runtime; `agent-runtime` turns it on
 - `audit` — enables cryptographic signing of agent outputs via `quorum-crypto-core`; turns on `agent-runtime`
 - `status-server` — embedded axum dashboard for live agent + fleet status (HTTP); turns on `agent-runtime`
 - `cli`, `tui` — the `quorum` binary and its terminal UI; turn on `agent-runtime`

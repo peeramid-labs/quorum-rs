@@ -18,6 +18,7 @@ use crate::agents::{
     PersistenceStore, ProposalRecord, UserToolHandlerTrait,
 };
 use crate::nats_utils::{NatsAuth, connect_nats_as, ensure_kv_bucket, sanitize_subject_component};
+use crate::operator_key::OperatorKey;
 use crate::participant_id::ParticipantId;
 use crate::providers::{Availability, ModelAvailability};
 use crate::status::agent_events::{AgentEvent, AgentEventKind, AgentEventStore};
@@ -405,6 +406,9 @@ pub struct NatsNsedWorker {
     status: Option<SharedAgentStatus>,
     /// Optional hook for intercepting NATS publishes (e.g. crypto wrapping).
     hook: Option<Arc<dyn WorkerHook>>,
+    /// The public key derived for this agent, set by
+    /// [`NatsNsedWorker::with_operator_key`].
+    derived_pubkey: Option<String>,
     /// Optional factory for creating per-task user tool handlers.
     user_tool_factory: Option<Arc<dyn UserToolHandlerFactory>>,
     /// Optional chat-capable agent for the status server chat endpoint.
@@ -587,6 +591,7 @@ impl NatsNsedWorker {
             // delivery. `SigningHook`, which rewrites the payload, stays an explicit
             // `with_signing` — that one needs a reader on the far side first.
             hook: audit_hook,
+            derived_pubkey: None,
             user_tool_factory: None,
             chat_agent: None,
             response_buffer: None,
@@ -614,6 +619,31 @@ impl NatsNsedWorker {
     pub fn with_hook(mut self, hook: Arc<dyn WorkerHook>) -> Self {
         self.hook = Some(hook);
         self
+    }
+
+    /// Has the heartbeat announce the key `operator` derives for this agent.
+    ///
+    /// The agent sends no signed copies of its results: those go where every
+    /// agent may listen, and only a configured `signing_key` turns them on.
+    /// Refused for an agent of another operator or one that runs alone, and for
+    /// one whose config names a `signing_key`, since an agent has one key.
+    pub fn with_operator_key(mut self, operator: &OperatorKey) -> Result<Self> {
+        if self.participant.operator() != Some(operator.id()) {
+            anyhow::bail!(
+                "'{}' is no agent of operator {}",
+                self.agent_id,
+                operator.id()
+            );
+        }
+        if self.agent_config.signing_key.is_some() {
+            anyhow::bail!(
+                "'{}' has a `signing_key` in its config and a key from its operator",
+                self.agent_id
+            );
+        }
+        let key = operator.agent_key(self.participant.agent())?;
+        self.derived_pubkey = Some(key.public_key_hex());
+        Ok(self)
     }
 
     /// Marks the agent as running on the simulated provider; its heartbeat
@@ -2551,14 +2581,17 @@ impl NatsNsedWorker {
         Ok(())
     }
 
-    /// The public half of this agent's configured signing key, hex-encoded.
+    /// The public key its operator derived for this agent, or else
+    /// the public half of this agent's configured signing key, hex-encoded.
     ///
     /// Derived on demand from the key reference rather than cached, so an agent
     /// whose reference resolves to nothing reports no key instead of a stale one.
     /// `None` when no `signing_key` is configured, or when its reference does not
     /// resolve to a usable seed.
     fn signing_pubkey(&self) -> Option<String> {
-        signing_pubkey_from(self.agent_config.signing_key.as_deref())
+        self.derived_pubkey
+            .clone()
+            .or_else(|| signing_pubkey_from(self.agent_config.signing_key.as_deref()))
     }
 
     /// Publishes an agent heartbeat via core NATS pub/sub.
@@ -2606,7 +2639,7 @@ impl NatsNsedWorker {
                 .as_ref()
                 .map(|o| o.only.clone())
                 .unwrap_or_default(),
-            // Derived from the configured signing key, never declared: what a peer
+            // Derived from the signing key, never declared: what a peer
             // needs is the key that actually signs, and a separately-stated one
             // could disagree with it silently.
             agent_pubkey: self.signing_pubkey(),
@@ -2978,6 +3011,7 @@ impl Clone for NatsNsedWorker {
             start_time: self.start_time,
             status: self.status.clone(),
             hook: self.hook.clone(),
+            derived_pubkey: self.derived_pubkey.clone(),
             user_tool_factory: self.user_tool_factory.clone(),
             chat_agent: self.chat_agent.clone(),
             response_buffer: self.response_buffer.clone(),

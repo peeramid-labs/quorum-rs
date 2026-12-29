@@ -16,6 +16,51 @@ a signature came from the agent it claims to.
 > guarantee the pipeline enforces on your behalf. Operator signatures on a held
 > response (below) are stored and shape-checked only; nothing verifies those.
 
+## Where an agent's key comes from
+
+| The agent | Its key | Signed copies of its results |
+| --- | --- | --- |
+| runs alone, under a name of one part | a seed its config names in `signing_key` | sent |
+| belongs to an operator, under an id `{operator}.{agent}` | derived from the operator's secret | not sent |
+
+Signed copies go to a subject every agent may listen to, so an operator's agents
+send none. Both kinds of agent announce their public key in the
+[heartbeat](#heartbeat).
+
+## Keys derived from an operator's secret
+
+An operator has one secret of 32 random bytes. `quorum_rs::operator_key::OperatorKey`
+makes everything else from it, the same on every start and every host.
+
+`KeyAlgorithms` names the signature scheme of the keys and the derivation of their
+seeds, `ed25519` and `hmac-sha256` by default. Another scheme, one of the crypto
+core or one you register, gives the operator another id and other keys.
+
+| Value | How it is made |
+| --- | --- |
+| A seed | The derivation of four texts, with the secret as its key: `quorum-seed-v1`, the derivation's name, the scheme's name and the purpose |
+| The purpose of the operator's key | `quorum-operator-key` |
+| The purpose of an agent's key | `quorum-operator-agent-key:` followed by the agent's part of its id |
+| The operator's id | `op-` and the first 40 hex digits of the SHA-256 of four values: `quorum-operator-id-v1`, `sha256`, the scheme's name and the bytes of the operator's public key |
+
+Each of the four stands after its length in bytes, a big-endian number of 4 bytes.
+
+- A derivation cannot be run backwards: an agent's key gives neither the
+  operator's secret nor the key of another agent.
+- The secret and the derived seeds stay in the process. They are not stored,
+  sent or logged, and they are wiped from memory when the key is dropped.
+- Finding a second key with the same id takes about 2^160 tries.
+- An agent that runs alone must not have a name of this form, which
+  `is_operator_id` tells: consumers, buckets and subjects are named after it.
+- A new secret means a new operator: its id and all of its agents' keys change.
+
+Test vectors, for a secret of 32 bytes of `0x07` and the derivation `hmac-sha256`:
+
+| Scheme | Operator's id | Public key of the agent `gpt-4o` |
+| --- | --- | --- |
+| `ed25519` | `op-86400d3de17bf099ac2da33bdabf5dcac136486a` | `aa35d0bb1a76f6e06bb36d7c04dd7b04d7d0e5ca0b4b2791341b9449043db897` |
+| `secp256k1` | `op-4d2340ebf64f7abcf415d74613029c083e6038c5` | `032dda30b32f9933d9fb7e53d693087f1e4827709578b39502b585c04ce98da289` |
+
 ## Agent config
 
 ```yaml
@@ -150,14 +195,15 @@ call site, because nothing downstream ever sees a seed.
 
 ## Heartbeat
 
-The public half of `signing_key` is derived and published on every heartbeat as
+The public half of the agent's key is published on every heartbeat as
 `agent_pubkey` (`{api_prefix}.agent.heartbeat.{agent_id}`). The orchestrator holds
 no copy of an agent's config, so the heartbeat is the only route by which a key
 reaches the registry that would later have to check a signature against it.
 
-It is derived per heartbeat rather than cached, so an agent whose key reference
-stops resolving announces nothing rather than a key it can no longer use. Absent
-when no `signing_key` is configured.
+The public half of a `signing_key` is derived per heartbeat rather than cached, so
+an agent whose key reference stops resolving announces nothing rather than a key
+it can no longer use. `agent_pubkey` is absent when the agent has neither a
+`signing_key` nor a key derived by its operator.
 
 ## Operator signatures on a held response
 

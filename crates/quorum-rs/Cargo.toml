@@ -30,11 +30,14 @@ agent-runtime = [
     "dep:libloading",
     "dep:llm-repair",
     "dep:openai-harmony",
-    "dep:quorum-crypto-core",
     "dep:rmcp",
     "dep:schemars",
     "dep:serde_yaml",
+    "operator-keys",
+    "quorum-crypto-core/schema",
 ]
+# `operator_key`, for a program that needs an operator's id but runs no agents.
+operator-keys = ["dep:quorum-crypto-core"]
 # Signing + verification. The crypto-core *types* (envelope, signature,
 # signer role) are always available — a provenance field that disappears
 # under a feature flag drops signatures on deserialize, silently. This
@@ -80,7 +83,7 @@ futures = "0.3.31"
 hex = "0.4"
 hmac = "0.12"
 nkeys = "0.4"
-quorum-crypto-core = { version = "0.7.1", path = "../quorum-crypto-core", features = ["schema"], optional = true }
+quorum-crypto-core = { version = "0.7.1", path = "../quorum-crypto-core", optional = true }
 llm-repair = { version = "0.7.1", path = "../llm-repair", optional = true }
 regex = "1.12.2"
 openai-harmony = { version = "0.0.8", optional = true }

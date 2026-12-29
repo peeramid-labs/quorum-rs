@@ -38,6 +38,30 @@ const SUFFIX_MARK: &str = "--";
 /// share a suffix once in four billion.
 const SUFFIX_HEX_LEN: usize = 8;
 
+pub(crate) const OPERATOR_ID_PREFIX: &str = "op-";
+
+/// Hex digits of the fingerprint in an operator's id: 160 bits.
+///
+/// Whoever finds a second key with an operator's fingerprint can pass for that
+/// operator and take its subjects. That takes about 2^160 tries against one
+/// operator, and 2^140 against any one of a million.
+pub(crate) const OPERATOR_ID_HEX_LEN: usize = 40;
+
+/// Whether `name` has the form of an operator's id: `op-` and 40 lowercase hex
+/// digits. The `operator-keys` feature makes such ids.
+///
+/// An agent that runs alone must not have such a name, because consumers,
+/// buckets and subjects are named after the operator and it would share them.
+/// A name someone picks does not have this form by chance.
+pub fn is_operator_id(name: &str) -> bool {
+    name.strip_prefix(OPERATOR_ID_PREFIX).is_some_and(|digits| {
+        digits.len() == OPERATOR_ID_HEX_LEN
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "'{0}' is no part of a participant's id: a part is 1 to {max} lowercase letters a-z, digits or '-'",
@@ -166,7 +190,7 @@ pub(crate) fn has_two_parts(id: &str) -> bool {
         .is_ok_and(|id| id.operator().is_some())
 }
 
-fn valid_part(part: &str) -> Result<String, InvalidPart> {
+pub(crate) fn valid_part(part: &str) -> Result<String, InvalidPart> {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     if (1..=MAX_PART_LEN).contains(&part.len()) && part.bytes().all(allowed) {
         Ok(part.to_string())
