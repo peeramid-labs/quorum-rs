@@ -260,6 +260,8 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 | `cost.units` | The units the caller was charged for the job, the jobs it delegated and its repairs; `null` while the job is not settled. |
 | `cost.ceiling_usd` | The cost ceiling in USD the job's predicted cost was checked against before it started; `null` without one and for a job Sphera did not seat. |
 | `cost.own` | `true` for a job held to the caller's own agents and seated on them alone, which costs nothing. |
+| `same_model` | `true` when the council's seats ran one model, seated so because the call set `requirements.allow_same_model`; absent otherwise. |
+| `limited_by_models` | `true` when the caller's key offered fewer different models than it has seats, so the council had one seat per model; absent otherwise. |
 
 ## Error codes
 
@@ -271,6 +273,7 @@ The final answer of a chat call Sphera answers, and its last stream chunk; a tur
 | `deliberation_still_running` | 504 | `api_error` | A non-streaming call outlasted `blocking_limit_secs`; `error.job_id` names the job, which the same call sent again joins. |
 | `cost_ceiling_exceeded` | 403 | `permission_error` | The job's predicted cost is above its ceiling; `error.predicted_cost` and `error.cost_ceiling` state both. |
 | `insufficient_permissions` | 403 | `permission_error` | The key lacks `post_deliberation`, as a key that may only read answers does; no job is started, joined or changed. |
+| `low_diversity` | 409 | `invalid_request_error` | Every seat of the caller's own council would run one model; the message names it. Pick more models on the key, or send `nsed.requirements.allow_same_model: true`; no job is started. |
 
 ## Settings
 
