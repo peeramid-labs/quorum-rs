@@ -3,17 +3,21 @@
 
 #![allow(dead_code)]
 
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_openai::types::{
-    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
+    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent, ChatCompletionTool,
 };
+use quorum_rs::address_guard::{Guard, Resolve};
 use quorum_rs::agents::AgentConfig;
 use quorum_rs::llms::answer::AnswerLimits;
 use quorum_rs::llms::{
     AiModel, ChatCompletionResult, LlmError, OpenAICompatibleModel, RequestConfig,
 };
+use quorum_rs::own_keys::{Limits, Secret};
+use quorum_rs::providers::records::ProviderRecord;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -112,6 +116,15 @@ pub fn configured(stand_in: &StandIn) -> OpenAICompatibleModel {
 }
 
 pub async fn ask(model: &dyn AiModel, streamed: bool) -> Result<ChatCompletionResult, LlmError> {
+    ask_offering(model, streamed, &[]).await
+}
+
+/// Asks once with these function tools offered.
+pub async fn ask_offering(
+    model: &dyn AiModel,
+    streamed: bool,
+    tools: &[&str],
+) -> Result<ChatCompletionResult, LlmError> {
     let agent = AgentConfig {
         name: "seat".into(),
         model_name: "some/model".into(),
@@ -126,12 +139,16 @@ pub async fn ask(model: &dyn AiModel, streamed: bool) -> Result<ChatCompletionRe
     };
     let request = RequestConfig {
         messages: vec![message.into()],
-        tools: None,
+        tools: (!tools.is_empty()).then(|| tools.iter().map(|t| tool(t)).collect()),
         tool_choice: None,
         presence_penalty: None,
         service_tier: None,
     };
     model.chat_completion(&agent, request).await
+}
+
+fn tool(name: &str) -> ChatCompletionTool {
+    serde_json::from_value(json!({"type": "function", "function": {"name": name}})).unwrap()
 }
 
 pub fn event(delta: serde_json::Value) -> String {
@@ -160,5 +177,73 @@ pub fn endless(kind: &str, part: String) -> Script {
         head: head("200 OK", kind),
         part,
         pause: Duration::from_millis(1),
+    }
+}
+
+pub const HOST: &str = "api.example.com";
+
+/// Resolves every name to one address.
+pub struct Always(pub &'static str);
+
+#[async_trait::async_trait]
+impl Resolve for Always {
+    async fn resolve(&self, _: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let ip = self.0.parse().map_err(std::io::Error::other)?;
+        Ok(vec![SocketAddr::new(ip, port)])
+    }
+}
+
+pub fn typed(port: u16) -> ProviderRecord {
+    ProviderRecord::custom(&format!("http://{HOST}:{port}"))
+}
+
+pub fn guarded(record: &ProviderRecord, resolver: Always, loopback: bool) -> OpenAICompatibleModel {
+    let guard = Guard {
+        allow_http: true,
+        allow_loopback: loopback,
+        ..Guard::default()
+    };
+    let client = guard
+        .client(Duration::from_secs(30), Arc::new(resolver))
+        .unwrap();
+    OpenAICompatibleModel::for_record(record, Secret::new(KEY), &Limits::default(), client)
+}
+
+pub fn customer(stand_in: &StandIn) -> OpenAICompatibleModel {
+    guarded(&typed(stand_in.port), Always("127.0.0.1"), true)
+}
+
+/// What is logged while a test runs.
+#[derive(Clone, Default)]
+pub struct Log(pub Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Captures every log line of this thread until the guard is dropped.
+    pub fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        // While a program has one subscriber, a log line another thread is the
+        // first to reach is switched off for all of them.
+        static OTHER: LazyLock<tracing::Dispatch> =
+            LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        LazyLock::force(&OTHER);
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }

@@ -180,6 +180,8 @@ The caller passes in how a request starts, so an address a person typed goes thr
 
 The client holds its operator's requests to one limit, in flight and per second: the operator's `own` value, else the record's, else `RequestLimits::CAREFUL` where the record states none. Its clones, one for each agent, share that limit, and another operator on the same address has its own. A request over the limit waits until its round ends and then fails with `LlmError::NoRoom`, without a call to the provider.
 
+Of such a provider's answer an agent gets what the client rebuilt: the text, the calls to tools the request offered, the finish reason, and the token counts and cost as numbers. Every other field and header is left behind. An answer without `choices`, or a stream with an event of another form, fails as `LlmError::Parse`. A stream that ends with neither an end mark nor a finish reason is a transport error, which the agent tries again. The answers of a provider the fleet configures reach the agent as before.
+
 ## How much of an answer is taken
 
 The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `AnswerLimits::GUARDED` holds a provider with a record: it keeps less in memory and waits for an hour at most. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.

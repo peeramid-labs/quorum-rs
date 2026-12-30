@@ -11,6 +11,7 @@ pub mod error;
 pub mod openai_compatible;
 pub mod provider_usage;
 pub mod rate_limiter;
+mod rebuild;
 pub mod simple_model;
 pub mod simulated;
 pub mod span;

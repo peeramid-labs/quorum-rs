@@ -5,50 +5,12 @@
 mod stand_in;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use quorum_rs::address_guard::{Guard, Resolve};
 use quorum_rs::llms::answer::AnswerLimit;
 use quorum_rs::llms::{LlmError, OpenAICompatibleModel};
-use quorum_rs::own_keys::{Limits, Secret};
 use quorum_rs::providers::records::{KeyHeader, ProviderRecord};
 use serde_json::json;
 use stand_in::*;
-
-const HOST: &str = "api.example.com";
-
-/// Resolves every name to one address.
-struct Always(&'static str);
-
-#[async_trait::async_trait]
-impl Resolve for Always {
-    async fn resolve(&self, _: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-        let ip = self.0.parse().map_err(std::io::Error::other)?;
-        Ok(vec![SocketAddr::new(ip, port)])
-    }
-}
-
-fn typed(port: u16) -> ProviderRecord {
-    ProviderRecord::custom(&format!("http://{HOST}:{port}"))
-}
-
-fn guarded(record: &ProviderRecord, resolver: Always, loopback: bool) -> OpenAICompatibleModel {
-    let guard = Guard {
-        allow_http: true,
-        allow_loopback: loopback,
-        ..Guard::default()
-    };
-    let client = guard
-        .client(Duration::from_secs(30), Arc::new(resolver))
-        .unwrap();
-    OpenAICompatibleModel::for_record(record, Secret::new(KEY), &Limits::default(), client)
-}
-
-fn customer(stand_in: &StandIn) -> OpenAICompatibleModel {
-    guarded(&typed(stand_in.port), Always("127.0.0.1"), true)
-}
 
 #[tokio::test]
 async fn a_key_is_sent_in_the_header_its_record_names_and_as_no_bearer() {
@@ -147,28 +109,10 @@ async fn an_answer_of_a_typed_address_is_bounded_too() {
     }
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn text_of_a_provider_that_quotes_the_key_is_in_no_error_and_no_log() {
     let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _capture = tracing::subscriber::set_default(subscriber);
+    let _capture = log.capture();
 
     let quote = json!({"error": {"message":
         format!("Tool_choice is not supported with key {KEY}")}});
@@ -206,11 +150,13 @@ async fn text_of_a_provider_that_quotes_the_key_is_in_no_error_and_no_log() {
     })
     .await;
     let model = customer(&stand_in);
-    let _ = ask(&model, true).await;
+    let error = ask(&model, true).await.err().unwrap();
+    let told = format!("{error:?} {}", error.display_chain());
+    assert!(!told.contains(KEY), "{told}");
     assert!(!format!("{model:?}").contains(KEY), "{model:?}");
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(log.contains("not readable"), "the log is captured");
+    let log = log.text();
+    assert!(!log.is_empty(), "the log is captured");
     assert!(!log.contains(KEY));
 }
 

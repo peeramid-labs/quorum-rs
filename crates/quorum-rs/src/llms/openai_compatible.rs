@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
-use super::RateLimiter;
+use super::{RateLimiter, rebuild};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -236,7 +236,7 @@ impl OpenAICompatibleModel {
                 status,
                 body: known_phrases(&body),
             },
-            LlmError::Parse(_) => LlmError::Parse("the answer has another form".into()),
+            LlmError::Parse(_) => rebuild::unreadable(),
             error => error,
         }
     }
@@ -644,6 +644,7 @@ impl AiModel for OpenAICompatibleModel {
                 .response
                 .headers()
                 .get("x-or-backend")
+                .filter(|_| self.quotes())
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
             break (answer, request_body, request_json, provider_backend);
@@ -653,8 +654,12 @@ impl AiModel for OpenAICompatibleModel {
             let body = answer.text().await?;
             // `parse_response` already returns `LlmError`; propagate
             // via `?` so the caller sees the original variant.
+            let quotes = self.quotes();
+            if !quotes {
+                rebuild::check_form(&body)?;
+            }
             let parsed = strategy.parse_response(&body).await;
-            let chat_response = parsed.map_err(|e| self.told(e))?;
+            let mut chat_response = parsed.map_err(|e| self.told(e))?;
             let calls = chat_response.choices.iter();
             for call in calls
                 .filter_map(|c| c.message.tool_calls.as_ref())
@@ -662,6 +667,9 @@ impl AiModel for OpenAICompatibleModel {
             {
                 let bytes = call.function.arguments.len();
                 AnswerLimit::Arguments.hold(bytes, self.limits.argument_bytes)?;
+            }
+            if !quotes {
+                chat_response = rebuild::rebuild(chat_response, agent, &request_config, true);
             }
             // `parse_response` hands back the OpenAI-shaped struct, which has
             // no room for a provider's cost extension — read it off the raw
@@ -708,7 +716,6 @@ impl AiModel for OpenAICompatibleModel {
 
         // Simple SSE parser loop
         let quotes = self.quotes();
-        let mut unread = 0u64;
         let mut done = false;
         'stream_loop: while let Some(lines) = answer.lines().await? {
             for line in lines {
@@ -716,7 +723,7 @@ impl AiModel for OpenAICompatibleModel {
                     continue;
                 }
 
-                if let Some(data) = line.strip_prefix("data: ") {
+                if let Some(data) = line.strip_prefix("data:").map(str::trim_start) {
                     if quotes {
                         tracing::debug!("Stream Chunk: {}", data);
                     }
@@ -746,8 +753,11 @@ impl AiModel for OpenAICompatibleModel {
                         }
                     }
 
-                    match crate::llms::parse_stream_chunk(data) {
-                        Err(_) if !quotes => unread += 1,
+                    let chunk = match quotes {
+                        true => crate::llms::parse_stream_chunk(data),
+                        false => Ok(rebuild::event(data)?),
+                    };
+                    match chunk {
                         Err(e) => {
                             warn!("Failed to parse stream chunk: {}. Data: {}", e, data);
                         }
@@ -869,8 +879,12 @@ impl AiModel for OpenAICompatibleModel {
             }
         }
 
-        if unread > 0 {
-            warn!(agent = %agent.name, unread, "parts of a streamed answer were not readable");
+        // A provider that sends no end mark still says why the model stopped.
+        if !quotes && !done && finish_reason.is_none() {
+            return Err(match last_chunk_at {
+                Some(_) => LlmError::Transport("the stream broke off".into()),
+                None => rebuild::unreadable(),
+            });
         }
 
         // Reconstruct final response
@@ -902,7 +916,7 @@ impl AiModel for OpenAICompatibleModel {
             logprobs: None,
         };
 
-        let final_response = CreateChatCompletionResponse {
+        let mut final_response = CreateChatCompletionResponse {
             id: if id.is_empty() {
                 "streamed".to_string()
             } else {
@@ -917,6 +931,9 @@ impl AiModel for OpenAICompatibleModel {
             system_fingerprint,
         };
 
+        if !quotes {
+            final_response = rebuild::rebuild(final_response, agent, &request_config, false);
+        }
         if quotes && tracing::enabled!(tracing::Level::DEBUG) {
             let body = serde_json::to_string(&final_response).unwrap_or_default();
             debug!("Final Accumulated Response: {}", body);
