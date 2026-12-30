@@ -164,15 +164,7 @@ pub fn next_revision(last: u64) -> u64 {
     now.max(last + 1)
 }
 
-/// The subject of `operator`'s lists; `*` stands for every operator.
-pub fn list_subject(api_prefix: &str, operator: &str) -> String {
-    format!("{api_prefix}.operator.list.{operator}")
-}
-
-/// The subject of `operator`'s beats; `*` stands for every operator.
-pub fn beat_subject(api_prefix: &str, operator: &str) -> String {
-    format!("{api_prefix}.operator.beat.{operator}")
-}
+pub use crate::operator_grants::{beat_subject, list_subject};
 
 /// Sends `list` and returns once the broker keeps it.
 ///

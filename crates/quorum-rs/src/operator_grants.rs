@@ -14,22 +14,41 @@
 //! alone, is not granted, and a reader takes a message for what its text says:
 //! a receipt of the broker can arrive under any subject.
 
-use crate::nats_utils::{NatsAuth, inbox_prefix};
-use crate::operator_lease::{LEASE, lease_bucket};
-use crate::operator_list::{beat_subject, list_subject};
+#[cfg(feature = "agent-runtime")]
+use crate::nats_utils::NatsAuth;
+use crate::nats_utils::{inbox_prefix, sanitize_subject_component};
 use crate::participant_id::{ParticipantId, is_operator_id};
 use crate::passthrough::PASSTHROUGH_SUBJECT_SUFFIX;
 use crate::status::agent_events::{AgentEventStore, SUBJECT_ROOT};
+#[cfg(feature = "agent-runtime")]
 use crate::workers::WorkerConfig;
-use anyhow::{Context as _, Result, ensure};
-use async_nats::jetstream::{self, kv, stream};
+use anyhow::{Result, ensure};
+use async_nats::jetstream::{self, stream};
 use std::time::Duration;
 
+/// How long the broker keeps an operator's lease that is not renewed.
+pub const LEASE: Duration = Duration::from_secs(20);
 /// How long the broker remembers which tasks were handled.
 const HANDLED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the notes of an agent on a job are kept, and how many versions.
 const NOTES_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const NOTES_HISTORY: i64 = 5;
+
+/// The bucket of `operator`'s lease.
+pub fn lease_bucket(api_prefix: &str, operator: &str) -> String {
+    let prefix = sanitize_subject_component(api_prefix);
+    format!("{prefix}_operator_lease_{operator}")
+}
+
+/// The subject of `operator`'s lists; `*` stands for every operator.
+pub fn list_subject(api_prefix: &str, operator: &str) -> String {
+    format!("{api_prefix}.operator.list.{operator}")
+}
+
+/// The subject of `operator`'s beats; `*` stands for every operator.
+pub fn beat_subject(api_prefix: &str, operator: &str) -> String {
+    format!("{api_prefix}.operator.beat.{operator}")
+}
 
 /// The rights of one operator with all its agents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,11 +151,13 @@ pub async fn make_operator_buckets(
 /// Opens the buckets of handled tasks and of notes, and sees that the one of
 /// the lease is there. A connection without a credential may do everything, so
 /// it makes them itself.
+#[cfg(feature = "agent-runtime")]
 pub(crate) async fn open_operator_buckets(
     js: &jetstream::Context,
     config: &WorkerConfig,
     operator: &str,
-) -> Result<(kv::Store, kv::Store)> {
+) -> Result<(jetstream::kv::Store, jetstream::kv::Store)> {
+    use anyhow::Context as _;
     let auth = config.nats_auth.as_ref();
     if !auth.is_some_and(NatsAuth::is_configured) {
         make_operator_buckets(js, &config.api_prefix, operator).await?;

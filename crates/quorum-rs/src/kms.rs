@@ -62,6 +62,10 @@ pub struct UserJwt {
     pub publish: Vec<String>,
     #[serde(default)]
     pub subscribe: Vec<String>,
+    /// How long its holder may answer a message that names where to, once:
+    /// `resp` of the JWT, with `max` 1. `None` allows no such answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_within: Option<std::time::Duration>,
 }
 
 /// A service's client: every call carries its JWT and is signed with its seed.
@@ -243,6 +247,7 @@ mod tests {
             name: "agent-1@acme".into(),
             publish: vec![],
             subscribe: vec![],
+            answer_within: None,
         };
         assert_eq!(kms.user_jwt(&asked).await.unwrap(), "agent-1@acme");
     }

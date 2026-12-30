@@ -21,8 +21,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::warn;
 
-/// How long the broker keeps a lease that is not renewed.
-pub const LEASE: Duration = Duration::from_secs(20);
+pub use crate::operator_grants::{LEASE, lease_bucket};
+
 /// Time between two renewals, and between two tries of a process that waits.
 pub const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 /// A process stops this long after it sent the last renewal that was confirmed.
@@ -33,12 +33,6 @@ const _: () = assert!(
         && STOP_AFTER.as_secs() < LEASE.as_secs()
         && LEASE.as_secs() < crate::workers::TASK_ACK_WAIT.as_secs()
 );
-
-/// The bucket of `operator`'s lease.
-pub fn lease_bucket(api_prefix: &str, operator: &str) -> String {
-    let prefix = crate::nats_utils::sanitize_subject_component(api_prefix);
-    format!("{prefix}_operator_lease_{operator}")
-}
 
 /// The subject `operator`'s lease is written, renewed and released on.
 pub fn lease_subject(api_prefix: &str, operator: &str) -> String {
