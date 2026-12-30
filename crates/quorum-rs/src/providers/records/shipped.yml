@@ -1,0 +1,8 @@
+# The provider record quorum-rs ships, embedded at build time: an example to
+# write your own by. `name` and `base_url` are required. Left out, `key` is
+# `Authorization: Bearer <key>`, `models` is OpenAI's list at `/models` in one
+# answer, and `limits` (`concurrency` in flight, `qps` per second) is none. A
+# region with an address of its own is a record of its own.
+
+- name: openai
+  base_url: https://api.openai.com/v1

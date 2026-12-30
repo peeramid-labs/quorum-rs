@@ -1,0 +1,180 @@
+//! What is known of a provider, as data: its address, how it takes a key,
+//! how it lists its models and how many requests it is sent. The SDK ships
+//! one as an example, `src/providers/records/shipped.yml`
+//! ([`ProviderRecords::shipped`]); a user's own file has the same format.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// One provider. A region with an address of its own is a record of its own.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderRecord {
+    /// The id it is looked up by.
+    pub name: String,
+    /// The base URL of its OpenAI-compatible API, with no `/` at the end.
+    pub base_url: String,
+    /// The header a key is sent in; `Authorization: Bearer <key>` when unset.
+    pub key: KeyHeader,
+    /// Headers every request carries besides the key.
+    pub headers: BTreeMap<String, String>,
+    /// The path whose `GET` refuses a bad key, where the model list answers
+    /// without one; `None` is the model list.
+    pub key_check: Option<String>,
+    pub models: ModelList,
+    pub limits: RequestLimits,
+    /// The request dialect: the `engine` of a fleet's provider entry.
+    pub engine: Option<String>,
+}
+
+/// `<header>: <scheme> <key>`, or the key alone when no scheme is stated.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyHeader {
+    pub header: String,
+    #[serde(default)]
+    pub scheme: Option<String>,
+}
+
+impl Default for KeyHeader {
+    fn default() -> Self {
+        Self {
+            header: "Authorization".into(),
+            scheme: Some("Bearer".into()),
+        }
+    }
+}
+
+/// A model list in OpenAI's form, `{"data": [{"id": …}, …]}`. Each fact is
+/// read from the first of its fields, JSON pointers into an entry, that
+/// states it; the default names the fields of every known shape.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelList {
+    /// The list's path under the base URL.
+    pub path: String,
+    pub pages: Pages,
+    /// Context window in tokens.
+    pub context: Vec<String>,
+    /// USD per prompt token.
+    pub input_price: Vec<String>,
+    /// USD per completion token.
+    pub output_price: Vec<String>,
+    /// What a model answers with: modalities, `<in>-><out>` or its kind.
+    pub outputs: Vec<String>,
+}
+
+impl Default for ModelList {
+    fn default() -> Self {
+        let fields = |pointers: &str| pointers.split(' ').map(Into::into).collect();
+        Self {
+            path: "/models".into(),
+            pages: Pages::default(),
+            context: fields(
+                "/context_length /max_context_length /context_window /max_input_tokens \
+                 /top_provider/context_length",
+            ),
+            input_price: fields("/pricing/prompt /input_price"),
+            output_price: fields("/pricing/completion /output_price"),
+            outputs: fields(
+                "/architecture/output_modalities /output_modalities /architecture/modality \
+                 /type /mode",
+            ),
+        }
+    }
+}
+
+/// The first of `fields` in a list's `entry` that `read` can read.
+pub(crate) fn stated<T>(
+    entry: &Value,
+    fields: &[String],
+    read: impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    fields.iter().find_map(|f| entry.pointer(f).and_then(&read))
+}
+
+/// How a model list comes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pages {
+    /// Whole, in one answer.
+    #[default]
+    One,
+    /// In pages asked with `limit` (at most 1000) and `after_id`, the last
+    /// page's `last_id`, while `has_more` is true.
+    AfterId,
+}
+
+/// The most requests a provider is sent; `None` is no limit.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestLimits {
+    /// Requests in flight.
+    pub concurrency: Option<usize>,
+    /// Requests per second.
+    pub qps: Option<f64>,
+}
+
+impl ProviderRecord {
+    /// The plain record of an address a person types: OpenAI-compatible, the
+    /// key as a bearer, the models at `/models`, no limit.
+    pub fn custom(base_url: &str) -> Self {
+        Self {
+            name: "custom".into(),
+            base_url: base_url.trim_end_matches('/').into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Provider records read from data, each name once.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(try_from = "Vec<ProviderRecord>")]
+pub struct ProviderRecords(BTreeMap<String, ProviderRecord>);
+
+impl TryFrom<Vec<ProviderRecord>> for ProviderRecords {
+    type Error = String;
+
+    fn try_from(records: Vec<ProviderRecord>) -> Result<Self, String> {
+        let mut by_name = BTreeMap::new();
+        for record in records {
+            let name = record.name.clone();
+            if name.is_empty() || record.base_url.is_empty() || record.base_url.ends_with('/') {
+                return Err("a record needs `name` and `base_url`, without a final `/`".into());
+            }
+            if by_name.insert(name.clone(), record).is_some() {
+                return Err(format!("two provider records are named `{name}`"));
+            }
+        }
+        Ok(Self(by_name))
+    }
+}
+
+static SHIPPED: LazyLock<ProviderRecords> = LazyLock::new(|| {
+    serde_yaml::from_str(include_str!("records/shipped.yml"))
+        .expect("the shipped provider records are valid record data")
+});
+
+impl ProviderRecords {
+    /// The records the SDK ships, read from `records/shipped.yml`.
+    pub fn shipped() -> &'static Self {
+        &SHIPPED
+    }
+
+    /// The record named `name`.
+    pub fn get(&self, name: &str) -> Option<&ProviderRecord> {
+        self.0.get(name)
+    }
+
+    /// These records with `own` added; one of the same name is replaced.
+    pub fn with(mut self, own: Self) -> Self {
+        self.0.extend(own.0);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests;

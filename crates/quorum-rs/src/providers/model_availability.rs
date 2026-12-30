@@ -20,6 +20,8 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use super::records::{ModelList, stated};
+
 /// Availability verdict for a `(provider_id, model_name)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,13 +198,8 @@ impl ModelAvailability {
 /// Extract `data[].id` → [`CatalogEntry`] from an OpenAI-compatible
 /// `/models` response.
 ///
-/// Context is read from `context_length` (OpenRouter), then
-/// `max_context_length`, then `context_window` (Requesty), then
-/// `top_provider.context_length` (OpenRouter's serving-provider limit).
-///
-/// Price, in USD per token in both shapes, is read from
-/// `pricing.prompt` / `pricing.completion` (OpenRouter, strings), then from
-/// top-level `input_price` / `output_price` (Requesty, numbers), and stored
+/// Context and prices are read from the fields [`ModelList::default`] names,
+/// the prices in USD per token there and stored
 /// per million tokens. A negative price (OpenRouter's `-1` for a router
 /// whose price varies) is no price.
 ///
@@ -216,26 +213,11 @@ fn parse_catalog_ids(body: &str) -> Result<HashMap<String, CatalogEntry>, String
         .get("data")
         .and_then(|data| data.as_array())
         .ok_or("catalog json missing `data` array")?;
+    let list = ModelList::default();
     Ok(entries
         .iter()
         .filter_map(|model| {
             let id = model.get("id").and_then(|id| id.as_str())?;
-            let context_length = ["context_length", "max_context_length", "context_window"]
-                .iter()
-                .find_map(|k| model.get(k).and_then(|v| v.as_i64()))
-                .or_else(|| {
-                    model
-                        .get("top_provider")
-                        .and_then(|tp| tp.get("context_length"))
-                        .and_then(|v| v.as_i64())
-                });
-            let pricing = model.get("pricing");
-            let price = |nested: &str, top_level: &str| {
-                pricing
-                    .and_then(|p| p.get(nested))
-                    .or_else(|| model.get(top_level))
-                    .and_then(price_per_mtok)
-            };
             let retires_on = ["expiration_date", "retires_at", "shutdown_date"]
                 .iter()
                 .find_map(|k| model.get(k).and_then(|v| v.as_str()))
@@ -243,9 +225,9 @@ fn parse_catalog_ids(body: &str) -> Result<HashMap<String, CatalogEntry>, String
             Some((
                 id.to_string(),
                 CatalogEntry {
-                    context_length,
-                    input_price_per_mtok: price("prompt", "input_price"),
-                    output_price_per_mtok: price("completion", "output_price"),
+                    context_length: stated(model, &list.context, |v| v.as_i64()),
+                    input_price_per_mtok: stated(model, &list.input_price, price_per_mtok),
+                    output_price_per_mtok: stated(model, &list.output_price, price_per_mtok),
                     retires_on,
                 },
             ))

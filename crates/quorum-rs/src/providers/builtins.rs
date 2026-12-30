@@ -33,7 +33,8 @@ pub(crate) fn resolve_openai_base_url(provider_type: &str, base_url: &str) -> Op
         return Some(base_url.to_string());
     }
     if provider_type.is_empty() || provider_type == "openai" {
-        Some("https://api.openai.com/v1".to_string())
+        let records = super::records::ProviderRecords::shipped();
+        records.get("openai").map(|record| record.base_url.clone())
     } else {
         None
     }

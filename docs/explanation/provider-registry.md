@@ -128,6 +128,21 @@ The catalog fetch is the same `ModelAvailability` probe that benches an agent wh
 
 The catalog's price is the provider's current rate, and a configured price is typed by hand and goes stale as rates move, so the catalog's price is the offer's price. A configured price that differs is kept beside it in `configured_input_price_per_mtok` and `configured_output_price_per_mtok`, so a stale or deliberately raised figure stays visible to whoever compares them.
 
+## Provider records
+
+A provider record states how one provider is reached: its address, the header its key is sent in, the shape of its model list, and how many requests it is sent. The SDK ships one as an example, `openai`, in `crates/quorum-rs/src/providers/records/shipped.yml`; the others are yours to write, in a file of the same format:
+
+```yaml
+- name: example-gateway
+  base_url: https://gateway.example.com/v1
+  key: {header: x-example-key}       # default: Authorization: Bearer <key>
+  headers: {example-version: "1"}    # sent with every request
+  models: {pages: after_id}          # default: /models, in one answer
+  limits: {concurrency: 4, qps: 2}   # in flight, per second; default: none
+```
+
+`key_check` names the call that refuses a bad key, for a provider that shows its models to anyone, and `engine` names the request dialect. `ProviderRecords::shipped().get("openai")` reads a record; an address a person types gets the plain one, `ProviderRecord::custom(address)`. The records of your file are added with `with`, and one of the same name replaces the shipped one. An unknown field, or two records of one name in a file, is refused. The `openai` type takes its default address from the record, and the catalog probe takes the fields of a model's context window and prices from the plain record's list.
+
 ## Shared subprocess plumbing
 
 `exec` and `mcp` both spawn an external process with piped stdio and a budget-derived timeout, then diverge completely — `exec` is one-shot stdin→stdout; `mcp` writes a line envelope and then runs a live MCP session over the same pipes. Only that spawn-and-timeout prologue is genuinely shared, so it lives in one place (`providers::cli_base`): `effective_timeout` (explicit `timeout_secs`, else phase budget, else 300s) and `spawn_child` (pipes + `kill_on_drop`, `working_dir`, `env`, then `extra_env` layered last for session-identity vars). The protocol halves stay in their own agents — the base is the overlap and nothing more, not a `use_mcp`-flag mega-struct that fuses two unrelated protocols.

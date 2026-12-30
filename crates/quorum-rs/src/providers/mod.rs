@@ -42,6 +42,7 @@ pub mod cache_tracker;
 /// instead of reimplementing it.
 pub mod cli_base;
 pub mod model_availability;
+pub mod records;
 pub use model_availability::{Availability, ModelAvailability};
 
 use std::collections::HashMap;
