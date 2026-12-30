@@ -14,7 +14,7 @@ use quorum_rs::nats_utils::{
 };
 use quorum_rs::status::agent_events::{STREAM_NAME, SUBJECT_ROOT};
 use quorum_rs::user_tools::{
-    DeliberationPhase, PendingToolCall, ToolCallRelay, ToolCallStatus, UserToolHandler,
+    DeliberationPhase, JobSeats, PendingToolCall, ToolCallRelay, ToolCallStatus, UserToolHandler,
     toolcalls_bucket_name,
 };
 use quorum_rs::workers::PASSTHROUGH_SUBJECT_SUFFIX;
@@ -472,6 +472,16 @@ async fn a_worker_serves_on_its_own_prefix_with_either_credential() {
     assert_eq!(broker.refused(), Vec::<String>::new());
 }
 
+/// The agent `first` sits in the job `job`, and nobody else anywhere.
+struct FirstInJob;
+
+#[async_trait::async_trait]
+impl JobSeats for FirstInJob {
+    async fn seated(&self, job: &str, agent: &str) -> anyhow::Result<bool> {
+        Ok((job, agent) == ("job", "first"))
+    }
+}
+
 #[tokio::test]
 async fn the_relay_brings_an_answer_to_a_held_connection() {
     let Some(broker) = Broker::start().await else {
@@ -487,7 +497,7 @@ async fn the_relay_brings_an_answer_to_a_held_connection() {
         })
         .await
         .expect("bucket");
-    let relay = ToolCallRelay::new(admin.clone(), js, "nsed")
+    let relay = ToolCallRelay::new(admin.clone(), js, "nsed", std::sync::Arc::new(FirstInJob))
         .serve()
         .await
         .expect("relay");
