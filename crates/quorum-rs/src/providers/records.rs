@@ -11,6 +11,8 @@ use reqwest::header::{HeaderValue, InvalidHeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::own_keys::Limits;
+
 /// One provider. A region with an address of its own is a record of its own.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -115,7 +117,8 @@ pub enum Pages {
     AfterId,
 }
 
-/// The most requests a provider is sent; `None` is no limit.
+/// The most requests a provider is sent; `None` is no limit. A record that
+/// states neither leaves a customer's key [`RequestLimits::CAREFUL`].
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestLimits {
@@ -125,9 +128,37 @@ pub struct RequestLimits {
     pub qps: Option<f64>,
 }
 
+impl RequestLimits {
+    /// For a key whose provider states no limit: a council's seats at once,
+    /// and no more in a minute than the fifty some providers give a new
+    /// account.
+    pub const CAREFUL: Self = Self {
+        concurrency: Some(8),
+        qps: Some(0.8),
+    };
+}
+
 impl ProviderRecord {
+    /// The limits of an operator on this provider: each the operator's `own`,
+    /// else the record's. Zero counts as none stated.
+    pub fn limits_with(&self, own: &Limits) -> RequestLimits {
+        let whole = |limit: &usize| *limit > 0;
+        let rate = |limit: &f64| limit.is_finite() && *limit > 0.0;
+        let mut stated = RequestLimits {
+            concurrency: self.limits.concurrency.filter(whole),
+            qps: self.limits.qps.filter(rate),
+        };
+        if stated == RequestLimits::default() {
+            stated = RequestLimits::CAREFUL;
+        }
+        RequestLimits {
+            concurrency: own.concurrency.filter(whole).or(stated.concurrency),
+            qps: own.qps.filter(rate).or(stated.qps),
+        }
+    }
+
     /// The plain record of an address a person types: OpenAI-compatible, the
-    /// key as a bearer, the models at `/models`, no limit.
+    /// key as a bearer, the models at `/models`, no limit stated.
     pub fn custom(base_url: &str) -> Self {
         Self {
             name: "custom".into(),

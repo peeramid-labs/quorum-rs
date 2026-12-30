@@ -12,7 +12,7 @@ use std::time::Duration;
 use quorum_rs::address_guard::{Guard, Resolve};
 use quorum_rs::llms::answer::AnswerLimit;
 use quorum_rs::llms::{LlmError, OpenAICompatibleModel};
-use quorum_rs::own_keys::Secret;
+use quorum_rs::own_keys::{Limits, Secret};
 use quorum_rs::providers::records::{KeyHeader, ProviderRecord};
 use serde_json::json;
 use stand_in::*;
@@ -43,7 +43,7 @@ fn guarded(record: &ProviderRecord, resolver: Always, loopback: bool) -> OpenAIC
     let client = guard
         .client(Duration::from_secs(30), Arc::new(resolver))
         .unwrap();
-    OpenAICompatibleModel::for_record(record, Secret::new(KEY), client)
+    OpenAICompatibleModel::for_record(record, Secret::new(KEY), &Limits::default(), client)
 }
 
 fn customer(stand_in: &StandIn) -> OpenAICompatibleModel {

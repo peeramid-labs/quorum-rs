@@ -1207,7 +1207,7 @@ impl ProposerEvaluatorAgent {
 
     /// The seat's config for a deliberation request of this job: it names the
     /// seat's conversation in the job, so a route that keeps a conversation
-    /// on one upstream can do so.
+    /// on one upstream can do so, and when the round is over.
     fn deliberation_config(&self, context: &AgentContext) -> AgentConfig {
         AgentConfig {
             cache_session: context
@@ -1215,6 +1215,10 @@ impl ProposerEvaluatorAgent {
                 .as_deref()
                 .filter(|job| !job.is_empty())
                 .map(|job| cache_session_id(job, &self.config.name)),
+            round_ends: Some(context.phase_budget_remaining_secs)
+                .filter(|budget| *budget > 0.0)
+                .and_then(|budget| std::time::Duration::try_from_secs_f64(budget).ok())
+                .and_then(|budget| std::time::Instant::now().checked_add(budget)),
             ..self.config.clone()
         }
     }

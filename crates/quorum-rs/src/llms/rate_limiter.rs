@@ -1,6 +1,9 @@
 use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, Instant, sleep_until};
 
+/// A day: a longer interval would overflow the clock after a few requests.
+const LONGEST_INTERVAL_MICROS: u64 = 86_400_000_000;
+
 /// A thread-safe rate limiter that enforces strict request spacing (QPS).
 ///
 /// This implementation uses the "Next Available Time" algorithm (Leaky Bucket variant).
@@ -22,7 +25,7 @@ impl RateLimiter {
     pub fn new(qps: f64) -> Self {
         // Ensure QPS is valid to avoid division by zero or negative sleep
         let safe_qps = if qps <= 0.0 { 1.0 } else { qps };
-        let interval_micros = (1_000_000.0 / safe_qps) as u64;
+        let interval_micros = ((1_000_000.0 / safe_qps) as u64).min(LONGEST_INTERVAL_MICROS);
 
         Self {
             next_allowed: Arc::new(Mutex::new(Instant::now())),
@@ -32,6 +35,12 @@ impl RateLimiter {
 
     /// Acquires a permit, sleeping if necessary to maintain the rate limit.
     pub async fn acquire(&self) {
+        self.acquire_by(None).await;
+    }
+
+    /// Acquires a permit when its turn comes before `end`; otherwise answers
+    /// `false` at once and leaves the turn to the next request.
+    pub async fn acquire_by(&self, end: Option<Instant>) -> bool {
         let target_time = {
             let mut next = self.next_allowed.lock().unwrap();
             let now = Instant::now();
@@ -46,11 +55,15 @@ impl RateLimiter {
             }
 
             let target = *next;
+            if end.is_some_and(|end| target > end) {
+                return false;
+            }
             *next += self.interval;
             target
         };
 
         sleep_until(target_time).await;
+        true
     }
 }
 

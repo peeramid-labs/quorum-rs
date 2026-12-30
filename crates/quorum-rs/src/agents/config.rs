@@ -238,6 +238,12 @@ pub struct AgentConfig {
     #[serde(skip)]
     #[schema(ignore)]
     pub cache_session: Option<String>,
+    /// When the round this call belongs to is over: a request waits for room
+    /// under its operator's limit no longer. Set by the seat, never
+    /// configured; `None` leaves it `response_sla_secs`.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub round_ends: Option<std::time::Instant>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -1247,6 +1253,7 @@ impl Default for AgentConfig {
             context_window: default_context_window(),
             conversation: SeatConversationConfig::default(),
             cache_session: None,
+            round_ends: None,
             reasoning_effort: None,
             tool_format: None,
             input_price_per_mtok: None,

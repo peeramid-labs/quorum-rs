@@ -8,6 +8,13 @@ use anyhow::Context;
 use super::{AgentFleetConfig, ProviderEntry};
 use crate::providers::records::{ProviderRecord, ProviderRecords};
 
+/// The record an entry was filled from. Only
+/// [`AgentFleetConfig::fill_from_records`] makes one, from the deployment's
+/// own files: an entry is called without the guard, so no other record, such
+/// as one of an address a customer typed, can stand in it.
+#[derive(Debug, Clone)]
+pub struct Filled(ProviderRecord);
+
 impl AgentFleetConfig {
     /// Reads [`provider_records`](Self::provider_records), a path from the
     /// configuration's folder `dir`, and fills each entry that names a record.
@@ -45,12 +52,12 @@ impl ProviderEntry {
         self.engine = self.engine.take().or_else(|| record.engine.clone());
         self.concurrency = self.concurrency.or(record.limits.concurrency);
         self.qps = self.qps.or(record.limits.qps);
-        self.filled_from = Some(record);
+        self.filled_from = Some(Filled(record));
     }
 
     /// The record of this entry at `base_url`; `None` when it names none.
     pub(crate) fn record_at(&self, base_url: &str) -> Option<ProviderRecord> {
-        let record = self.filled_from.clone()?;
+        let Filled(record) = self.filled_from.clone()?;
         Some(ProviderRecord {
             base_url: base_url.trim_end_matches('/').into(),
             ..record
@@ -59,7 +66,7 @@ impl ProviderEntry {
 
     /// Refuses an entry whose record was not read, or that sets `key_header`
     /// without one: its key would go out in another way than it says.
-    pub(super) fn check_record(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn check_record(&self, id: &str) -> anyhow::Result<()> {
         if self.filled_from.is_none() && (self.record.is_some() || self.key_header.is_some()) {
             anyhow::bail!(
                 "provider `{id}` states how it is reached, and no record was read for it: \

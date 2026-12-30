@@ -23,6 +23,10 @@ pub enum LlmError {
         retry_after_ms: Option<u64>,
         status: u16,
     },
+    /// Set apart from [`RateLimit`](Self::RateLimit), which a provider
+    /// answers: this request was never sent.
+    #[error("no room under the operator's limit on requests in the round's time")]
+    NoRoom,
     #[error("payment required")]
     PaymentRequired { status: u16 },
     #[error("server error (status {status})")]
@@ -116,6 +120,7 @@ impl LlmError {
                 retry_after_ms: _,
                 status,
             } => (LlmErrorClass::RateLimit, Some(*status)),
+            LlmError::NoRoom => (LlmErrorClass::RateLimit, None),
             LlmError::PaymentRequired { status } => (LlmErrorClass::PaymentRequired, Some(*status)),
             LlmError::ServerError { status } => (LlmErrorClass::ServerError, Some(*status)),
             LlmError::ContextOverflow { .. } => (LlmErrorClass::ContextOverflow, None),

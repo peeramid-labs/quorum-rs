@@ -155,7 +155,7 @@ providers:
     key_header: {header: x-other-key}     # instead of the record's
 ```
 
-`base_url`, `engine`, `concurrency` and `qps` of the entry win over the record's as well. A record that is not found stops the start with its name and the file. The address is the deployment's own choice, so it is called without the guard; a redirect is not followed.
+`base_url`, `engine`, `concurrency` and `qps` of the entry win over the record's as well. A record that is not found stops the start with its name and the file. The address is the deployment's own choice, so it is called without the guard; a redirect is not followed. A program that builds its agents itself gets the same client from `OpenAiCompatibleFactory::client(entry)`: with the key as the record says, and with the entry's limits, which the clients of one factory share by address.
 
 ## Checking a key
 
@@ -165,7 +165,9 @@ The caller passes in how a request starts, so an address a person typed goes thr
 
 ## A provider with a record
 
-`OpenAICompatibleModel::for_record(record, key, client)` is the model client of a customer's key, and of any provider with a record. The key goes out as the record says, on the `GuardedClient` it is given, which vets the address at every connection and follows no redirect. The key is a `Secret`, and no public constructor pairs a record with a plain HTTP client. What the provider writes may quote the key, so errors and log lines leave it out and an error's detail names only the known phrases the agent acts on, such as `tool_choice`. A name that does not resolve is a transport error, which the agent tries again; an address that is not allowed is not.
+`OpenAICompatibleModel::for_record(record, key, own, client)` is the model client of a customer's key, and of any provider with a record. The key goes out as the record says, on the `GuardedClient` it is given, which vets the address at every connection and follows no redirect. The key is a `Secret`, and no public constructor pairs a record with a plain HTTP client. What the provider writes may quote the key, so errors and log lines leave it out and an error's detail names only the known phrases the agent acts on, such as `tool_choice`. A name that does not resolve is a transport error, which the agent tries again; an address that is not allowed is not.
+
+The client holds its operator's requests to one limit, in flight and per second: the operator's `own` value, else the record's, else `RequestLimits::CAREFUL` where the record states none. Its clones, one for each agent, share that limit, and another operator on the same address has its own. A request over the limit waits until its round ends and then fails with `LlmError::NoRoom`, without a call to the provider.
 
 ## How much of an answer is taken
 

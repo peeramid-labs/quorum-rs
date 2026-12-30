@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::agents::AgentConfig;
 use crate::nats_utils::OrchestratorEntry;
 use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSet, CacheRuleSource};
-use crate::providers::records::{KeyHeader, ProviderRecord};
+use crate::providers::records::KeyHeader;
 use crate::telemetry::{TelemetryConfig, TelemetryEndpointConfig};
 
 /// LLM model definition within a provider.
@@ -122,7 +122,7 @@ pub struct ProviderEntry {
     /// The record named by `record`, set by
     /// [`AgentFleetConfig::fill_from_records`].
     #[serde(skip)]
-    pub filled_from: Option<ProviderRecord>,
+    pub filled_from: Option<records::Filled>,
     /// The cache rules of this provider's routes, set when an agent is
     /// loaded from a fleet: the provider registry's sources, then the
     /// fleet's `cache_rules`. `None` is the shipped rules.
@@ -2456,7 +2456,7 @@ providers:
     }
 }
 
-mod records;
+pub mod records;
 
 #[cfg(test)]
 mod cache_rules_tests;

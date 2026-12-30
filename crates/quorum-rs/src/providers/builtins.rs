@@ -323,6 +323,27 @@ impl OpenAiCompatibleFactory {
         }
     }
 
+    /// The model client of a fleet's `provider`: its key goes out as the
+    /// record it names says, and its `concurrency` and `qps` hold for all the
+    /// clients this factory made for one address together, so a fleet keeps
+    /// one factory. `None` when the entry has no address, or names a record
+    /// that was not read.
+    pub fn client(&self, provider: &ProviderEntry) -> Option<OpenAICompatibleModel> {
+        provider.check_record(&self.provider_type).ok()?;
+        let base_url = resolve_openai_base_url(&self.provider_type, &provider.base_url)?;
+        let throttle = self.throttle_for(&base_url, provider);
+        let mut llm = OpenAICompatibleModel::of_entry(base_url, provider)
+            .with_cache_lifetime(provider.cache_lifetime.clone())
+            .with_cache_rules(provider.cache_rule_source());
+        if let Some(sem) = throttle.semaphore {
+            llm = llm.with_semaphore(sem);
+        }
+        if let Some(limiter) = throttle.rate_limiter {
+            llm = llm.with_rate_limiter(limiter);
+        }
+        Some(llm)
+    }
+
     /// The throttle for `base_url`, created on first use. A poisoned lock
     /// falls back to an unthrottled build: losing a rate limit is worse than
     /// nothing, but not worse than refusing to start the fleet.
@@ -444,8 +465,8 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         agent_config: &AgentConfig,
         provider: &ProviderEntry,
     ) -> Result<Option<Arc<dyn NsedAgent>>> {
-        let base_url = match resolve_openai_base_url(self.provider_type(), &provider.base_url) {
-            Some(url) => url,
+        let llm = match self.client(provider) {
+            Some(client) => client,
             None => {
                 warn!(
                     agent = %agent_config.name,
@@ -455,17 +476,6 @@ impl ProviderFactory for OpenAiCompatibleFactory {
                 return Ok(None);
             }
         };
-
-        let throttle = self.throttle_for(&base_url, provider);
-        let mut llm = OpenAICompatibleModel::of_entry(base_url, provider)
-            .with_cache_lifetime(provider.cache_lifetime.clone())
-            .with_cache_rules(provider.cache_rule_source());
-        if let Some(sem) = throttle.semaphore {
-            llm = llm.with_semaphore(sem);
-        }
-        if let Some(limiter) = throttle.rate_limiter {
-            llm = llm.with_rate_limiter(limiter);
-        }
 
         let builtin_tools = match instantiate_builtin_tools(agent_config) {
             Ok(tools) => tools,

@@ -9,7 +9,7 @@ use crate::llms::strategies::{RequestOverrides, StrategyResolver};
 use crate::llms::{
     AiModel, ChatCompletionResult, ProviderUsage, RequestConfig, ShrinkInfo, TimingMetadata,
 };
-use crate::own_keys::Secret;
+use crate::own_keys::{Limits, Secret};
 use crate::providers::records::ProviderRecord;
 use crate::telemetry::LlmError;
 use async_openai::types::{
@@ -21,6 +21,7 @@ use reqwest::RequestBuilder;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
 use super::RateLimiter;
@@ -136,12 +137,30 @@ impl OpenAICompatibleModel {
         model
     }
 
-    /// The client of a customer's key, or of any provider with a record. The
-    /// key goes out as `record` says, through `client` alone.
-    pub fn for_record(record: &ProviderRecord, key: Secret, client: GuardedClient) -> Self {
+    /// The client of an operator: a customer's key, or any provider with a
+    /// record. The key goes out as `record` says, through `client` alone.
+    ///
+    /// Its clones share one limit on requests, [`ProviderRecord::limits_with`]
+    /// the operator's `own`; another call makes another limit, so an operator
+    /// has one client and a clone for each agent. A request waits for room
+    /// until its round ends ([`AgentConfig::round_ends`]) and then fails with
+    /// [`LlmError::NoRoom`].
+    pub fn for_record(
+        record: &ProviderRecord,
+        key: Secret,
+        own: &Limits,
+        client: GuardedClient,
+    ) -> Self {
+        let limits = record.limits_with(own);
         let provider = Provider::Recorded(client, Box::new(record.clone()));
         let (address, engine) = (record.base_url.clone(), record.engine.clone());
-        Self::of(provider, address, key, engine, AnswerLimits::GUARDED)
+        let model = Self::of(provider, address, key, engine, AnswerLimits::GUARDED);
+        let room = |most: usize| Arc::new(Semaphore::new(most.min(Semaphore::MAX_PERMITS)));
+        Self {
+            semaphore: limits.concurrency.map(room),
+            rate_limiter: limits.qps.map(|qps| Arc::new(RateLimiter::new(qps))),
+            ..model
+        }
     }
 
     fn of(
@@ -184,6 +203,19 @@ impl OpenAICompatibleModel {
         };
         let keyed = record.keyed(request, key);
         keyed.map_err(|e| LlmError::Other(Box::new(e)))
+    }
+
+    /// When a request stops waiting for room under the limit; `None` is never,
+    /// as for the providers a fleet configures.
+    fn waits_until(&self, agent: &AgentConfig) -> Option<Instant> {
+        let Provider::Recorded(..) = self.provider else {
+            return None;
+        };
+        let sla = std::time::Duration::from_secs(agent.response_sla_secs);
+        match agent.round_ends {
+            Some(end) => Some(end.into()),
+            None => Instant::now().checked_add(sla),
+        }
     }
 
     /// Whether errors and log lines may quote what the provider wrote.
@@ -270,12 +302,15 @@ impl AiModel for OpenAICompatibleModel {
         agent: &AgentConfig,
         request_config: RequestConfig,
     ) -> Result<ChatCompletionResult, LlmError> {
+        let waits_until = self.waits_until(agent);
         let _permit = if let Some(sem) = &self.semaphore {
-            Some(
-                sem.acquire()
+            let permit = match waits_until {
+                Some(end) => timeout_at(end, sem.acquire())
                     .await
-                    .map_err(|e| LlmError::Other(Box::new(e)))?,
-            )
+                    .map_err(|_| LlmError::NoRoom)?,
+                None => sem.acquire().await,
+            };
+            Some(permit.map_err(|e| LlmError::Other(Box::new(e)))?)
         } else {
             None
         };
@@ -393,8 +428,10 @@ impl AiModel for OpenAICompatibleModel {
             }
 
             // Enforce QPS Limit
-            if let Some(limiter) = &self.rate_limiter {
-                limiter.acquire().await;
+            if let Some(limiter) = &self.rate_limiter
+                && !limiter.acquire_by(waits_until).await
+            {
+                return Err(LlmError::NoRoom);
             }
 
             // Manually build request to include patched body
