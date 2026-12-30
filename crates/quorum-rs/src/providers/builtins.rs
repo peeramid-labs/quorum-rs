@@ -414,20 +414,9 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         let Some(catalog) = probe.catalog() else {
             return Ok(configured);
         };
-        let mut offers: BTreeMap<String, ModelOffer> = catalog
+        let mut offers: BTreeMap<String, ModelOffer> = ModelOffer::of_catalog(catalog)
             .into_iter()
-            .map(|(id, entry)| {
-                let offer = ModelOffer {
-                    id: id.clone(),
-                    context_window: entry.context_length,
-                    input_price_per_mtok: entry.input_price_per_mtok,
-                    output_price_per_mtok: entry.output_price_per_mtok,
-                    retires_on: entry.retires_on,
-                    availability: Availability::Available,
-                    ..Default::default()
-                };
-                (id, offer)
-            })
+            .map(|offer| (offer.id.clone(), offer))
             .collect();
         for known in configured {
             match offers.get_mut(&known.id) {

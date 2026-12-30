@@ -41,6 +41,7 @@ pub mod cache_tracker;
 /// spawn/timeout plumbing the built-in `exec` / `mcp` providers use,
 /// instead of reimplementing it.
 pub mod cli_base;
+pub mod key_check;
 pub mod model_availability;
 pub mod records;
 pub use model_availability::{Availability, ModelAvailability};
@@ -93,6 +94,26 @@ pub struct ModelOffer {
     pub region: Option<String>,
     /// Whether the provider serves the model now.
     pub availability: Availability,
+}
+
+impl ModelOffer {
+    /// The offers of a provider's catalog, by id.
+    pub(crate) fn of_catalog(
+        catalog: impl IntoIterator<Item = (String, model_availability::CatalogEntry)>,
+    ) -> Vec<Self> {
+        let offer = |(id, entry): (String, model_availability::CatalogEntry)| Self {
+            id,
+            context_window: entry.context_length,
+            input_price_per_mtok: entry.input_price_per_mtok,
+            output_price_per_mtok: entry.output_price_per_mtok,
+            retires_on: entry.retires_on,
+            availability: Availability::Available,
+            ..Default::default()
+        };
+        let mut offers: Vec<Self> = catalog.into_iter().map(offer).collect();
+        offers.sort_by(|a, b| a.id.cmp(&b.id));
+        offers
+    }
 }
 
 /// A provider integration for one `provider_type`: it lists the models

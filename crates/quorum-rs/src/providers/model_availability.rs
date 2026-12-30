@@ -20,7 +20,10 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use super::records::{ModelList, stated};
+use serde_json::Value;
+
+use super::key_check::{Bounds, KeyCheck, KeyFault};
+use super::records::{ModelList, ProviderRecord, stated};
 
 /// Availability verdict for a `(provider_id, model_name)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -46,19 +49,19 @@ pub enum Availability {
 #[derive(Debug)]
 pub struct ModelAvailability {
     client: reqwest::Client,
-    /// The provider's model-catalog endpoint (OpenAI-compatible `/models`).
-    catalog_url: String,
+    /// The provider, whose model list is the catalog.
+    record: ProviderRecord,
     /// The provider id whose agents this catalog covers. Agents on any other
     /// provider resolve to [`Availability::Unknown`] (fail-open).
     provider_id: String,
-    /// Bearer for the catalog request, when the provider needs one.
+    /// The key for the catalog request, blank when the provider needs none.
     ///
     /// OpenRouter and Phala serve `/models` to anyone; the OpenAI API answers
     /// `401` without a key. Every seat shipped before this went through a
     /// provider of the first kind, so an unauthenticated probe looked correct
     /// until the first direct-OpenAI seat, where it disabled availability
     /// checking and context-window detection on every boot.
-    api_key: Option<String>,
+    api_key: String,
     /// `None` until the first successful fetch; then, per catalog model id,
     /// the facts the catalog states for it.
     ids: RwLock<Option<HashMap<String, CatalogEntry>>>,
@@ -81,8 +84,11 @@ pub(crate) struct CatalogEntry {
 impl ModelAvailability {
     /// `catalog_url` is the provider's OpenAI-compatible `/models` endpoint;
     /// `provider_id` is the provider whose agents this catalog governs. Both are
-    /// caller-supplied so the probe stays provider-agnostic.
+    /// caller-supplied so the probe stays provider-agnostic. No redirect is
+    /// followed.
     pub fn new(catalog_url: String, provider_id: String, api_key: Option<String>) -> Self {
+        let mut record = ProviderRecord::custom(&catalog_url);
+        record.models.path.clear();
         Self {
             // A probe with no timeout can hang on an endpoint that accepts the
             // connection and never answers. It runs inline before the
@@ -90,11 +96,12 @@ impl ModelAvailability {
             // the orchestrator ages it out of every tier it seats.
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
-            catalog_url,
+            record,
             provider_id,
-            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            api_key: api_key.unwrap_or_default(),
             ids: RwLock::new(None),
         }
     }
@@ -102,19 +109,13 @@ impl ModelAvailability {
     /// Fetch the catalog and replace the cached id set. On any failure the
     /// previous set is kept (fail-open) and the error is returned.
     pub async fn refresh(&self) -> Result<usize, String> {
-        let mut request = self.client.get(&self.catalog_url);
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let body = request
-            .send()
-            .await
-            .map_err(|e| format!("catalog request failed: {e}"))?;
-        if !body.status().is_success() {
-            return Err(format!("catalog returned status {}", body.status()));
-        }
-        let text = body.text().await.map_err(|e| e.to_string())?;
-        let ids = parse_catalog_ids(&text)?;
+        let list = KeyCheck {
+            record: &self.record,
+            key: &self.api_key,
+            bounds: Bounds::default(),
+            start: &|method, url| Some(self.client.request(method, url)),
+        };
+        let ids = list.catalog().await.map_err(|e| e.to_string())?;
         let count = ids.len();
         *self
             .ids
@@ -195,10 +196,14 @@ impl ModelAvailability {
     }
 }
 
+/// The longest model id kept.
+const MAX_ID_CHARS: usize = 200;
+
 /// Extract `data[].id` → [`CatalogEntry`] from an OpenAI-compatible
-/// `/models` response.
+/// `/models` response. An id that is empty, over [`MAX_ID_CHARS`] or holds a
+/// space or a control character is left out.
 ///
-/// Context and prices are read from the fields [`ModelList::default`] names,
+/// Context and prices are read from the fields `list` names,
 /// the prices in USD per token there and stored
 /// per million tokens. A negative price (OpenRouter's `-1` for a router
 /// whose price varies) is no price.
@@ -206,18 +211,22 @@ impl ModelAvailability {
 /// The retirement date is read from `expiration_date` (OpenRouter,
 /// `YYYY-MM-DD`), `retires_at` (Requesty, ISO 8601 date-time) or
 /// `shutdown_date` (OpenAI); only the date part is kept.
-fn parse_catalog_ids(body: &str) -> Result<HashMap<String, CatalogEntry>, String> {
-    let catalog: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("catalog json parse: {e}"))?;
+pub(crate) fn parse_catalog_ids(
+    catalog: &Value,
+    list: &ModelList,
+) -> Result<HashMap<String, CatalogEntry>, KeyFault> {
     let entries = catalog
         .get("data")
         .and_then(|data| data.as_array())
-        .ok_or("catalog json missing `data` array")?;
-    let list = ModelList::default();
+        .ok_or(KeyFault::Unreachable)?;
+    let odd = |c: char| c.is_whitespace() || c.is_control();
     Ok(entries
         .iter()
         .filter_map(|model| {
-            let id = model.get("id").and_then(|id| id.as_str())?;
+            let id = model.get("id").and_then(|id| id.as_str())?.trim();
+            if id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.contains(odd) {
+                return None;
+            }
             let retires_on = ["expiration_date", "retires_at", "shutdown_date"]
                 .iter()
                 .find_map(|k| model.get(k).and_then(|v| v.as_str()))
@@ -269,6 +278,11 @@ mod tests {
         {"id":"vendor/model-b"},
         {"id":"vendor/model-c"}
     ]}"#;
+
+    fn parse_catalog_ids(body: &str) -> Result<HashMap<String, CatalogEntry>, KeyFault> {
+        let page = serde_json::from_str(body).unwrap_or_default();
+        super::parse_catalog_ids(&page, &ModelList::default())
+    }
 
     async fn serve(status: u16, body: &str) -> (MockServer, String) {
         let server = MockServer::start().await;
