@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use reqwest::RequestBuilder;
+use reqwest::header::{HeaderValue, InvalidHeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -132,6 +134,26 @@ impl ProviderRecord {
             base_url: base_url.trim_end_matches('/').into(),
             ..Default::default()
         }
+    }
+
+    /// `request` with `key` in the header it is sent in, a blank one left
+    /// out, and the headers beside it. Fails on a key no header can hold.
+    pub(crate) fn keyed(
+        &self,
+        mut request: RequestBuilder,
+        key: &str,
+    ) -> Result<RequestBuilder, InvalidHeaderValue> {
+        let key = key.trim();
+        if !key.is_empty() {
+            let text = self.key.scheme.as_ref().map(|s| format!("{s} {key}"));
+            let mut value = HeaderValue::from_str(text.as_deref().unwrap_or(key))?;
+            value.set_sensitive(true);
+            request = request.header(&self.key.header, value);
+        }
+        let headers = self.headers.iter();
+        Ok(headers.fold(request, |request, (name, value)| {
+            request.header(name, value)
+        }))
     }
 }
 

@@ -25,6 +25,7 @@ use serde_json::Value;
 use super::Modalities;
 use super::key_check::{Bounds, KeyCheck, KeyFault};
 use super::records::{ModelList, ProviderRecord, stated};
+use crate::config::ProviderEntry;
 
 /// Availability verdict for a `(provider_id, model_name)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -106,6 +107,17 @@ impl ModelAvailability {
             api_key: api_key.unwrap_or_default(),
             ids: RwLock::new(None),
         }
+    }
+
+    /// The catalog of a fleet's `provider` at `base_url`, asked for as its
+    /// record says when it names one.
+    pub(crate) fn of(provider: &ProviderEntry, base_url: &str, provider_id: String) -> Self {
+        let list = format!("{}/models", base_url.trim_end_matches('/'));
+        let mut probe = Self::new(list, provider_id, Some(provider.api_key.clone()));
+        if let Some(record) = provider.record_at(base_url) {
+            probe.record = record;
+        }
+        probe
     }
 
     /// Fetch the catalog and replace the cached id set. On any failure the

@@ -6,6 +6,7 @@
 //!
 //! For a quick-start model implementation, see [`SimpleOpenAIModel`].
 
+pub mod answer;
 pub mod error;
 pub mod openai_compatible;
 pub mod provider_usage;

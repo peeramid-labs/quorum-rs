@@ -143,11 +143,33 @@ A provider record states how one provider is reached: its address, the header it
 
 `key_check` names the call that refuses a bad key, for a provider that shows its models to anyone, and `engine` names the request dialect. `ProviderRecords::shipped().get("openai")` reads a record; an address a person types gets the plain one, `ProviderRecord::custom(address)`. The records of your file are added with `with`, and one of the same name replaces the shipped one. An unknown field, or two records of one name in a file, is refused. The `openai` type takes its default address from the record, and the catalog probe takes the fields of a model's context window and prices from the plain record's list.
 
+A fleet names its records in `provider_records`, a path from the configuration's folder, and an entry under `providers:` names the record it is reached by. The entry then needs its key alone:
+
+```yaml
+provider_records: providers.yml
+providers:
+  gateway:
+    record: example-gateway
+    api_key: "${GATEWAY_KEY}"
+    qps: 1                                # instead of the record's
+    key_header: {header: x-other-key}     # instead of the record's
+```
+
+`base_url`, `engine`, `concurrency` and `qps` of the entry win over the record's as well. A record that is not found stops the start with its name and the file. The address is the deployment's own choice, so it is called without the guard; a redirect is not followed.
+
 ## Checking a key
 
 `KeyCheck::check` answers the models a key reaches, or a `KeyFault`: `Limited`, `Refused`, `OutOfCredit` or `Unreachable`. The key goes out as the provider's record says, and every page of the list is read. A list tells a bad key only where the provider asks for one, so `key_check` names another call for a list that is open to anyone; without it such a list passes any key. An account without credit shows only where the provider answers `402`.
 
 The caller passes in how a request starts, so an address a person typed goes through a client that vets it; that client must follow no redirect. `Bounds` caps the bytes, pages and time spent on one provider. What the provider wrote is in no error and no log line, since it may quote the key.
+
+## A provider with a record
+
+`OpenAICompatibleModel::for_record(record, key, client)` is the model client of a customer's key, and of any provider with a record. The key goes out as the record says, on the `GuardedClient` it is given, which vets the address at every connection and follows no redirect. The key is a `Secret`, and no public constructor pairs a record with a plain HTTP client. What the provider writes may quote the key, so errors and log lines leave it out and an error's detail names only the known phrases the agent acts on, such as `tool_choice`. A name that does not resolve is a transport error, which the agent tries again; an address that is not allowed is not.
+
+## How much of an answer is taken
+
+The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `AnswerLimits::GUARDED` holds a provider with a record: it keeps less in memory and waits for an hour at most. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.
 
 ## Shared subprocess plumbing
 

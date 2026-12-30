@@ -109,7 +109,7 @@ Fired on any call that did not return a well-formed response.
 | Field | Type | Description |
 |---|---|---|
 | `request_id` | string | Matches the prior `llm_request_start` |
-| `error_class` | enum | `transport` / `rate_limit` / `payment_required` / `server_error` / `context_overflow` / `parse` / `other` |
+| `error_class` | enum | `transport` / `rate_limit` / `payment_required` / `server_error` / `context_overflow` / `parse` / `other`, which includes an answer over its limits. A reader takes a class it does not know as `other` |
 | `http_status` | int \| null | When applicable |
 | `retry_after_ms` | int \| null | For 429 / 503 with retry hint |
 | `latency_ms` | int | Up to failure point |

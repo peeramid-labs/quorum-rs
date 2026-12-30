@@ -78,6 +78,9 @@ pub struct QuorumConfig {
     pub telemetry: crate::telemetry::TelemetryConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard_port: Option<u16>,
+    /// As in [`AgentFleetConfig`](crate::config::AgentFleetConfig).
+    #[serde(default)]
+    pub provider_records: Option<std::path::PathBuf>,
 }
 
 impl QuorumConfig {
@@ -153,6 +156,7 @@ impl QuorumConfig {
             telemetry: self.telemetry.clone(),
             dashboard_port: self.dashboard_port,
             cache_rules: Default::default(),
+            provider_records: self.provider_records.clone(),
         }
     }
 }

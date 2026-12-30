@@ -382,10 +382,8 @@ impl ProviderFactory for OpenAiCompatibleFactory {
             )));
         }
         let base_url = resolve_openai_base_url(self.provider_type(), &provider.base_url)?;
-        Some(Box::new(OpenAICompatibleModel::new(
-            base_url,
-            provider.api_key.clone(),
-            provider.engine.clone(),
+        Some(Box::new(OpenAICompatibleModel::of_entry(
+            base_url, provider,
         )))
     }
 
@@ -402,11 +400,7 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         else {
             return Ok(configured);
         };
-        let probe = ModelAvailability::new(
-            format!("{}/models", base_url.trim_end_matches('/')),
-            String::new(),
-            Some(provider.api_key.clone()),
-        );
+        let probe = ModelAvailability::of(provider, &base_url, String::new());
         if let Err(e) = probe.refresh().await {
             warn!(provider_type = %self.provider_type(), error = %e, "model catalog unreachable — listing configured models");
             return Ok(configured);
@@ -463,10 +457,9 @@ impl ProviderFactory for OpenAiCompatibleFactory {
         };
 
         let throttle = self.throttle_for(&base_url, provider);
-        let mut llm =
-            OpenAICompatibleModel::new(base_url, provider.api_key.clone(), provider.engine.clone())
-                .with_cache_lifetime(provider.cache_lifetime.clone())
-                .with_cache_rules(provider.cache_rule_source());
+        let mut llm = OpenAICompatibleModel::of_entry(base_url, provider)
+            .with_cache_lifetime(provider.cache_lifetime.clone())
+            .with_cache_rules(provider.cache_rule_source());
         if let Some(sem) = throttle.semaphore {
             llm = llm.with_semaphore(sem);
         }

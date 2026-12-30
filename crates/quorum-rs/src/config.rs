@@ -4,7 +4,7 @@
 //! so any tooling can parse and use the same agent configuration shape.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::agents::AgentConfig;
 use crate::nats_utils::OrchestratorEntry;
 use crate::providers::cache_rules::{CacheRuleRegistry, CacheRuleSet, CacheRuleSource};
+use crate::providers::records::{KeyHeader, ProviderRecord};
 use crate::telemetry::{TelemetryConfig, TelemetryEndpointConfig};
 
 /// LLM model definition within a provider.
@@ -68,7 +69,7 @@ pub struct ModelDef {
 }
 
 /// Minimal provider config — just enough to extract base_url, api_key, engine.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 pub struct ProviderEntry {
     /// Provider type: "openai" (default), "ollama", or "simulated"
     #[serde(rename = "type", default = "default_provider_type")]
@@ -110,6 +111,18 @@ pub struct ProviderEntry {
     /// precedence.
     #[serde(default)]
     pub cache_lifetime: Option<String>,
+    /// The provider record this entry is reached by: it gives the address, the
+    /// header of the key, the request dialect and the limits the entry leaves
+    /// out.
+    #[serde(default)]
+    pub record: Option<String>,
+    /// The header the key is sent in, instead of the one of `record`.
+    #[serde(default)]
+    pub key_header: Option<KeyHeader>,
+    /// The record named by `record`, set by
+    /// [`AgentFleetConfig::fill_from_records`].
+    #[serde(skip)]
+    pub filled_from: Option<ProviderRecord>,
     /// The cache rules of this provider's routes, set when an agent is
     /// loaded from a fleet: the provider registry's sources, then the
     /// fleet's `cache_rules`. `None` is the shipped rules.
@@ -177,6 +190,18 @@ impl CacheRulesConfig {
     }
 }
 
+impl std::fmt::Debug for ProviderEntry {
+    /// Leaves out the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEntry")
+            .field("provider_type", &self.provider_type)
+            .field("base_url", &self.base_url)
+            .field("engine", &self.engine)
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_provider_type() -> String {
     "openai".to_string()
 }
@@ -184,7 +209,7 @@ fn default_provider_type() -> String {
 /// Overlay variant of [`ProviderEntry`] where every field is optional.
 /// Used during config merge so a single-field overlay (e.g. just `api_key`)
 /// does not wipe inherited fields.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct ProviderOverlay {
     #[serde(rename = "type")]
     provider_type: Option<String>,
@@ -196,6 +221,8 @@ struct ProviderOverlay {
     latency_ms: Option<u64>,
     models: Option<HashMap<String, ModelDef>>,
     cache_lifetime: Option<String>,
+    record: Option<String>,
+    key_header: Option<KeyHeader>,
 }
 
 impl From<ProviderOverlay> for ProviderEntry {
@@ -211,6 +238,9 @@ impl From<ProviderOverlay> for ProviderEntry {
             models: o.models.unwrap_or_default(),
             cache_lifetime: o.cache_lifetime,
             cache_rules: None,
+            record: o.record,
+            key_header: o.key_header,
+            filled_from: None,
         }
     }
 }
@@ -242,6 +272,12 @@ fn merge_provider(base: &mut ProviderEntry, overlay: &ProviderOverlay) {
     if let Some(ref lifetime) = overlay.cache_lifetime {
         base.cache_lifetime = Some(lifetime.clone());
     }
+    if overlay.record.is_some() {
+        base.record.clone_from(&overlay.record);
+    }
+    if overlay.key_header.is_some() {
+        base.key_header.clone_from(&overlay.key_header);
+    }
     if let Some(ref models) = overlay.models {
         for (key, model) in models {
             base.models.insert(key.clone(), model.clone());
@@ -272,7 +308,7 @@ struct TelemetryConfigOverlay {
 
 /// Internal overlay struct for [`AgentFleetConfig`] that uses [`ProviderOverlay`]
 /// for field-level merging of provider entries.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct FleetConfigOverlay {
     #[serde(default)]
     providers: HashMap<String, ProviderOverlay>,
@@ -286,6 +322,8 @@ struct FleetConfigOverlay {
     telemetry: Option<TelemetryConfigOverlay>,
     #[serde(default)]
     cache_rules: Option<CacheRulesConfig>,
+    #[serde(default)]
+    provider_records: Option<PathBuf>,
 }
 
 /// Top-level agent fleet config structure matching agent `config/default.yml`.
@@ -294,7 +332,7 @@ struct FleetConfigOverlay {
 /// The `orchestrators` list defines which orchestrators this agent process
 /// connects to. Per-agent extensions are defined inline on each agent entry
 /// (`AgentConfig.orchestrators`) and are **additive** to this process-wide list.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AgentFleetConfig {
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntry>,
@@ -325,6 +363,10 @@ pub struct AgentFleetConfig {
     /// An overlay's `cache_rules` replaces this block whole.
     #[serde(default)]
     pub cache_rules: CacheRulesConfig,
+    /// A file of provider records, added to the shipped ones: a path from
+    /// the folder of this configuration.
+    #[serde(default)]
+    pub provider_records: Option<PathBuf>,
 }
 
 /// Load and merge config files from a config path (file or directory).
@@ -336,7 +378,8 @@ pub fn load_config(config_path: &Path) -> anyhow::Result<AgentFleetConfig> {
     if config_path.is_file() {
         tracing::info!(config = %config_path.display(), "Loading config from file");
         let contents = std::fs::read_to_string(config_path)?;
-        let config: AgentFleetConfig = serde_yaml::from_str(&contents)?;
+        let mut config: AgentFleetConfig = serde_yaml::from_str(&contents)?;
+        config.fill_from_records(config_path.parent().unwrap_or(Path::new("")))?;
         return Ok(config);
     }
 
@@ -397,10 +440,14 @@ pub fn load_config(config_path: &Path) -> anyhow::Result<AgentFleetConfig> {
         if let Some(cache_rules) = overlay.cache_rules {
             config.cache_rules = cache_rules;
         }
+        if overlay.provider_records.is_some() {
+            config.provider_records = overlay.provider_records;
+        }
     } else {
         tracing::debug!(path = %overlay_path.display(), "No overlay config found, using defaults only");
     }
 
+    config.fill_from_records(config_path)?;
     if simulate_requested(std::env::var(SIMULATE_PROVIDERS).ok().as_deref()) {
         simulate_providers(&mut config);
     }
@@ -645,6 +692,8 @@ pub fn load_agent_from_config_with_registry(
                 .join(", ")
         )
     })?;
+
+    provider.check_record(&agent.provider_id)?;
 
     // Expand ${VAR} references in api_key, then allow env var override.
     let mut provider_entry = provider.clone();
@@ -1374,7 +1423,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, provider) = load_agent_from_config(&config, "alpha").unwrap();
@@ -1422,7 +1471,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "MISSING").unwrap_err();
@@ -1443,7 +1492,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "ALPHA").unwrap_err();
@@ -1479,7 +1528,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (_, provider) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -1519,7 +1568,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         // Non-OpenAI provider should NOT get OPENAI_API_KEY fallback
@@ -1550,7 +1599,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -1784,7 +1833,7 @@ agents:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -1926,7 +1975,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, provider) = load_agent_from_config(&config, "Researcher").unwrap();
@@ -1985,7 +2034,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (a, _) = load_agent_from_config(&config, "FULL").unwrap();
@@ -2046,7 +2095,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, _) = load_agent_from_config(&config, "OVERRIDER").unwrap();
@@ -2070,7 +2119,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -2093,7 +2142,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -2116,7 +2165,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let err = load_agent_from_config(&config, "BAD").unwrap_err();
@@ -2158,7 +2207,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, _) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -2183,7 +2232,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, _) = load_agent_from_config(&config, "OLD_STYLE").unwrap();
@@ -2222,7 +2271,7 @@ base_url: "http://localhost"
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, _) = load_agent_from_config(&config, "BOTH").unwrap();
@@ -2397,7 +2446,7 @@ providers:
             response_sla_secs: None,
             telemetry: Default::default(),
             dashboard_port: None,
-            cache_rules: Default::default(),
+            ..Default::default()
         };
 
         let (agent, _) = load_agent_from_config(&config, "AGENT").unwrap();
@@ -2406,6 +2455,8 @@ providers:
         assert_eq!(agent.temperature, 0.3);
     }
 }
+
+mod records;
 
 #[cfg(test)]
 mod cache_rules_tests;
