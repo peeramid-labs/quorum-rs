@@ -28,6 +28,9 @@ MSRV: Rust 1.88.
 | [`Ed25519Signer`], [`Secp256k1Signer`] | Reference implementations. `Secp256k1Signer` adds EIP-712 typed-data signing. |
 | [`AuditVerifier`] | Verify signatures from unknown agents — algorithm-agnostic. |
 | [`VerifierRegistry`] | Maps algorithm strings (`"ed25519"`, `"secp256k1"`, …) to verifier implementations. Extensible for downstream algorithms. |
+| [`SigningScheme`] | Makes a signer from a seed. Ed25519 and secp256k1 are built in. |
+| [`SeedDerivation`] | Makes a seed from a secret, one way, for a stated purpose. HMAC-SHA256 is built in. |
+| [`SignerRegistry`] | Finds both by name and makes a signer from a secret. A name that is taken is refused. |
 | [`AuditEnvelope`] | Multi-signature **chained** envelope. Each signer attests the payload AND all previous signatures — strip-resistant. |
 | [`ChainHasher`] | Pluggable hash function for commitment chains. Defaults to SHA3-256. |
 
@@ -36,6 +39,9 @@ MSRV: Rust 1.88.
 [`Secp256k1Signer`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/signer/secp256k1/struct.Secp256k1Signer.html
 [`AuditVerifier`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/verifier/trait.AuditVerifier.html
 [`VerifierRegistry`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/verifier/struct.VerifierRegistry.html
+[`SigningScheme`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/scheme/trait.SigningScheme.html
+[`SeedDerivation`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/scheme/trait.SeedDerivation.html
+[`SignerRegistry`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/scheme/struct.SignerRegistry.html
 [`AuditEnvelope`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/envelope/struct.AuditEnvelope.html
 [`ChainHasher`]: https://docs.rs/quorum-crypto-core/latest/quorum_crypto_core/chain/trait.ChainHasher.html
 
@@ -80,6 +86,8 @@ detectable.
 
 Implement [`AuditSigner`] + [`AuditVerifier`], register the verifier with
 [`VerifierRegistry::register`], and the envelope flow handles the rest.
+To make its signers from a secret, implement [`SigningScheme`] and register it
+with `SignerRegistry::register_scheme`.
 Downstream crates extend this surface with post-quantum signing
 (e.g. ML-DSA-65), Poseidon hashing, and other primitives without touching
 the core trait shapes.

@@ -21,6 +21,9 @@ pub enum CryptoError {
     #[error("unknown algorithm: {0}")]
     UnknownAlgorithm(String),
 
+    #[error("already registered: {0}")]
+    AlreadyRegistered(String),
+
     #[error("chain error: {0}")]
     ChainError(String),
 

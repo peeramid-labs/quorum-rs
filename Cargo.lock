@@ -3760,6 +3760,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
+ "hmac",
  "k256",
  "nkeys",
  "rand 0.8.7",
@@ -3771,6 +3772,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "utoipa",
+ "zeroize",
 ]
 
 [[package]]
