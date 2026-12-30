@@ -19,8 +19,10 @@ Subject: `{prefix}.{job}.result.event.job_stop`
 | `round` | integer | The round the stop arrived in. |
 | `requested_at` | RFC 3339 string | When the orchestrator saw the stop. |
 
-The worker subscribes on `{prefix}.*.result.event.job_stop` and reads the
-job from the subject.
+The worker subscribes on `{prefix}.*.result.event.job_stop`. A message stops a
+job when `job_id` and the subject name the same one, and the worker ignores any
+other: the broker sends its receipts to whatever subject a request names. In
+the subject, every character of the id but letters, digits, `-` and `_` is `_`.
 
 ## Seat behaviour
 

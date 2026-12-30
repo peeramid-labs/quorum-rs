@@ -33,3 +33,26 @@ fn a_stopped_job_is_forgotten_after_the_retention() {
     stops.stop("j1");
     assert!(!stops.start("j1").token.is_cancelled());
 }
+
+#[test]
+fn a_message_stops_the_job_its_subject_and_its_text_both_name() {
+    let stopped = |job: &str, text: &str| {
+        let message = async_nats::Message {
+            subject: format!("nsed.{job}.result.event.job_stop").into(),
+            reply: None,
+            payload: text.to_string().into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: 0,
+        };
+        stopped_job(&message, "nsed")
+    };
+    assert_eq!(stopped("j1", r#"{"job_id":"j1"}"#).as_deref(), Some("j1"));
+    let more = r#"{"job_id":"room 1.b","round":2}"#;
+    assert_eq!(stopped("room_1_b", more).as_deref(), Some("room_1_b"));
+    let receipt = r#"{"stream":"jobs","seq":1}"#;
+    for text in [receipt, r#"{"job_id":"j2"}"#, "{}", ""] {
+        assert_eq!(stopped("j1", text), None, "{text}");
+    }
+}

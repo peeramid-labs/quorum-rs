@@ -240,9 +240,10 @@ impl OperatorWorker {
                     None => anyhow::bail!("the consumer closed"),
                 },
                 Some(stop) = stops.next() => {
-                    let job = session_id_from_subject(&stop.subject, prefix);
-                    info!(operator = self.key.id(), %job, "job stopped, dropping its tasks");
-                    self.base.stops.stop(&job);
+                    if let Some(job) = stop::stopped_job(&stop, prefix) {
+                        info!(operator = self.key.id(), %job, "job stopped, dropping its tasks");
+                        self.base.stops.stop(&job);
+                    }
                 }
                 Some(call) = calls.next() => {
                     let worker = self.agent(agent_of(&call.subject));

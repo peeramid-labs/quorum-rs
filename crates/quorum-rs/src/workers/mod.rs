@@ -1189,9 +1189,10 @@ impl NatsNsedWorker {
                         None => std::future::pending::<Option<async_nats::Message>>().await,
                     }
                 } => {
-                    let job = session_id_from_subject(&msg.subject, &self.config.subject_prefix);
-                    info!(agent_id = %self.agent_id, job = %job, "job stopped — dropping its tasks");
-                    self.stops.stop(&job);
+                    if let Some(job) = stop::stopped_job(&msg, &self.config.subject_prefix) {
+                        info!(agent_id = %self.agent_id, job = %job, "job stopped — dropping its tasks");
+                        self.stops.stop(&job);
+                    }
                 }
                 Some(msg) = async {
                     match &mut passthrough_messages {

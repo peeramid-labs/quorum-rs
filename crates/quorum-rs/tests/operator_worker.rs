@@ -366,10 +366,20 @@ async fn a_stop_reaches_every_agent_of_its_job_and_no_other_job() {
         give_task(&js, job, agent, 1).await;
         next(&mut working, WAIT).await;
     }
-    client
-        .publish("nsed.stopped.result.event.job_stop", "{}".into())
-        .await
-        .unwrap();
+    let stop = "nsed.stopped.result.event.job_stop";
+    // The broker's receipt for a message that is kept, and a stop of another job.
+    let kept = format!("{API}.jobs.any");
+    let asked = client.publish_with_reply(kept, stop, "{}".into());
+    asked.await.unwrap();
+    let another = r#"{"job_id":"other"}"#;
+    client.publish(stop, another.into()).await.unwrap();
+    let early = tokio::time::timeout(Duration::from_secs(1), results.next()).await;
+    assert!(
+        early.is_err(),
+        "stopped by a message that is no stop: {early:?}"
+    );
+    let named = r#"{"job_id":"stopped"}"#;
+    client.publish(stop, named.into()).await.unwrap();
 
     let mut confirmed = HashSet::new();
     for _ in 0..2 {

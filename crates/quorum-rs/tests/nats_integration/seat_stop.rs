@@ -246,10 +246,18 @@ async fn a_stop_drops_the_running_call_and_reports_what_the_seat_used() {
     publish_task(&js, &sp, &stopped, &agent, 1).await;
     wait_until(&model.hanging, Duration::from_secs(15)).await;
 
+    // The broker's receipt for a message that is kept is no stop.
+    let stop = format!("{sp}.{stopped}.result.event.job_stop");
+    let kept = format!("{ap}.jobs.any");
+    let asked = client.publish_with_reply(kept, stop.clone(), "{}".into());
+    asked.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!model.dropped.load(Ordering::SeqCst), "the call goes on");
+
     let asked = Instant::now();
     client
         .publish(
-            format!("{sp}.{stopped}.result.event.job_stop"),
+            stop,
             serde_json::to_vec(&serde_json::json!({
                 "job_id": stopped,
                 "round": 1,

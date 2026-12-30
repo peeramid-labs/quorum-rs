@@ -10,6 +10,19 @@ use tokio_util::sync::CancellationToken;
 /// The `reason` of the `.failed` marker a seat publishes for a stopped task.
 pub(crate) const STOPPED_REASON: &str = "stopped";
 
+/// The job a `job_stop` message stops: the one its subject and its text name
+/// alike. The broker sends its receipts to any subject an asker names, so the
+/// subject alone is no stop. The subject holds the id as a subject's token.
+pub(crate) fn stopped_job(message: &async_nats::Message, prefix: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Stop {
+        job_id: String,
+    }
+    let job = super::session_id_from_subject(&message.subject, prefix);
+    let stop: Stop = serde_json::from_slice(&message.payload).ok()?;
+    (super::sanitize_subject_component(&stop.job_id) == job).then_some(job)
+}
+
 #[derive(Debug, Default)]
 struct JobEntry {
     token: CancellationToken,
