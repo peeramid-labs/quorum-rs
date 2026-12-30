@@ -90,7 +90,7 @@ async fn a_key_with_a_thousand_models_starts_in_seconds_and_holds_little() {
         start: &|method, url| http.request(method, url).ok(),
     };
     let offers = check.check().await.unwrap();
-    let mut worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
+    let worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
         .await
         .unwrap();
     let before = HELD.load(Ordering::Relaxed);
@@ -108,7 +108,7 @@ async fn a_key_with_a_thousand_models_starts_in_seconds_and_holds_little() {
     };
     let keyed = KeyAgents::new(&operator(), provider, template).unwrap();
     let agents = keyed.list(&offers, &[]).agents;
-    let left_out = worker.add_each(
+    let left_out = worker.set_each(
         agents,
         |config, model| {
             let prompts = DefaultPromptSet::new();

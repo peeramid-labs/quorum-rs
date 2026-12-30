@@ -9,8 +9,11 @@ use crate::operator_list::{
 };
 use crate::providers::key_agents::KeyAgent;
 use async_nats::Subscriber;
+use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 pub const OPERATOR_TASKS_AT_ONCE: usize = 1000;
 
 const BEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+type Agents = BTreeMap<String, Arc<NatsNsedWorker>>;
 
 /// Serves every agent of one operator over one connection and one consumer.
 ///
@@ -38,7 +43,9 @@ pub struct OperatorWorker {
     /// share, and answers for an agent that is not there.
     base: NatsNsedWorker,
     /// By the agent's part of the id.
-    agents: BTreeMap<String, NatsNsedWorker>,
+    agents: RwLock<Agents>,
+    /// Told when `agents` changed.
+    changed: Notify,
     /// When each agent last got a task of each job.
     joined: Mutex<HashMap<(String, String), Instant>>,
 }
@@ -66,7 +73,8 @@ impl OperatorWorker {
         Ok(Self {
             key,
             base,
-            agents: BTreeMap::new(),
+            agents: RwLock::default(),
+            changed: Notify::new(),
             joined: Mutex::default(),
         })
     }
@@ -83,6 +91,21 @@ impl OperatorWorker {
         config: AgentConfig,
         with: impl FnOnce(NatsNsedWorker) -> NatsNsedWorker,
     ) -> Result<()> {
+        let (name, worker) = self.worker(agent, config, with)?;
+        let agents = self.agents.get_mut().unwrap_or_else(|e| e.into_inner());
+        if agents.contains_key(&name) {
+            anyhow::bail!("'{}' is added twice", worker.agent_id);
+        }
+        agents.insert(name, Arc::new(worker));
+        Ok(())
+    }
+
+    fn worker(
+        &self,
+        agent: Arc<dyn NsedAgent>,
+        config: AgentConfig,
+        with: impl FnOnce(NatsNsedWorker) -> NatsNsedWorker,
+    ) -> Result<(String, NatsNsedWorker)> {
         let base = &self.base;
         let connection = (
             base.nats.clone(),
@@ -105,36 +128,73 @@ impl OperatorWorker {
             );
         }
         worker.stops = base.stops.clone();
-        let name = worker.participant.agent().to_string();
-        if self.agents.contains_key(&name) {
-            anyhow::bail!("'{}' is added twice", worker.agent_id);
-        }
-        self.agents.insert(name, worker);
-        Ok(())
+        Ok((worker.participant.agent().to_string(), worker))
     }
 
-    /// Adds each of `agents`, made by `make` from its configuration and its
-    /// model, with its chat. One that cannot be made or added is left out: it
-    /// comes back by its name with the reason.
-    pub fn add_each<A: NsedAgent + ChatCapable + 'static>(
-        &mut self,
+    /// Makes `agents` the operator's agents, before [`run`](Self::run) or while
+    /// it runs, each made by `make` from its configuration and its model, with
+    /// its chat. One that cannot be made is left out: it comes back by its name
+    /// with the reason.
+    ///
+    /// An agent that was there with the same configuration stays as it is. One
+    /// that is there no longer finishes the tasks it has, which its owner pays
+    /// for, and a task that still comes for it fails at once. A new list goes
+    /// out when anything changed; the consumer stays.
+    pub fn set_each<A: NsedAgent + ChatCapable + 'static>(
+        &self,
         agents: Vec<KeyAgent>,
         make: impl Fn(AgentConfig, Box<dyn AiModel>) -> Result<A>,
         with: impl Fn(NatsNsedWorker) -> NatsNsedWorker,
     ) -> Vec<(String, anyhow::Error)> {
+        let before = self.agents();
+        let mut now = Agents::new();
+        let mut kept = 0;
         let mut left_out = Vec::new();
+        let same = |a: &AgentConfig, b: &AgentConfig| {
+            serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+        };
         for KeyAgent { config, model } in agents {
-            let name = config.name.clone();
-            let added = make(config.clone(), model).and_then(|agent| {
+            let id = config.name.clone();
+            let name = id.rsplit('.').next().unwrap_or_default();
+            let old = before.get(name);
+            if let Some(old) = old.filter(|old| same(&old.agent_config, &config)) {
+                now.insert(name.to_string(), old.clone());
+                kept += 1;
+                continue;
+            }
+            let old = old.filter(|old| old.agent_config.model_name == config.model_name);
+            let made = make(config.clone(), model).and_then(|agent| {
                 let agent = Arc::new(agent);
                 let chat = agent.clone();
-                self.add(agent, config, |worker| with(worker.with_chat(chat)))
+                self.worker(agent, config, |worker| with(worker.with_chat(chat)))
             });
-            if let Err(e) = added {
-                left_out.push((name, e));
+            match made {
+                Ok((name, mut worker)) => {
+                    if let Some(old) = old {
+                        worker.goes_on_from(old);
+                    }
+                    now.insert(name, Arc::new(worker));
+                }
+                Err(e) => left_out.push((id, e)),
             }
         }
+        if (kept, kept) != (before.len(), now.len()) {
+            *self.agents.write().unwrap_or_else(|e| e.into_inner()) = now;
+            self.changed.notify_one();
+        }
         left_out
+    }
+
+    fn agents(&self) -> Agents {
+        self.agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn find(&self, name: &str) -> Option<Arc<NatsNsedWorker>> {
+        let agents = self.agents.read().unwrap_or_else(|e| e.into_inner());
+        agents.get(name).cloned()
     }
 
     /// Waits for the operator's lease, then announces and serves the agents
@@ -190,28 +250,48 @@ impl OperatorWorker {
         }
     }
 
-    async fn announce(&self) -> Result<()> {
+    /// The list of the agents as they are now, newer than revision `last`.
+    async fn list(&self, last: u64) -> Result<OperatorList, ListError> {
         let mut agents = Vec::new();
-        for (name, worker) in &self.agents {
+        for (name, worker) in self.agents() {
             agents.push(AgentHeartbeat {
-                agent_id: name.clone(),
+                agent_id: name,
                 ..worker.heartbeat().await
             });
         }
-        let list = OperatorList::new(&self.key, next_revision(0), agents)?;
+        OperatorList::new(&self.key, next_revision(last), agents)
+    }
+
+    async fn announce(&self) -> Result<()> {
+        // The first list holds what changed before it.
+        let _ = self.changed.notified().now_or_never();
+        let mut list = self.list(0).await?;
+        let mut newer = None;
         let (nats, api_prefix) = (&self.base.nats, &self.base.config.api_prefix);
         // A broker the client connects to anew may have lost the list.
         let mut kept_on_connect = 0;
         let mut interval = tokio::time::interval(BEAT_INTERVAL);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = self.changed.notified() => newer = Some(self.list(list.revision).await?),
+            }
             let connect = nats.statistics().connects.load(Ordering::Relaxed);
-            if kept_on_connect != connect {
-                match send_list(&self.base.js, api_prefix, &list).await {
-                    Ok(()) => kept_on_connect = connect,
+            if kept_on_connect != connect || newer.is_some() {
+                let sent = newer.as_ref().unwrap_or(&list);
+                match send_list(&self.base.js, api_prefix, sent).await {
+                    Ok(()) => {
+                        kept_on_connect = connect;
+                        list = newer.take().unwrap_or(list);
+                    }
                     Err(e @ ListError::Nats(_)) => {
                         warn!(operator = self.key.id(), "list not kept yet: {e}");
                         continue;
+                    }
+                    // The operator goes on with the list it has.
+                    Err(e) if newer.is_some() && kept_on_connect == connect => {
+                        error!(operator = self.key.id(), "a newer list cannot be sent: {e}");
+                        newer = None;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -219,7 +299,7 @@ impl OperatorWorker {
             let beat = OperatorBeat {
                 operator: list.operator.clone(),
                 revision: list.revision,
-                down: self.down(),
+                down: self.down(&list),
             };
             if let Err(e) = send_beat(nats, api_prefix, &beat).await {
                 warn!(operator = self.key.id(), "beat not sent: {e}");
@@ -227,14 +307,19 @@ impl OperatorWorker {
         }
     }
 
-    fn down(&self) -> Vec<String> {
+    /// The agents of `list` that are down or no longer there.
+    fn down(&self, list: &OperatorList) -> Vec<String> {
         let now = chrono::Utc::now().timestamp_millis() as u64;
-        let is_down = |worker: &NatsNsedWorker| {
+        let agents = self.agents();
+        let is_down = |worker: &Arc<NatsNsedWorker>| {
             let until = worker.model_down_until_ms.load(Ordering::Relaxed);
             worker.is_paused() || model_down_active(until, now)
         };
-        let down = self.agents.iter().filter(|(_, worker)| is_down(worker));
-        down.map(|(name, _)| name.clone()).collect()
+        let names = list.agents.iter().map(|agent| &agent.agent_id);
+        names
+            .filter(|name| agents.get(*name).is_none_or(is_down))
+            .cloned()
+            .collect()
     }
 
     async fn serve(&self, mut stops: Subscriber, mut calls: Subscriber, running: &mut JoinSet<()>) {
@@ -284,7 +369,7 @@ impl OperatorWorker {
         let name = agent_of(&task.subject);
         let worker = self.agent(name);
         let job = session_id_from_subject(&task.subject, &self.base.config.subject_prefix);
-        let joins = self.agents.contains_key(name) && self.is_first_task(&job, name);
+        let joins = self.find(name).is_some() && self.is_first_task(&job, name);
         running.spawn(async move {
             if joins && !worker.stops.start(&job).token.is_cancelled() {
                 let manifest = JobManifest {
@@ -316,8 +401,8 @@ impl OperatorWorker {
     /// The worker of the agent called `name`, or one that fails what it is
     /// given and says why.
     fn agent(&self, name: &str) -> NatsNsedWorker {
-        let why = match self.agents.get(name) {
-            Some(worker) if !worker.is_paused() => return worker.clone(),
+        let why = match self.find(name) {
+            Some(worker) if !worker.is_paused() => return NatsNsedWorker::clone(&worker),
             Some(_) => format!("agent '{name}' is paused"),
             None => format!("operator {} lists no agent '{name}'", self.key.id()),
         };

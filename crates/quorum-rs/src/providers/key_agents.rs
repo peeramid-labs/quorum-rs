@@ -4,7 +4,7 @@
 //!
 //! [`KeyAgents::list`] gives each agent's configuration and model, from which
 //! the caller makes the agent, and
-//! [`OperatorWorker::add_each`](crate::workers::OperatorWorker::add_each)
+//! [`OperatorWorker::set_each`](crate::workers::OperatorWorker::set_each)
 //! serves them. What it is given of a customer's key, its models' names and
 //! the settings of added agents among it, is taken as the customer's own
 //! input: an agent with a value out of bounds is left out, and the others are

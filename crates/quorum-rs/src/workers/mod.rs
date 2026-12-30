@@ -455,6 +455,8 @@ pub struct NatsNsedWorker {
     /// quiesced (progressively longer benches, capped) instead of re-entering
     /// scheduling every fixed cooldown. Reset to `0` on any successful task.
     model_down_strikes: Arc<AtomicU64>,
+    /// See [`FAILED_CALLS_UNTIL_DOWN`]; a task that succeeds sets it back.
+    failed_calls: Arc<AtomicU64>,
     /// Strategy that decides whether a task-failure error means the remote model
     /// is gone (→ bench). Defaults to [`HeuristicModelDownDetector`]; override
     /// via [`NatsNsedWorker::with_model_down_detector`].
@@ -640,6 +642,7 @@ impl NatsNsedWorker {
             model_down_until_ms: Arc::new(AtomicU64::new(0)),
             simulated: false,
             model_down_strikes: Arc::new(AtomicU64::new(0)),
+            failed_calls: Arc::new(AtomicU64::new(0)),
             model_down_detector: Arc::new(HeuristicModelDownDetector),
             model_availability: None,
             last_availability_probe_ms: Arc::new(AtomicU64::new(0)),
@@ -2355,6 +2358,10 @@ impl NatsNsedWorker {
                 // model-down strike count so a recovered model waits only the
                 // base cooldown on any future failure, not an escalated bench.
                 self.model_down_strikes.store(0, Ordering::Relaxed);
+                self.failed_calls.store(0, Ordering::Relaxed);
+                if self.participant.operator().is_some() {
+                    self.model_down_until_ms.store(0, Ordering::Relaxed);
+                }
 
                 // queue_wait_ms / llm_attempts / tool_call_count /
                 // pending_publish_depth: see docs/agent-sdk/reference/telemetry.md
@@ -2424,7 +2431,9 @@ impl NatsNsedWorker {
                 // 404 from a removed model / dead endpoint): the next heartbeat
                 // reports model_down so the scheduler stops assigning it doomed
                 // tasks until the cooldown expires and it self-heals.
-                if self.model_down_detector.is_model_down(&err_str) {
+                if self.model_down_detector.is_model_down(&err_str)
+                    || self.has_failed_too_often(llm_err)
+                {
                     let strikes = self.model_down_strikes.fetch_add(1, Ordering::Relaxed) + 1;
                     let cooldown = escalated_cooldown_ms(strikes);
                     let until = chrono::Utc::now().timestamp_millis() as u64 + cooldown;
@@ -2652,6 +2661,25 @@ impl NatsNsedWorker {
     }
 
     /// What the agent announces of itself now.
+    /// Counts a failed call of an operator's agent. What is wrong with the key
+    /// or its limit is wrong for every model and says nothing of this one.
+    fn has_failed_too_often(&self, error: Option<&crate::llms::LlmError>) -> bool {
+        use crate::llms::LlmError::{NoRoom, PaymentRequired, RateLimit};
+        let of_the_model = match error {
+            None | Some(NoRoom | PaymentRequired { .. } | RateLimit { .. }) => false,
+            Some(_) => self.participant.operator().is_some(),
+        };
+        of_the_model
+            && self.failed_calls.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_CALLS_UNTIL_DOWN
+    }
+
+    /// Takes over what `old` learned of the model it runs on.
+    fn goes_on_from(&mut self, old: &Self) {
+        self.model_down_until_ms = old.model_down_until_ms.clone();
+        self.model_down_strikes = old.model_down_strikes.clone();
+        self.failed_calls = old.failed_calls.clone();
+    }
+
     async fn heartbeat(&self) -> AgentHeartbeat {
         let active_job = {
             let jobs = self.active_jobs.lock().unwrap();
@@ -3083,6 +3111,7 @@ impl Clone for NatsNsedWorker {
             model_down_until_ms: self.model_down_until_ms.clone(),
             simulated: self.simulated,
             model_down_strikes: self.model_down_strikes.clone(),
+            failed_calls: self.failed_calls.clone(),
             model_down_detector: self.model_down_detector.clone(),
             model_availability: self.model_availability.clone(),
             last_availability_probe_ms: self.last_availability_probe_ms.clone(),
@@ -3552,6 +3581,10 @@ fn is_transient_error(err: &anyhow::Error) -> bool {
 /// Long enough to skip a flapping/removed model across a job, short enough that
 /// a recovered model rejoins on its own without operator intervention.
 const MODEL_DOWN_COOLDOWN_MS: u64 = 300_000; // 5 minutes
+
+/// For an operator's agents, whose provider may answer a model it no longer
+/// has with any status, for ever.
+const FAILED_CALLS_UNTIL_DOWN: u64 = 3;
 
 /// Bench duration (ms) for the Nth consecutive model-down strike: the base
 /// cooldown doubled per strike, capped at 30 minutes. A single transient 404

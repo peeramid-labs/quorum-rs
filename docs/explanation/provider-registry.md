@@ -186,9 +186,11 @@ Of such a provider's answer an agent gets what the client rebuilt: the text, the
 
 ## An operator's agents
 
-`KeyAgents` makes the agents of one key: one for each chat model its provider lists, and the ones its owner added, each with settings of its own. All of them answer on one client. `list` gives each agent's configuration and model, and `OperatorWorker::add_each` makes and serves them. A value out of bounds leaves out the agent it belongs to and no other.
+`KeyAgents` makes the agents of one key: one for each chat model its provider lists, and the ones its owner added, each with settings of its own. All of them answer on one client. `list` gives each agent's configuration and model, and `OperatorWorker::set_each` makes and serves them, also in place of the ones it serves already. A value out of bounds leaves out the agent it belongs to and no other.
 
 `KeyOf` says whose the key is. A customer pays the provider and may have named its address, so the agents of a customer's key report their tokens and no cost, neither one the provider states nor a price of its list. The agents of the deployment's own key report both.
+
+An agent is down, and said to be in the operator's beat, after its provider says there is no such model or three of its tasks in a row fail on their call. It is up again after five minutes, up to thirty when that goes on, or once a task succeeds.
 
 ## How much of an answer is taken
 

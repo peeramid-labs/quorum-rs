@@ -153,7 +153,7 @@ async fn each_agent_of_a_key_answers_a_job_on_its_own_model_beside_one_that_fail
         .collect();
     assert_eq!(served.len(), models.len());
 
-    let mut worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
+    let worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
         .await
         .unwrap();
     let make = |config, model| {
@@ -166,7 +166,7 @@ async fn each_agent_of_a_key_answers_a_job_on_its_own_model_beside_one_that_fail
             vec![],
         ))
     };
-    let left_out = worker.add_each(listed.agents, make, |worker| worker);
+    let left_out = worker.set_each(listed.agents, make, |worker| worker);
     assert!(left_out.is_empty(), "{left_out:?}");
 
     let client = broker.client().await;
@@ -387,7 +387,7 @@ async fn an_agent_that_cannot_be_made_is_left_out_by_name() {
         return;
     };
     let listed = agents(1, KeyOf::Customer).list(&["a", "b"].map(offer), &[]);
-    let mut worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
+    let worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
         .await
         .unwrap();
     let make = |config: AgentConfig, model| {
@@ -401,11 +401,11 @@ async fn an_agent_that_cannot_be_made_is_left_out_by_name() {
             vec![],
         ))
     };
-    let left_out = worker.add_each(listed.agents.clone(), make, |worker| worker);
+    let left_out = worker.set_each(listed.agents.clone(), make, |worker| worker);
     assert_eq!(left_out.len(), 1);
     assert_eq!(left_out[0].0, listed.agents[0].config.name);
-    let again = worker.add_each(listed.agents[1..].to_vec(), make, |worker| worker);
-    assert!(again[0].1.to_string().contains("added twice"));
+    let again = worker.set_each(listed.agents[1..].to_vec(), make, |worker| worker);
+    assert!(again.is_empty(), "the one that was made is there already");
 }
 
 #[tokio::test]
