@@ -63,6 +63,8 @@ pub struct ModelList {
     pub input_price: Vec<String>,
     /// USD per completion token.
     pub output_price: Vec<String>,
+    /// What a model takes in: modalities or `<in>-><out>`.
+    pub inputs: Vec<String>,
     /// What a model answers with: modalities, `<in>-><out>` or its kind.
     pub outputs: Vec<String>,
 }
@@ -79,6 +81,9 @@ impl Default for ModelList {
             ),
             input_price: fields("/pricing/prompt /input_price"),
             output_price: fields("/pricing/completion /output_price"),
+            inputs: fields(
+                "/architecture/input_modalities /input_modalities /architecture/modality",
+            ),
             outputs: fields(
                 "/architecture/output_modalities /output_modalities /architecture/modality \
                  /type /mode",

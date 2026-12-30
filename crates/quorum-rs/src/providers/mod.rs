@@ -94,6 +94,19 @@ pub struct ModelOffer {
     pub region: Option<String>,
     /// Whether the provider serves the model now.
     pub availability: Availability,
+    /// What the model takes in and gives out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<Modalities>,
+}
+
+/// What a model takes in and gives out, in the provider's words: `text`,
+/// `image`, or a kind such as `embedding` where it states no more. A side
+/// it does not state is empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Modalities {
+    pub input: Vec<String>,
+    pub output: Vec<String>,
 }
 
 impl ModelOffer {
@@ -107,6 +120,7 @@ impl ModelOffer {
             input_price_per_mtok: entry.input_price_per_mtok,
             output_price_per_mtok: entry.output_price_per_mtok,
             retires_on: entry.retires_on,
+            modalities: entry.modalities,
             availability: Availability::Available,
             ..Default::default()
         };

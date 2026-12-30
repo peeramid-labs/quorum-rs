@@ -22,6 +22,7 @@ use std::sync::RwLock;
 
 use serde_json::Value;
 
+use super::Modalities;
 use super::key_check::{Bounds, KeyCheck, KeyFault};
 use super::records::{ModelList, ProviderRecord, stated};
 
@@ -79,6 +80,7 @@ pub(crate) struct CatalogEntry {
     pub(crate) output_price_per_mtok: Option<f64>,
     /// The date from which the provider says the model may be removed.
     pub(crate) retires_on: Option<chrono::NaiveDate>,
+    pub(crate) modalities: Option<Modalities>,
 }
 
 impl ModelAvailability {
@@ -238,10 +240,33 @@ pub(crate) fn parse_catalog_ids(
                     input_price_per_mtok: stated(model, &list.input_price, price_per_mtok),
                     output_price_per_mtok: stated(model, &list.output_price, price_per_mtok),
                     retires_on,
+                    modalities: modalities(model, list),
                 },
             ))
         })
         .collect())
+}
+
+fn modalities(model: &Value, list: &ModelList) -> Option<Modalities> {
+    let words = |stated: &str| stated.split('+').map(String::from).collect();
+    let side = |value: &Value, gives: bool| match value {
+        Value::Array(all) => Some(
+            all.iter()
+                .filter_map(|m| m.as_str().map(String::from))
+                .collect(),
+        ),
+        Value::String(text) => match text.split_once("->") {
+            Some((takes, given)) => Some(words(if gives { given } else { takes })),
+            // A `type` of `model` says nothing of the model.
+            None => (gives && text != "model").then(|| vec![text.clone()]),
+        },
+        _ => None,
+    };
+    let found = Modalities {
+        input: stated(model, &list.inputs, |v| side(v, false)).unwrap_or_default(),
+        output: stated(model, &list.outputs, |v| side(v, true)).unwrap_or_default(),
+    };
+    (found != Modalities::default()).then_some(found)
 }
 
 /// A per-token USD price, as a JSON number or numeric string, in USD per

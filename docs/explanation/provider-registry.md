@@ -116,7 +116,7 @@ A wait for the provider is not work the agent does, so the phase's work budget d
 
 ## Listing models
 
-A CLI tool such as opencode fronts many models, the same as an HTTP gateway such as OpenRouter, so listing belongs to the same integration that builds the agent. `models()` returns one `ModelOffer` per model: the name sent in requests, and the context window, prices, region and `Availability` the integration knows. A fact it does not know stays `None`.
+A CLI tool such as opencode fronts many models, the same as an HTTP gateway such as OpenRouter, so listing belongs to the same integration that builds the agent. `models()` returns one `ModelOffer` per model: the name sent in requests, and the context window, prices, region, modalities and `Availability` the integration knows. A fact it does not know stays `None`.
 
 | `type` | What `models()` lists |
 |---|---|
