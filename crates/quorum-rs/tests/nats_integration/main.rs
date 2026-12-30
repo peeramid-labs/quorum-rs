@@ -10,6 +10,7 @@ mod object_store;
 #[path = "../support/refusing_claude.rs"]
 mod refusing_claude;
 mod registration;
+mod relay_seats;
 mod scratchpad_store;
 mod seat_refusal;
 mod seat_stop;

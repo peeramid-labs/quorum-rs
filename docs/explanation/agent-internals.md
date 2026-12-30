@@ -145,7 +145,8 @@ sequenceDiagram
 - An exec seat runs once and answers once, so it has no session to correct its writes in: it hands them in as the proposal's `writes`, they are checked once, and a failure fails the task with the class `write_contract`.
 - A job may require a tool call (`tool_required` on the context, `"any"` or `{"tool": "<name>"}`; absent by default, so a proposal may carry no tool call). The proposal is then handed in only after one of the seat's calls to a declared read was answered, or with a write that passes its check; a named tool must be the one called. Otherwise the seat is sent back with `ToolCallMissing`, which says what to call.
 - A tool declared without an effect is dispatched as a read.
-- The orchestrator's relay answers a read whose tool and arguments equal a call of the same job the caller already answered with that answer, without asking the caller again. `ToolCallRelayConfig::reuse_read_answers` turns this off, and `ToolCallRelay::answers_reused` counts the answers reused.
+- The orchestrator's relay takes a call only from an agent that sits in the job, which guards the tools of the job's caller and the answers given so far. It asks its owner through `JobSeats`, once for every call. Any other call is refused in the same words, whether or not the job exists, and a call is refused too when the question fails or has no answer within three seconds.
+- The relay answers a read whose tool and arguments equal a call of the same job the caller already answered with that answer, without asking the caller again. `ToolCallRelayConfig::reuse_read_answers` turns this off, and `ToolCallRelay::answers_reused` counts the answers reused.
 
 ### What a seat sends on each request
 

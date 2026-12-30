@@ -156,6 +156,16 @@ pub fn toolcalls_bucket_name(subject_prefix: &str, session_id: &str) -> String {
 const RELAY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_ANSWER_GRACE: Duration = Duration::from_secs(15);
 
+/// How long the relay waits to learn who sits in a job: less than
+/// [`RELAY_ACK_TIMEOUT`], so the agent still hears the refusal.
+const SEATS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The one refusal for a job that does not exist, offers no tools, or has no
+/// seat for the agent.
+const NO_TOOLS: &str = "this job offers no user tools to this agent";
+const SEATS_UNREAD: &str = "the relay could not read who sits in this job; \
+    make the call again, or go on without it";
+
 /// Subject an agent asks the orchestrator's relay on for a user tool call:
 /// `{prefix}.{job}.toolcall.{agent}`. The agent's id is the end of it, one
 /// token or the two of an operator's agent, so a credential can be confined to
@@ -224,13 +234,26 @@ impl Default for ToolCallRelayConfig {
     }
 }
 
+/// Who sits in a job. The owner of a [`ToolCallRelay`] answers it, and the
+/// relay asks it once for every call.
+#[async_trait]
+pub trait JobSeats: Send + Sync {
+    /// Whether `agent` sits in `job`; `false` for a job that is over or never
+    /// was. `agent` is the whole id, `{operator}.{agent}` for an operator's
+    /// agent, and `job` is the id as a subject spells it
+    /// ([`sanitize_subject_component`](crate::nats_utils::sanitize_subject_component)).
+    async fn seated(&self, job: &str, agent: &str) -> Result<bool>;
+}
+
 /// The orchestrator's side of the relay: takes agents' user tool calls on
 /// `{prefix}.*.toolcall.*` and, from operators' agents,
 /// `{prefix}.*.toolcall.*.*`, records each in its job's bucket under the agent
 /// the subject names, waits for the answer and sends it to the agent's inbox.
 ///
-/// Only jobs that offered user tools have a bucket, and the relay never makes
-/// one, so a call naming any other job is refused.
+/// An agent's credential lets it call in the name of any job, so the relay
+/// takes a call only from an agent that sits in the job ([`JobSeats`]). Only
+/// jobs that offered user tools have a bucket, and the relay never makes one.
+/// Every other call is refused in the same words, whether or not the job exists.
 ///
 /// Every call it takes is a read: a seat records a write in its proposal and
 /// never sends it here.
@@ -239,6 +262,7 @@ pub struct ToolCallRelay {
     client: async_nats::Client,
     js: async_nats::jetstream::Context,
     subject_prefix: String,
+    seats: Arc<dyn JobSeats>,
     max_pending_per_agent: usize,
     /// The longest any one call is waited for, whatever the agent asks.
     max_wait: Duration,
@@ -249,16 +273,19 @@ pub struct ToolCallRelay {
 
 impl ToolCallRelay {
     /// A relay taking calls on `{subject_prefix}.*.toolcall.*` and
-    /// `{subject_prefix}.*.toolcall.*.*`.
+    /// `{subject_prefix}.*.toolcall.*.*` from the agents that `seats` finds in
+    /// their job.
     pub fn new(
         client: async_nats::Client,
         js: async_nats::jetstream::Context,
         subject_prefix: impl Into<String>,
+        seats: Arc<dyn JobSeats>,
     ) -> Self {
         Self {
             client,
             js,
             subject_prefix: subject_prefix.into(),
+            seats,
             max_pending_per_agent: 3,
             max_wait: Duration::from_secs(30 * 60),
             config: ToolCallRelayConfig::default(),
@@ -347,6 +374,14 @@ impl ToolCallRelay {
         let Some((job, agent)) = self.parse_subject(&msg.subject) else {
             return refuse("malformed tool call subject");
         };
+        match tokio::time::timeout(SEATS_TIMEOUT, self.seats.seated(&job, &agent)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return refuse(NO_TOOLS),
+            unread => {
+                warn!(job = %job, agent = %agent, ?unread, "Refused a tool call: who sits in the job could not be read.");
+                return refuse(SEATS_UNREAD);
+            }
+        }
         let Ok(call) = serde_json::from_slice::<RelayedToolCall>(&msg.payload) else {
             return refuse("malformed tool call");
         };
@@ -358,7 +393,7 @@ impl ToolCallRelay {
             .get_key_value(toolcalls_bucket_name(&self.subject_prefix, &job))
             .await
         else {
-            return refuse("this job offers no user tools");
+            return refuse(NO_TOOLS);
         };
         if self.config.reuse_read_answers
             && let Some((call_id, result)) =
@@ -1127,6 +1162,15 @@ mod tests {
         }
     }
 
+    struct Seated;
+
+    #[async_trait]
+    impl JobSeats for Seated {
+        async fn seated(&self, _job: &str, _agent: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
     /// A JetStream context over a live server, or `None` so the test skips.
     async fn js() -> Option<(async_nats::Client, async_nats::jetstream::Context)> {
         let url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string());
@@ -1272,7 +1316,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let relay = ToolCallRelay::new(client.clone(), js.clone(), prefix.clone())
+        let seats = Arc::new(Seated);
+        let relay = ToolCallRelay::new(client.clone(), js.clone(), prefix.clone(), seats)
             .serve()
             .await
             .unwrap();

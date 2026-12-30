@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::StreamExt;
 use quorum_rs::user_tools::{
-    DEFAULT_REUSE_READ_ANSWERS, DeliberationPhase, PendingToolCall, ToolCallRelay,
+    DEFAULT_REUSE_READ_ANSWERS, DeliberationPhase, JobSeats, PendingToolCall, ToolCallRelay,
     ToolCallRelayConfig, ToolCallStatus, UserToolHandler, toolcalls_bucket_name,
 };
 use uuid::Uuid;
@@ -46,6 +46,15 @@ fn caller(js: async_nats::jetstream::Context, bucket: String, asked: Arc<AtomicU
     });
 }
 
+struct Seated;
+
+#[async_trait::async_trait]
+impl JobSeats for Seated {
+    async fn seated(&self, _job: &str, _agent: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+
 struct Job {
     client: async_nats::Client,
     js: async_nats::jetstream::Context,
@@ -69,7 +78,8 @@ impl Job {
         .await
         .unwrap();
         let relay =
-            ToolCallRelay::new(client.clone(), js.clone(), prefix.clone()).with_config(config);
+            ToolCallRelay::new(client.clone(), js.clone(), prefix.clone(), Arc::new(Seated))
+                .with_config(config);
         let serving = relay.clone().serve().await.unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
         caller(js.clone(), bucket.clone(), asked.clone());

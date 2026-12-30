@@ -23,7 +23,7 @@ The system is built around a "Hub-and-Spoke" model where **NATS JetStream** acts
 | `nsed.{job_id}.task.{agent}.{action}` | **Command** | A specific task for an agent (e.g., "propose", "evaluate"). | Orchestrator | NSED Worker |
 | `nsed.{job_id}.result.{round}.{agent}.{action}` | **Data** | The output from an agent (e.g., the proposal JSON). 6 segments. | NSED Worker | Orchestrator |
 | `nsed.{job_id}.result.event.{type}` | **Data** | Lifecycle events for history replay and real-time SSE streaming. | Orchestrator | SSE Handler / History API |
-| `nsed.{job_id}.toolcall.{agent}` | **Request** | An agent asks for a tool that the caller of the job answers. | NSED Worker | Tool-call relay |
+| `nsed.{job_id}.toolcall.{agent}` | **Request** | An agent asks for a tool that the caller of the job answers. The relay takes the call only from an agent that sits in the job. | NSED Worker | Tool-call relay |
 | `nsed.agent.{agent}.passthrough` | **Request** | A direct call to one agent, without a deliberation. | Orchestrator | NSED Worker |
 | `agent.events.{agent}` | **Data** | An agent's own log of events, read back through its consumer (`events_…`). | NSED Worker | The same agent |
 | `telemetry.orch.{event_type}` | **Telemetry** | Orchestrator-side metrics-only events. Independent stream from the result/event tree above. | Orchestrator | Forwarder |

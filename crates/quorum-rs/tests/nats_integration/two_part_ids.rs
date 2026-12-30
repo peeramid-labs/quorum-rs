@@ -18,7 +18,7 @@ use quorum_rs::telemetry::{
     connect_endpoints,
 };
 use quorum_rs::user_tools::{
-    RelayReply, RelayedToolCall, ToolCallRelay, UserToolHandler, toolcall_relay_subject,
+    JobSeats, RelayReply, RelayedToolCall, ToolCallRelay, UserToolHandler, toolcall_relay_subject,
 };
 use quorum_rs::workers::{
     NatsNsedWorker, PassthroughMessage, PassthroughRequest, PassthroughResponse,
@@ -75,6 +75,15 @@ fn a_one_part_id_keeps_its_names_and_a_two_part_id_gets_its_own() {
     }
 }
 
+struct Seated;
+
+#[async_trait::async_trait]
+impl JobSeats for Seated {
+    async fn seated(&self, _job: &str, _agent: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+
 /// The job `job-1` with user tools, and a relay that lets an agent wait for
 /// one answer at a time.
 async fn job(admin: &async_nats::Client) -> jetstream::kv::Store {
@@ -87,7 +96,7 @@ async fn job(admin: &async_nats::Client) -> jetstream::kv::Store {
         })
         .await
         .unwrap();
-    ToolCallRelay::new(admin.clone(), js, "nsed")
+    ToolCallRelay::new(admin.clone(), js, "nsed", std::sync::Arc::new(Seated))
         .with_max_pending_per_agent(1)
         .serve()
         .await
