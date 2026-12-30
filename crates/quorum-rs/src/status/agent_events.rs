@@ -15,6 +15,8 @@
 //! and turns the raw events into operator views via the pure functions
 //! [`collect_errors`], [`reconcile_tasks`], and [`reconcile_tool_calls`].
 
+use crate::nats_utils::nats_kv_key_encode;
+use crate::participant_id::has_two_parts;
 use async_nats::jetstream::{self, consumer::DeliverPolicy, consumer::pull, stream};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -167,7 +169,14 @@ impl AgentEventStore {
 }
 
 /// The name of `agent`'s reading consumer, so a credential can allow it alone.
+///
+/// A consumer's name takes no dot. The one in an operator's agent's id is
+/// written `=2E`, which no other id gives: `a.b` reads as `events_a=2Eb` and
+/// `a_b` as `events_a_b`.
 pub fn reader_name(agent: &str) -> String {
+    if has_two_parts(agent) {
+        return format!("events_{}", nats_kv_key_encode(agent));
+    }
     let safe: String = agent
         .chars()
         .map(|c| {

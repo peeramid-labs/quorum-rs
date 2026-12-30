@@ -138,13 +138,13 @@ async fn invalid_agent_id_in_literal_is_dropped_not_published() {
         .expect("subscribe");
 
     // Bypass the checking constructor with a struct literal carrying a
-    // forbidden `.` in the agent_id.
+    // `.` too many in the agent_id.
     let source = TelemetrySource::Agent {
-        agent_id: "evil.injection".into(),
+        agent_id: "evil.injection.more".into(),
     };
     let emitter = TelemetryEmitter::new(client.clone(), source).with_prefix(&prefix);
     emitter.emit(&TelemetryEvent::TaskAccepted(TaskAccepted {
-        common: agent_common("evil.injection", &format!("job-{uid}")),
+        common: agent_common("evil.injection.more", &format!("job-{uid}")),
         dispatch_delay_ms: 0,
         task_publish_ts: None,
         job_age_at_accept_ms: None,

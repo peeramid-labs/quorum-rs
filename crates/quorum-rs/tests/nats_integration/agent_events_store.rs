@@ -141,10 +141,11 @@ fn a_reader_is_named_for_its_agent_and_its_grants_name_its_own_subject() {
 }
 
 /// A NATS server of its own, with a user who may publish only `allow`, as the
-/// node's credential for an agent allows; `None` without `nats-server`.
-struct Confined {
+/// node's credential for an agent allows; who names no user is `admin`, who may
+/// publish everything. `None` without `nats-server`.
+pub struct Confined {
     child: std::process::Child,
-    url: String,
+    pub url: String,
     _dir: tempfile::TempDir,
 }
 
@@ -155,7 +156,7 @@ impl Drop for Confined {
     }
 }
 
-async fn confined(allow: &[String]) -> Option<Confined> {
+pub async fn confined(allow: &[String]) -> Option<Confined> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .ok()?
         .local_addr()
@@ -170,6 +171,7 @@ async fn confined(allow: &[String]) -> Option<Confined> {
     let conf = format!(
         r#"listen: "127.0.0.1:{port}"
 jetstream {{ store_dir: {store:?} }}
+no_auth_user: admin
 accounts {{
   A {{
     jetstream: enabled

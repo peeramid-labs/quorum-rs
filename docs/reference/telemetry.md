@@ -13,7 +13,7 @@ Every event type published by `quorum-rs::telemetry`.
 telemetry.agent.{agent_id}.{event_type}
 ```
 
-The `agent_id` is bound by the agent's telemetry JWT, which grants publish permission only for `telemetry.agent.{agent_id}.>`.
+The `agent_id` is bound by the agent's telemetry JWT, which grants publish permission only for `telemetry.agent.{agent_id}.>`. It is one segment for an agent that runs alone and two for an operator's agent, so `acme.gpt-4o` publishes on `telemetry.agent.acme.gpt-4o.{event_type}`.
 
 **Multi-endpoint deployments.** Agents publish to one or more destinations in parallel via [`TelemetryEmitterMux`]. Each endpoint owns its own NATS connection, credentials, and subject prefix. `mux.emit(&event)` fans out to every endpoint; `mux.emit_for("name", &event)` targets one. Endpoint names must be unique within the list — `TelemetryEmitterMux::new` returns `TelemetryMuxError::DuplicateNames` on collision.
 

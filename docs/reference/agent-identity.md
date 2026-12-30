@@ -59,6 +59,9 @@ and a signed copy of it goes to a parallel subject.
 | `{prefix}.{job}.result.{round}.{agent}.propose` | `{prefix}.{job}.audit.propose` |
 | `{prefix}.{job}.result.{round}.{agent}.evaluate` | `{prefix}.{job}.audit.evaluate` |
 
+An agent of an operator, whose id has two parts (`acme.gpt-4o`), sends no copies:
+they travel where every agent may listen.
+
 Control-plane traffic — heartbeats, ACKs, lifecycle events — is not copied. The
 copy is published after the result and never instead of it: a trail that cannot be
 written is worth less than the answer it describes, so a failure there is logged

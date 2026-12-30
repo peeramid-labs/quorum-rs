@@ -160,6 +160,12 @@ impl From<ParticipantId> for String {
     }
 }
 
+/// Whether `id` is that of an operator's agent.
+pub(crate) fn has_two_parts(id: &str) -> bool {
+    id.parse::<ParticipantId>()
+        .is_ok_and(|id| id.operator().is_some())
+}
+
 fn valid_part(part: &str) -> Result<String, InvalidPart> {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     if (1..=MAX_PART_LEN).contains(&part.len()) && part.bytes().all(allowed) {

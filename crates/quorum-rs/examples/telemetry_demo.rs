@@ -92,7 +92,7 @@ fn demo_subjects() {
     for id in [
         "CortexB",
         "agent-1_v2",
-        "evil.injection",
+        "evil.injection.more",
         "has*wildcard",
         "has>wildcard",
         "has whitespace",

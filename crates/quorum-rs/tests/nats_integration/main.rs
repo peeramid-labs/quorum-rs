@@ -16,6 +16,7 @@ mod seat_stop;
 mod telemetry_emit;
 #[path = "../support/test_program.rs"]
 mod test_program;
+mod two_part_ids;
 mod user_tool_wiring;
 mod worker_coverage;
 mod worker_lifecycle;

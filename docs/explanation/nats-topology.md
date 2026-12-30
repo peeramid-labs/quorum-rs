@@ -23,6 +23,9 @@ The system is built around a "Hub-and-Spoke" model where **NATS JetStream** acts
 | `nsed.{job_id}.task.{agent}.{action}` | **Command** | A specific task for an agent (e.g., "propose", "evaluate"). | Orchestrator | NSED Worker |
 | `nsed.{job_id}.result.{round}.{agent}.{action}` | **Data** | The output from an agent (e.g., the proposal JSON). 6 segments. | NSED Worker | Orchestrator |
 | `nsed.{job_id}.result.event.{type}` | **Data** | Lifecycle events for history replay and real-time SSE streaming. | Orchestrator | SSE Handler / History API |
+| `nsed.{job_id}.toolcall.{agent}` | **Request** | An agent asks for a tool that the caller of the job answers. | NSED Worker | Tool-call relay |
+| `nsed.agent.{agent}.passthrough` | **Request** | A direct call to one agent, without a deliberation. | Orchestrator | NSED Worker |
+| `agent.events.{agent}` | **Data** | An agent's own log of events, read back through its consumer (`events_…`). | NSED Worker | The same agent |
 | `telemetry.orch.{event_type}` | **Telemetry** | Orchestrator-side metrics-only events. Independent stream from the result/event tree above. | Orchestrator | Forwarder |
 | `telemetry.agent.{agent_id}.{event_type}` | **Telemetry** | Per-agent metrics-only events. The `agent_id` subtree is JWT-bound — the telemetry `Agent { agent_id }` role grants `publish("telemetry.agent.{agent_id}.>")` only, so an agent cannot forge events under a peer's id. Roles are minted by `<orchestrator>::credentials::issue_telemetry_jwt`. | NSED Worker (per agent) | Forwarder |
 
@@ -63,7 +66,7 @@ The subject structure follows a base pattern with variations by message type:
 - **prefix**: Namespace identifier (e.g., `nsed` for production, `test_xxx` for tests)
 - **session**: Job/session UUID for isolation
 - **round**: Zero-indexed round number (only in result messages)
-- **agent**: The id of the [participant](../reference/glossary.md). An agent that runs alone has an id of one segment, as counted above. The agent of an operator has an id of two, `{operator}.{agent}`, so `*.*.task.acme.>` matches the tasks of every agent of the operator `acme`
+- **agent**: The id of the [participant](../reference/glossary.md). An agent that runs alone has an id of one segment, as counted above. The agent of an operator has an id of two, `{operator}.{agent}`, so `*.*.task.acme.>` matches the tasks of every agent of the operator `acme`. The same holds after `toolcall`, `agent`, `agent.events` and `telemetry.agent`: the id stands there whole, and `acme.gpt-4o` and `acme_gpt-4o` are two agents
 - **action**: Operation type (`propose`, `evaluate`, etc.)
 - **type**: Event type (`round_start`, `job_complete`, etc.)
 

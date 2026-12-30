@@ -117,8 +117,15 @@ and `tool_call_started` / `tool_call_finished`.
 
 This log lives entirely in the agent's own NATS scope. The orchestrator never
 publishes to it or consumes from it. The dashboard runs in the agent process
-and holds each agent's JetStream context, so it reads the stream directly (an
-ephemeral pull consumer filtered to the agent subject, drained per request).
+and holds each agent's JetStream context, so it reads the stream directly, through
+a pull consumer made for each request and filtered to the agent subject.
+
+The consumer is named after the agent, so a credential can allow that one alone:
+
+| Agent | Subject | Consumer |
+|---|---|---|
+| runs alone, `Coder_1` | `agent.events.Coder_1` | `events_Coder_1` |
+| of an operator, `acme.gpt-4o` | `agent.events.acme.gpt-4o` | `events_acme=2Egpt-4o` |
 
 ```mermaid
 flowchart LR

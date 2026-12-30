@@ -2,6 +2,7 @@
 //! the job's tool-call bucket and relayed by the orchestrator.
 
 use crate::nats_utils::ensure_kv_bucket;
+use crate::participant_id::has_two_parts;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -156,14 +157,19 @@ const RELAY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_ANSWER_GRACE: Duration = Duration::from_secs(15);
 
 /// Subject an agent asks the orchestrator's relay on for a user tool call:
-/// `{prefix}.{job}.toolcall.{agent}`. The agent is the last token, so a
-/// credential can be confined to calls made as itself.
+/// `{prefix}.{job}.toolcall.{agent}`. The agent's id is the end of it, one
+/// token or the two of an operator's agent, so a credential can be confined to
+/// calls made as itself.
 pub fn toolcall_relay_subject(subject_prefix: &str, session_id: &str, agent_id: &str) -> String {
-    format!(
-        "{}.{}.toolcall.{}",
-        crate::nats_utils::sanitize_subject_component(subject_prefix),
-        crate::nats_utils::sanitize_subject_component(session_id),
+    let agent = if has_two_parts(agent_id) {
+        agent_id.to_string()
+    } else {
         crate::nats_utils::sanitize_subject_component(agent_id)
+    };
+    format!(
+        "{}.{}.toolcall.{agent}",
+        crate::nats_utils::sanitize_subject_component(subject_prefix),
+        crate::nats_utils::sanitize_subject_component(session_id)
     )
 }
 
@@ -219,7 +225,8 @@ impl Default for ToolCallRelayConfig {
 }
 
 /// The orchestrator's side of the relay: takes agents' user tool calls on
-/// `{prefix}.*.toolcall.*`, records each in its job's bucket under the agent
+/// `{prefix}.*.toolcall.*` and, from operators' agents,
+/// `{prefix}.*.toolcall.*.*`, records each in its job's bucket under the agent
 /// the subject names, waits for the answer and sends it to the agent's inbox.
 ///
 /// Only jobs that offered user tools have a bucket, and the relay never makes
@@ -241,7 +248,8 @@ pub struct ToolCallRelay {
 }
 
 impl ToolCallRelay {
-    /// A relay taking calls on `{subject_prefix}.*.toolcall.*`.
+    /// A relay taking calls on `{subject_prefix}.*.toolcall.*` and
+    /// `{subject_prefix}.*.toolcall.*.*`.
     pub fn new(
         client: async_nats::Client,
         js: async_nats::jetstream::Context,
@@ -285,13 +293,13 @@ impl ToolCallRelay {
     /// Start taking calls; replicas share them as one queue group.
     pub async fn serve(self) -> Result<tokio::task::JoinHandle<()>> {
         let prefix = crate::nats_utils::sanitize_subject_component(&self.subject_prefix);
-        let mut calls = self
-            .client
-            .queue_subscribe(
-                format!("{prefix}.*.toolcall.*"),
+        let hear = |agent: &str| {
+            self.client.queue_subscribe(
+                format!("{prefix}.*.toolcall.{agent}"),
                 "toolcall_relay".to_string(),
             )
-            .await?;
+        };
+        let mut calls = futures_util::stream::select(hear("*").await?, hear("*.*").await?);
         Ok(tokio::spawn(async move {
             while let Some(msg) = calls.next().await {
                 let relay = self.clone();
@@ -414,16 +422,17 @@ impl ToolCallRelay {
         )
     }
 
-    /// `(job, agent)` from `{prefix}.{job}.toolcall.{agent}`.
+    /// `(job, agent)` from `{prefix}.{job}.toolcall.{agent}`, the agent's id
+    /// whole. No job's id holds a dot, so what follows `toolcall` is the id.
     fn parse_subject(&self, subject: &str) -> Option<(String, String)> {
         let prefix = crate::nats_utils::sanitize_subject_component(&self.subject_prefix);
-        let mut parts = subject.split('.');
+        let mut parts = subject.splitn(4, '.');
         let (p, job, kind, agent) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        (parts.next().is_none()
-            && p == prefix
+        (p == prefix
             && kind == "toolcall"
             && !job.is_empty()
-            && !agent.is_empty())
+            && !agent.is_empty()
+            && (!agent.contains('.') || has_two_parts(agent)))
         .then(|| (job.to_string(), agent.to_string()))
     }
 }

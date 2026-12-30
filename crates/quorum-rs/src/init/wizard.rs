@@ -614,21 +614,23 @@ fn suggest_agent_name(template: Option<&str>, used: &std::collections::HashSet<S
     }
 }
 
-/// Validate an agent name: non-empty, ASCII alphanumeric + `-` `_` `.`.
-/// Returns the trimmed name when valid.
-fn sanitize_agent_name(name: &str) -> Option<String> {
+const NAME_RULE: &str = "Invalid name — ASCII letters, digits, -, _ only.";
+const DOT_IN_NAME: &str = "A name with a dot belongs to an operator's agent: \
+    'planner.v2' would be the agent 'v2' of an operator 'planner'. \
+    This agent runs alone, so write '-' or '_' instead.";
+
+/// Validate the name of an agent that runs alone: non-empty, ASCII
+/// alphanumeric + `-` `_`. Returns the trimmed name, or what to tell the user.
+fn sanitize_agent_name(name: &str) -> Result<String, &'static str> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
+    if trimmed.contains('.') {
+        return Err(DOT_IN_NAME);
     }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        Some(trimmed.to_string())
-    } else {
-        None
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if trimmed.is_empty() || !trimmed.chars().all(allowed) {
+        return Err(NAME_RULE);
     }
+    Ok(trimmed.to_string())
 }
 
 /// Per-agent default writable memories directory (relative to the workspace).
@@ -707,18 +709,18 @@ pub(super) fn wizard_agents(
         let name = loop {
             let Some(raw) = ask(Text::new(&format!("Agent {n} — name:"))
                 .with_default(&default_name)
-                .with_help_message("Unique. ASCII letters, digits, -, _, .")
+                .with_help_message("Unique. ASCII letters, digits, -, _")
                 .with_render_config(rc)
                 .prompt())?
             else {
                 return Ok(None);
             };
             match sanitize_agent_name(&raw) {
-                None => brand::warn("Invalid name — ASCII letters, digits, -, _, . only."),
-                Some(valid) if used_names.contains(&valid) => {
+                Err(reason) => brand::warn(reason),
+                Ok(valid) if used_names.contains(&valid) => {
                     brand::warn(&format!("'{valid}' already used — pick another."))
                 }
-                Some(valid) => break valid,
+                Ok(valid) => break valid,
             }
         };
 
@@ -993,10 +995,11 @@ pub(super) fn wizard_agents(
 #[cfg(test)]
 mod tests {
     use super::{
-        ENGINE_DISABLE_NATIVE_TOOLS, ENGINE_MERGE_SYS, ENGINE_STREAMING, REPAIR_ESCAPES,
-        REPAIR_HALLUCINATED, REPAIR_JSON_MODE, default_memories_dir, engine_flags_from_selection,
-        memories_starter, repair_flags_from_selection, sanitize_agent_name, seed_memories_md,
-        split_paths, split_shell_command, suggest_agent_name,
+        DOT_IN_NAME, ENGINE_DISABLE_NATIVE_TOOLS, ENGINE_MERGE_SYS, ENGINE_STREAMING, NAME_RULE,
+        REPAIR_ESCAPES, REPAIR_HALLUCINATED, REPAIR_JSON_MODE, default_memories_dir,
+        engine_flags_from_selection, memories_starter, repair_flags_from_selection,
+        sanitize_agent_name, seed_memories_md, split_paths, split_shell_command,
+        suggest_agent_name,
     };
     use std::collections::HashSet;
 
@@ -1045,13 +1048,16 @@ mod tests {
     #[test]
     fn sanitize_agent_name_accepts_valid_rejects_bad() {
         assert_eq!(
-            sanitize_agent_name("  planner_1.v2-x "),
-            Some("planner_1.v2-x".to_string())
+            sanitize_agent_name("  planner_1-x "),
+            Ok("planner_1-x".to_string())
         );
-        assert_eq!(sanitize_agent_name(""), None);
-        assert_eq!(sanitize_agent_name("   "), None);
-        assert_eq!(sanitize_agent_name("bad name"), None);
-        assert_eq!(sanitize_agent_name("has:colon"), None);
+        for bad in ["", "   ", "bad name", "has:colon"] {
+            assert_eq!(sanitize_agent_name(bad), Err(NAME_RULE), "{bad:?}");
+        }
+        for dotted in ["planner.v2", "Planner.V2", ".planner", "a.b.c"] {
+            assert_eq!(sanitize_agent_name(dotted), Err(DOT_IN_NAME), "{dotted}");
+        }
+        assert!(DOT_IN_NAME.contains("belongs to an operator"));
     }
 
     #[test]

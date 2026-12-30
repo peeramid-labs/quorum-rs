@@ -125,8 +125,10 @@ pub enum TelemetrySource {
 
 impl TelemetrySource {
     /// Construct an `Agent` source after validating that `agent_id`
-    /// is a NATS-safe subject token. Returns `Err` if the id contains
-    /// `.` / `*` / `>` / whitespace / control characters or is empty
+    /// is a NATS-safe subject token, or the two of an operator's agent
+    /// ([`ParticipantId`](crate::participant_id::ParticipantId)). Returns
+    /// `Err` if the id contains any other `.`, or
+    /// `*` / `>` / whitespace / control characters, or is empty
     /// — using such an id would otherwise reshape the subject
     /// hierarchy and silently break the JWT-bound `agent_id`
     /// position contract.
@@ -138,7 +140,7 @@ impl TelemetrySource {
     /// as defence-in-depth and refuses to emit malformed subjects.
     pub fn agent(agent_id: impl Into<String>) -> Result<Self, String> {
         let agent_id = agent_id.into();
-        crate::nats_utils::validate_nats_name(&agent_id, "agent_id")?;
+        validate_agent_id(&agent_id)?;
         Ok(TelemetrySource::Agent { agent_id })
     }
 
@@ -148,7 +150,7 @@ impl TelemetrySource {
     /// The trailing path segment is the event's snake_case kind (e.g.
     /// `"task_accepted"`). No event-payload fields appear in the subject,
     /// so there is no injection surface from the event data. The `agent_id`
-    /// and any `custom_prefix` are validated against
+    /// and any `custom_prefix` are validated, the prefix against
     /// [`crate::nats_utils::validate_nats_name`]; an invalid token
     /// produces `Err` and the caller (typically [`TelemetryEmitter::emit`])
     /// must drop the event rather than ship a malformed subject.
@@ -160,12 +162,19 @@ impl TelemetrySource {
         }
         match self {
             TelemetrySource::Agent { agent_id } => {
-                crate::nats_utils::validate_nats_name(agent_id, "agent_id")?;
+                validate_agent_id(agent_id)?;
                 let prefix = custom_prefix.unwrap_or(TELEMETRY_AGENT_PREFIX);
                 Ok(format!("{prefix}.{agent_id}.{kind}"))
             }
         }
     }
+}
+
+fn validate_agent_id(agent_id: &str) -> Result<(), String> {
+    if crate::participant_id::has_two_parts(agent_id) {
+        return Ok(());
+    }
+    crate::nats_utils::validate_nats_name(agent_id, "agent_id")
 }
 
 /// Deterministic 32-char (128-bit) hex correlation id.
@@ -1885,7 +1894,8 @@ mod tests {
     #[test]
     fn agent_constructor_rejects_invalid_agent_ids() {
         for bad in [
-            "evil.injection",
+            "evil.injection.more",
+            "Evil.injection",
             "with*wildcard",
             "with>wildcard",
             "with whitespace",
@@ -1908,7 +1918,7 @@ mod tests {
             job_age_at_accept_ms: None,
         });
         let bad = TelemetrySource::Agent {
-            agent_id: "evil.injection".into(),
+            agent_id: "evil.injection.more".into(),
         };
         assert!(bad.subject(evt.kind(), None).is_err());
     }

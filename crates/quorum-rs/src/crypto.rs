@@ -149,6 +149,9 @@ pub async fn verify_job_trail(
 ///
 /// `None` for anything that is not a result subject — control-plane traffic has no
 /// audit counterpart, and inventing one would put heartbeats in the trail.
+///
+/// `None` too for the result of an operator's agent, whose id takes two tokens:
+/// copies travel where every agent may listen, so an operator's agents send none.
 pub fn audit_subject_for(working: &str) -> Option<String> {
     let parts: Vec<&str> = working.split('.').collect();
     // prefix . job . "result" . round . agent . action
@@ -421,6 +424,8 @@ mod tests {
             "nsed.job1.result.event.round_complete",
             "nsed.job1.task.agent-a.propose",
             "nsed.job1.result.0.agent-a",
+            // An operator's agent sends no copies.
+            "nsed.job1.result.0.acme.gpt-4o.propose",
         ] {
             assert!(
                 super::audit_subject_for(not_a_result).is_none(),
