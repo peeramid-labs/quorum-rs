@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const STREAM: &str = "jobs";
 const API: &str = "api";
@@ -238,7 +239,7 @@ async fn next(messages: &mut async_nats::Subscriber, wait: Duration) -> (String,
 }
 
 fn run(worker: OperatorWorker) -> tokio::task::JoinHandle<Result<()>> {
-    tokio::spawn(async move { worker.run().await })
+    tokio::spawn(async move { worker.run(CancellationToken::new()).await })
 }
 
 #[tokio::test]
@@ -591,7 +592,12 @@ async fn a_task_a_killed_process_held_is_answered_once_by_the_next_one() {
         .build()
         .unwrap();
     let config = broker.worker_config();
-    first.spawn(async move { operator(config, &[("one", Does::Hang)]).await.run().await });
+    first.spawn(async move {
+        operator(config, &[("one", Does::Hang)])
+            .await
+            .run(CancellationToken::new())
+            .await
+    });
     give_task(&js, "job", "one", 1).await;
     next(&mut working, WAIT).await;
     first.shutdown_background();
@@ -853,4 +859,59 @@ fn the_names_a_credential_holds_are_fixed() {
     assert_eq!(subject, "$KV.api_operator_leases.acme");
     let read = "$JS.API.DIRECT.GET.KV_api_operator_leases.$KV.api_operator_leases.acme";
     assert_eq!(lease_grants("api", "acme"), [subject, read.to_string()]);
+}
+
+#[tokio::test]
+async fn a_process_that_is_shut_down_lets_the_next_one_take_over_at_once() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    let mut working = client
+        .subscribe("nsed.*.result.event.agent_working")
+        .await
+        .unwrap();
+    let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
+    let mut lists = Box::pin(watch_lists(&js, API).await.unwrap());
+    let shutdown = CancellationToken::new();
+    let (first, signal) = (
+        broker.operator(&[("one", Does::Hang)]).await,
+        shutdown.clone(),
+    );
+    let first = tokio::spawn(async move { first.run(signal).await });
+    tokio::time::timeout(WAIT, lists.next()).await.unwrap();
+    give_task(&js, "job", "one", 1).await;
+    next(&mut working, WAIT).await;
+    let second = run(broker.operator(&[("one", Does::Answer)]).await);
+
+    shutdown.cancel();
+    let released = std::time::Instant::now();
+    first.await.unwrap().unwrap();
+    let list = tokio::time::timeout(RENEW_INTERVAL * 2, lists.next()).await;
+    list.expect("a takeover").unwrap().unwrap();
+    println!("taken over after {:?}", released.elapsed());
+
+    let (subject, _) = next(&mut results, REDELIVERY).await;
+    assert_eq!(subject, format!("nsed.job.result.1.{}.propose", id("one")));
+    second.abort();
+}
+
+#[tokio::test]
+async fn a_process_that_waits_for_the_lease_can_be_shut_down_and_releases_no_other_s() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let js = jetstream::new(broker.client().await);
+    lease(&js).hold().await.unwrap();
+    let shutdown = CancellationToken::new();
+    let (waiting, signal) = (broker.operator(&[]).await, shutdown.clone());
+    let waiting = tokio::spawn(async move { waiting.run(signal).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished());
+    shutdown.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    ended.expect("ends at once").unwrap().unwrap();
+    let other = lease(&js).hold().await;
+    assert!(matches!(other, Err(LeaseError::Held { .. })), "{other:?}");
 }

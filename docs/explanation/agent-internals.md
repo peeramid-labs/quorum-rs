@@ -379,7 +379,9 @@ Each agent runs a task as described above.
 
 - One process at a time runs an operator. It takes a lease before it reads a task
   or sends the list, and renews it every 5 seconds. Another process waits and
-  takes over about 25 seconds after the first is gone. A process that could not
+  takes over about 25 seconds after the first is gone, or about 5 seconds when
+  the first was shut down and released the lease. The tasks of the first come
+  again within 30 seconds. A process that could not
   renew for 15 seconds drops its tasks without an answer and `run` returns
   `LeaseLost`; the process must then end. A broker that is away for longer ends
   every operator's process.

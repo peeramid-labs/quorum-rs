@@ -41,7 +41,7 @@ pub fn lease_bucket(api_prefix: &str) -> String {
     format!("{prefix}_operator_leases")
 }
 
-/// The subject `operator`'s lease is written and renewed on.
+/// The subject `operator`'s lease is written, renewed and released on.
 pub fn lease_subject(api_prefix: &str, operator: &str) -> String {
     format!("$KV.{}.{operator}", lease_bucket(api_prefix))
 }
@@ -135,7 +135,7 @@ impl OperatorLease {
         let mut tries = 0;
         loop {
             let sent = Instant::now();
-            let failed = match self.write().await {
+            let failed = match self.write(HeaderMap::new()).await {
                 Ok(written) => {
                     self.replaces = written;
                     self.confirmed = Some(sent);
@@ -156,8 +156,7 @@ impl OperatorLease {
         }
     }
 
-    async fn write(&self) -> Result<u64, PublishError> {
-        let mut headers = HeaderMap::new();
+    async fn write(&self, mut headers: HeaderMap) -> Result<u64, PublishError> {
         let replaces = self.replaces.to_string();
         headers.insert("Nats-Expected-Last-Subject-Sequence", replaces.as_str());
         let own = serde_json::to_vec(&self.own)
@@ -167,8 +166,9 @@ impl OperatorLease {
         Ok(write.await?.await?.sequence)
     }
 
-    /// The number of the entry a write may replace: 0 when there is none, or
-    /// that of this process's own, left by a write whose confirmation was lost.
+    /// The number of the entry a write may replace: 0 when there is none,
+    /// that of a released one, or that of this process's own, left by a write
+    /// whose confirmation was lost.
     async fn read(&self) -> Result<u64, LeaseError> {
         let bucket = format!("KV_{}", lease_bucket(&self.api_prefix));
         let stream = self.js.get_stream_no_info(bucket).await.map_err(nats)?;
@@ -178,7 +178,8 @@ impl OperatorLease {
             entry => entry.map_err(nats)?,
         };
         let held: LeaseEntry = serde_json::from_slice(&entry.payload).map_err(nats)?;
-        if held.process == self.own.process {
+        let released = entry.headers.get("KV-Operation").is_some();
+        if released || held.process == self.own.process {
             return Ok(entry.sequence);
         }
         Err(LeaseError::Held { host: held.host })
@@ -212,5 +213,17 @@ impl OperatorLease {
             }
         }
         LeaseLost(self.operator.clone())
+    }
+
+    /// Lets another process take the lease at once, if this one has it.
+    pub async fn release(&mut self) {
+        if self.confirmed.take().is_none() {
+            return;
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("KV-Operation", "DEL");
+        if let Err(e) = self.write(headers).await {
+            warn!(operator = %self.operator, "lease not released: {e}");
+        }
     }
 }

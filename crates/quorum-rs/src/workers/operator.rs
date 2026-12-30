@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agents::{Evaluation, Proposal};
-use crate::operator_lease::OperatorLease;
+use crate::operator_lease::{LeaseLost, OperatorLease};
 use crate::operator_list::{
     ListError, OperatorBeat, OperatorList, next_revision, send_beat, send_list,
 };
@@ -10,6 +10,7 @@ use async_nats::Subscriber;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// Tasks an operator's agents work on at once, over all jobs, unless
 /// [`WorkerConfig::max_concurrent_jobs`] says otherwise. The broker holds the
@@ -111,7 +112,8 @@ impl OperatorWorker {
     }
 
     /// Waits for the operator's lease, then announces and serves the agents
-    /// until it is dropped, which drops their tasks too.
+    /// until `shutdown` is cancelled. It then drops their tasks, which the next
+    /// process is given, and releases the lease.
     ///
     /// It ends with a [`LeaseLost`], which `downcast_ref` finds in the error,
     /// when it could not renew the lease in time. Its tasks are dropped without
@@ -119,19 +121,32 @@ impl OperatorWorker {
     /// still hold answers that would go out late. It ends with another error
     /// when the broker takes no subscription, or when the list can never be
     /// sent, for one because it is too large.
-    ///
-    /// [`LeaseLost`]: crate::operator_lease::LeaseLost
-    pub async fn run(&self) -> Result<()> {
+    pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
         let api_prefix = &self.base.config.api_prefix;
         let mut lease = OperatorLease::new(self.base.js.clone(), api_prefix, self.key.id());
+        let mut running = JoinSet::new();
+        let ended = tokio::select! {
+            () = shutdown.cancelled() => Ok(()),
+            ended = self.run_leased(&mut lease, &mut running) => ended,
+        };
+        if !ended.as_ref().is_err_and(|e| e.is::<LeaseLost>()) {
+            running.shutdown().await;
+            // What was answered goes out before another process may answer.
+            let _ = self.base.nats.flush().await;
+            lease.release().await;
+        }
+        ended
+    }
+
+    async fn run_leased(&self, lease: &mut OperatorLease, running: &mut JoinSet<()>) -> Result<()> {
         lease.take().await;
         tokio::select! {
             lost = lease.keep() => Err(lost.into()),
-            ended = self.run_agents() => ended,
+            ended = self.run_agents(running) => ended,
         }
     }
 
-    async fn run_agents(&self) -> Result<()> {
+    async fn run_agents(&self, running: &mut JoinSet<()>) -> Result<()> {
         let prefix = &self.base.config.subject_prefix;
         let nats = &self.base.nats;
         let stops = nats
@@ -145,7 +160,7 @@ impl OperatorWorker {
             .await?;
         tokio::select! {
             ended = self.announce() => ended,
-            () = self.serve(stops, calls) => Ok(()),
+            () = self.serve(stops, calls, running) => Ok(()),
         }
     }
 
@@ -196,11 +211,9 @@ impl OperatorWorker {
         down.map(|(name, _)| name.clone()).collect()
     }
 
-    async fn serve(&self, mut stops: Subscriber, mut calls: Subscriber) {
-        // The tasks at work are dropped with it.
-        let mut running = JoinSet::new();
+    async fn serve(&self, mut stops: Subscriber, mut calls: Subscriber, running: &mut JoinSet<()>) {
         loop {
-            if let Err(e) = self.serve_tasks(&mut stops, &mut calls, &mut running).await {
+            if let Err(e) = self.serve_tasks(&mut stops, &mut calls, running).await {
                 warn!(
                     operator = self.key.id(),
                     "tasks not read, trying again: {e}"
