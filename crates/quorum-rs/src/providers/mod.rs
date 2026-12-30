@@ -36,6 +36,7 @@
 pub mod builtins;
 pub mod cache_rules;
 pub mod cache_tracker;
+pub mod chat_models;
 /// Shared subprocess spawn + timeout helpers for CLI-agent providers.
 /// Public so third-party `ProviderFactory` crates can reuse the exact
 /// spawn/timeout plumbing the built-in `exec` / `mcp` providers use,
@@ -97,16 +98,37 @@ pub struct ModelOffer {
     /// What the model takes in and gives out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Modalities>,
+    /// Whether the provider's list names a chat among the calls it takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takes_chat: Option<bool>,
 }
 
-/// What a model takes in and gives out, in the provider's words: `text`,
-/// `image`, or a kind such as `embedding` where it states no more. A side
-/// it does not state is empty.
+/// What a model takes in and gives out, in the provider's words, such as
+/// `text`, `image` or `embeddings`. A side it does not state is empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Modalities {
     pub input: Vec<String>,
     pub output: Vec<String>,
+}
+
+impl Modalities {
+    /// Reads `<in>-><out>`, each side one kind or more with a `+` between.
+    pub(crate) fn read(text: &str) -> Option<Self> {
+        let (takes, gives) = text.split_once("->")?;
+        let side = |kinds: &str| {
+            kinds
+                .split('+')
+                .map(|kind| kind.trim().to_string())
+                .collect()
+        };
+        let read = Self {
+            input: side(takes),
+            output: side(gives),
+        };
+        let blank = |kind: &String| kind.is_empty() || kind.contains(char::is_whitespace);
+        (!read.input.iter().chain(&read.output).any(blank)).then_some(read)
+    }
 }
 
 impl ModelOffer {
@@ -121,6 +143,7 @@ impl ModelOffer {
             output_price_per_mtok: entry.output_price_per_mtok,
             retires_on: entry.retires_on,
             modalities: entry.modalities,
+            takes_chat: entry.takes_chat,
             availability: Availability::Available,
             ..Default::default()
         };

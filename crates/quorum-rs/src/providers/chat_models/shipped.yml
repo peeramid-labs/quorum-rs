@@ -1,0 +1,4 @@
+# What models take in and give out, by name, embedded at build time: an
+# example to write your own by. A name with a `/` is one provider's own.
+
+example-model-1: text+image->text

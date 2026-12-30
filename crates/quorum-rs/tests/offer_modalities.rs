@@ -11,7 +11,11 @@ type Side = &'static [&'static str];
 
 #[tokio::test]
 async fn an_offer_states_what_the_model_takes_in_and_gives_out() {
-    let shapes: [(Value, Option<(Side, Side)>); 8] = [
+    let flags = |text: bool, draws: bool, decides: bool| {
+        json!({"supports_vision": true, "supports_audio": false, "supports_output_text": text,
+            "supports_image_generation": draws, "supports_output_questions": decides})
+    };
+    let shapes: [(Value, Option<(Side, Side)>); 10] = [
         (
             json!({"architecture": {"modality": "text+image->text",
                 "input_modalities": ["text", "image"], "output_modalities": ["text"]}}),
@@ -25,13 +29,27 @@ async fn an_offer_states_what_the_model_takes_in_and_gives_out() {
             json!({"input_modalities": ["text"], "output_modalities": ["embeddings"]}),
             Some((&["text"], &["embeddings"])),
         ),
-        (json!({"type": "chat"}), Some((&[], &["chat"]))),
-        (json!({"type": "embedding"}), Some((&[], &["embedding"]))),
         (
-            json!({"mode": "image_generation"}),
-            Some((&[], &["image_generation"])),
+            json!({"modalities": {"input": ["text", "video"], "output": ["text"]}}),
+            Some((&["text", "video"], &["text"])),
         ),
-        (json!({"type": "model"}), None),
+        (
+            flags(true, false, false),
+            Some((&["text", "image"], &["text"])),
+        ),
+        (
+            flags(true, true, false),
+            Some((&["text", "image"], &["image", "text"])),
+        ),
+        (
+            flags(false, false, true),
+            Some((&["text", "image"], &["decisions"])),
+        ),
+        (
+            flags(false, false, false),
+            Some((&["text", "image"], &["other"])),
+        ),
+        (json!({"object": "model"}), None),
         (json!({"output_modalities": 7}), None),
     ];
     let mut entries = Vec::new();

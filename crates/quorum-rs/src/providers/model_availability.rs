@@ -17,7 +17,7 @@
 //! [`Availability::Unknown`] so a network blip can never mass-deactivate the
 //! fleet.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
 use serde_json::Value;
@@ -82,6 +82,7 @@ pub(crate) struct CatalogEntry {
     /// The date from which the provider says the model may be removed.
     pub(crate) retires_on: Option<chrono::NaiveDate>,
     pub(crate) modalities: Option<Modalities>,
+    pub(crate) takes_chat: Option<bool>,
 }
 
 impl ModelAvailability {
@@ -253,6 +254,7 @@ pub(crate) fn parse_catalog_ids(
                     output_price_per_mtok: stated(model, &list.output_price, price_per_mtok),
                     retires_on,
                     modalities: modalities(model, list),
+                    takes_chat: takes_chat(model, list),
                 },
             ))
         })
@@ -260,25 +262,50 @@ pub(crate) fn parse_catalog_ids(
 }
 
 fn modalities(model: &Value, list: &ModelList) -> Option<Modalities> {
-    let words = |stated: &str| stated.split('+').map(String::from).collect();
-    let side = |value: &Value, gives: bool| match value {
-        Value::Array(all) => Some(
-            all.iter()
-                .filter_map(|m| m.as_str().map(String::from))
-                .collect(),
-        ),
-        Value::String(text) => match text.split_once("->") {
-            Some((takes, given)) => Some(words(if gives { given } else { takes })),
-            // A `type` of `model` says nothing of the model.
-            None => (gives && text != "model").then(|| vec![text.clone()]),
-        },
-        _ => None,
+    let side = |fields: &[String], pick: fn(Modalities) -> Vec<String>| {
+        stated(model, fields, |value| match value.as_array() {
+            Some(all) => Some(
+                all.iter()
+                    .filter_map(|m| m.as_str().map(String::from))
+                    .collect(),
+            ),
+            None => Modalities::read(value.as_str()?).map(pick),
+        })
     };
-    let found = Modalities {
-        input: stated(model, &list.inputs, |v| side(v, false)).unwrap_or_default(),
-        output: stated(model, &list.outputs, |v| side(v, true)).unwrap_or_default(),
+    let flagged = |flags: &BTreeMap<String, String>| {
+        let said = |(kind, field): (&String, &String)| {
+            Some((kind.clone(), model.pointer(field)?.as_bool()?))
+        };
+        let said: Vec<(String, bool)> = flags.iter().filter_map(said).collect();
+        let yes = said.iter().filter(|(_, yes)| *yes);
+        (!said.is_empty()).then(|| yes.map(|(kind, _)| kind.clone()).collect::<Vec<_>>())
     };
-    (found != Modalities::default()).then_some(found)
+    let takes = side(&list.inputs, |both| both.input).or_else(|| {
+        let mut said = flagged(&list.input_flags)?;
+        said.insert(0, "text".into());
+        Some(said)
+    });
+    let gives = side(&list.outputs, |both| both.output).or_else(|| {
+        let mut said = flagged(&list.output_flags)?;
+        if said.is_empty() {
+            // A no to each of them is a statement too.
+            said.push("other".into());
+        }
+        Some(said)
+    });
+    (takes.is_some() || gives.is_some()).then(|| Modalities {
+        input: takes.unwrap_or_default(),
+        output: gives.unwrap_or_default(),
+    })
+}
+
+/// Whether a chat is among the calls that `list` states a model takes.
+fn takes_chat(model: &Value, list: &ModelList) -> Option<bool> {
+    stated(model, &list.calls, |calls| {
+        let calls: Vec<&str> = calls.as_array()?.iter().filter_map(Value::as_str).collect();
+        let chat = calls.iter().any(|call| call.ends_with("/chat/completions"));
+        (!calls.is_empty()).then_some(chat)
+    })
 }
 
 /// A per-token USD price, as a JSON number or numeric string, in USD per

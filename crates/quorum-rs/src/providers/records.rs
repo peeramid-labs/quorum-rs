@@ -69,13 +69,25 @@ pub struct ModelList {
     pub output_price: Vec<String>,
     /// What a model takes in: modalities or `<in>-><out>`.
     pub inputs: Vec<String>,
-    /// What a model answers with: modalities, `<in>-><out>` or its kind.
+    /// What a model answers with: modalities or `<in>-><out>`.
     pub outputs: Vec<String>,
+    /// By modality, the field that says yes or no to it, for a list that
+    /// states no `inputs`. Such a model takes text besides.
+    pub input_flags: BTreeMap<String, String>,
+    /// The same for a list that states no `outputs`.
+    pub output_flags: BTreeMap<String, String>,
+    /// The paths a model is called on.
+    pub calls: Vec<String>,
 }
 
 impl Default for ModelList {
     fn default() -> Self {
         let fields = |pointers: &str| pointers.split(' ').map(Into::into).collect();
+        let flags = |of: &[(&str, &str)]| {
+            of.iter()
+                .map(|(k, f)| (k.to_string(), f.to_string()))
+                .collect()
+        };
         Self {
             path: "/models".into(),
             pages: Pages::default(),
@@ -86,12 +98,20 @@ impl Default for ModelList {
             input_price: fields("/pricing/prompt /input_price"),
             output_price: fields("/pricing/completion /output_price"),
             inputs: fields(
-                "/architecture/input_modalities /input_modalities /architecture/modality",
+                "/architecture/input_modalities /input_modalities /modalities/input \
+                 /architecture/modality",
             ),
             outputs: fields(
-                "/architecture/output_modalities /output_modalities /architecture/modality \
-                 /type /mode",
+                "/architecture/output_modalities /output_modalities /modalities/output \
+                 /architecture/modality",
             ),
+            input_flags: flags(&[("image", "/supports_vision"), ("audio", "/supports_audio")]),
+            output_flags: flags(&[
+                ("text", "/supports_output_text"),
+                ("image", "/supports_image_generation"),
+                ("decisions", "/supports_output_questions"),
+            ]),
+            calls: fields("/endpoints /supported_endpoints"),
         }
     }
 }

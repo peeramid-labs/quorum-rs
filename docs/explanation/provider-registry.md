@@ -126,6 +126,17 @@ A CLI tool such as opencode fronts many models, the same as an HTTP gateway such
 
 The catalog fetch is the same `ModelAvailability` probe that benches an agent whose model leaves the catalog. It reads prices and retirement dates in the shapes OpenRouter, Requesty and the OpenAI API publish; a catalog in another shape lists ids and context windows only. No built-in knows a region yet.
 
+`ModelOffer::answers_chat` says which of them answer a chat: a model that takes text in and gives out text alone, and that has a chat among its calls where the list states them. `answers_chat_with(&["image"])` takes one that also draws. The list states it in the fields the provider's record names; a model of which nothing is known answers a chat.
+
+What a list has wrong or lacks is set right in a file of models, a line each:
+
+```yaml
+example-model-1: text+image->text          # at every provider
+example-gateway/example-model-1: text->edits   # at this one alone
+```
+
+A name is written in small letters, without what follows a `:` or an `@` in the provider's id. `text.parse::<KnownModels>()` reads the file, `with` adds it to the example the SDK ships, and `correct` puts its lines in the place of what a list of offers states.
+
 The catalog's price is the provider's current rate, and a configured price is typed by hand and goes stale as rates move, so the catalog's price is the offer's price. A configured price that differs is kept beside it in `configured_input_price_per_mtok` and `configured_output_price_per_mtok`, so a stale or deliberately raised figure stays visible to whoever compares them.
 
 ## Provider records

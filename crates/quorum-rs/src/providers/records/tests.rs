@@ -7,7 +7,7 @@ const GATEWAY: &str = r#"
   key: {header: x-example-key}
   headers: {example-version: "1"}
   key_check: /key
-  models: {path: /catalog, pages: after_id, context: [/limits/context]}
+  models: {path: /catalog, pages: after_id, context: [/limits/context], calls: [/paths], output_flags: {text: /writes}}
   limits: {concurrency: 7, qps: 2.5}
   engine: example-dialect
 "#;
@@ -41,6 +41,8 @@ fn every_field_of_a_record_is_read_back() {
         path: "/catalog".into(),
         pages: Pages::AfterId,
         context: vec!["/limits/context".into()],
+        calls: vec!["/paths".into()],
+        output_flags: [("text".into(), "/writes".into())].into(),
         ..Default::default()
     };
     assert_eq!(gateway.models, models);
@@ -144,7 +146,7 @@ fn the_plain_list_reads_every_known_shape() {
             serde_json::json!({"id": "typed", "max_input_tokens": 3000, "type": "model"}),
             Some(3000.0),
             None,
-            Some(serde_json::json!("model")),
+            None,
         ),
         (
             serde_json::json!({"id": "top", "output_modalities": ["embeddings"]}),
