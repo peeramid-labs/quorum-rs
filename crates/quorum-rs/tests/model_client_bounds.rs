@@ -161,3 +161,30 @@ fn telemetry_reports_a_class_its_readers_know_and_reads_one_it_does_not() {
     }
     assert_eq!(json!(LlmErrorClass::Other), json!("other"));
 }
+
+/// Within three seconds a call is tried twice: the third pause would be four.
+#[tokio::test]
+async fn a_call_that_keeps_failing_is_given_up_in_time() {
+    let within = Duration::from_secs(4);
+    let failing = async |status: &str, limits: AnswerLimits| {
+        let head = head(status, JSON);
+        let stand_in = stand_in(Script {
+            head,
+            ..Script::default()
+        })
+        .await;
+        let model = configured(&stand_in).with_answer_limits(limits);
+        let asked = tokio::time::timeout(within, ask(&model, false)).await;
+        (asked, stand_in.requests.lock().unwrap().len())
+    };
+    let (asked, times) = failing("500 Internal Server Error", SMALL).await;
+    let error = asked.expect("given up in time").err().unwrap();
+    assert!(matches!(error, LlmError::ServerError { status: 500 }));
+    assert_eq!(times, 2);
+    assert!(AnswerLimits::GUARDED.retry_for.is_some());
+
+    let (asked, _) = failing("429 Too Many Requests", SMALL).await;
+    assert!(asked.is_err(), "a limit is waited for as before");
+    let ours = failing("500 Internal Server Error", AnswerLimits::CONFIGURED);
+    assert!(ours.await.0.is_err(), "nor is a provider of ours given up");
+}

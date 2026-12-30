@@ -430,3 +430,68 @@ async fn a_customer_s_address_is_held_to_the_guard() {
     assert!(matches!(error, LlmError::Other(_)), "{error:?}");
     assert!(error.display_chain().contains("not allowed"));
 }
+
+/// The round goes on without such an agent: its turn is said to have failed.
+#[tokio::test]
+async fn a_provider_that_is_broken_or_away_ends_the_turn_within_the_minute() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let broken = MockServer::start().await;
+    let fails = Mock::given(any()).respond_with(ResponseTemplate::new(500));
+    fails.mount(&broken).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let away = closed.local_addr().unwrap().port();
+    drop(closed);
+    let turn_ends = async |port: u16| {
+        let Some(broker) = broker().await else {
+            return;
+        };
+        let worker = OperatorWorker::connect(operator(), broker.worker_config(), None)
+            .await
+            .unwrap();
+        let make = |config, model| {
+            let prompts = Box::new(DefaultPromptSet::new());
+            Ok(ProposerEvaluatorAgent::new(
+                config,
+                model,
+                prompts,
+                vec![],
+                vec![],
+            ))
+        };
+        let listed = agents(port, KeyOf::Customer).list(&[offer("a")], &[]);
+        assert!(
+            worker
+                .set_each(listed.agents, make, |worker| worker)
+                .is_empty()
+        );
+        let client = broker.client().await;
+        let mut results = client.subscribe("nsed.job.result.1.>").await.unwrap();
+        client.flush().await.unwrap();
+        let running = tokio::spawn(async move { worker.run(CancellationToken::new()).await });
+        let context = AgentContext {
+            task_description: "Say hi".into(),
+            session_id: Some("job".into()),
+            round_number: 1,
+            total_rounds: 1,
+            phase_budget_remaining_secs: 600.0,
+            ..Default::default()
+        };
+        let task = serde_json::to_vec(&context).unwrap();
+        let js = async_nats::jetstream::new(client);
+        let subject = format!("nsed.job.task.{}.propose", id("a"));
+        js.publish(subject, task.into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(MINUTE, results.next()).await;
+        let result = result.expect("the turn ends in time").unwrap();
+        assert!(
+            result.subject.ends_with(".propose.failed"),
+            "{}",
+            result.subject
+        );
+        running.abort();
+    };
+    tokio::join!(turn_ends(broken.address().port()), turn_ends(away));
+}

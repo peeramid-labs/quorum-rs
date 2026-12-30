@@ -584,8 +584,11 @@ impl AiModel for OpenAICompatibleModel {
                         }
                     }
 
-                    if attempts < 11 {
-                        let sleep_duration = std::time::Duration::from_secs(2u64.pow(attempts));
+                    let sleep_duration = std::time::Duration::from_secs(2u64.pow(attempts));
+                    let in_time = self.limits.retry_for.is_none_or(|most| {
+                        !status.is_server_error() || loop_start.elapsed() + sleep_duration <= most
+                    });
+                    if attempts < 11 && in_time {
                         warn!(
                             agent = %agent.name,
                             status = %status,

@@ -34,6 +34,7 @@ pub const SMALL: AnswerLimits = AnswerLimits {
     first_byte: Duration::from_millis(500),
     silence: Duration::from_millis(400),
     whole: Duration::from_millis(1500),
+    retry_for: Some(Duration::from_secs(3)),
 };
 
 /// What a stand-in answers: `head`, then `part` again and again, `pause`

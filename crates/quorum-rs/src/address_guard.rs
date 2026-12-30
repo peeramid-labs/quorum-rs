@@ -34,6 +34,9 @@ use reqwest::{Method, RequestBuilder, Url};
 
 const MAX_TYPED_BYTES: usize = 300;
 
+/// An address that lets a connection hang holds its caller no longer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Why an address is refused. It holds neither the address nor what it
 /// resolved to, so it can be shown to whoever typed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -137,7 +140,7 @@ impl Guard {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(timeout)
-            .connect_timeout(timeout)
+            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
             .build()?;
         let guard = self.clone();
         Ok(GuardedClient { guard, http })

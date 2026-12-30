@@ -37,6 +37,9 @@ pub struct AnswerLimits {
     pub silence: Duration,
     /// Time for all of an answer.
     pub whole: Duration,
+    /// How long a call the provider fails with a `5xx` is tried again, the
+    /// pauses included; `None` is ten times, over half an hour.
+    pub retry_for: Option<Duration>,
 }
 
 impl AnswerLimits {
@@ -51,6 +54,7 @@ impl AnswerLimits {
         first_byte: Duration::from_secs(7200),
         silence: Duration::from_secs(3600),
         whole: Duration::from_secs(7200),
+        retry_for: None,
     };
 
     /// For an address someone else chose: the same models, with less held in
@@ -63,6 +67,8 @@ impl AnswerLimits {
         first_byte: Duration::from_secs(1800),
         silence: Duration::from_secs(600),
         whole: Duration::from_secs(3600),
+        // A round waits for each of its agents.
+        retry_for: Some(Duration::from_secs(60)),
     };
 }
 
