@@ -231,8 +231,18 @@ impl TryFrom<Vec<ProviderRecord>> for ProviderRecords {
     }
 }
 
+/// Reads the text of a records' file, in the format of the shipped one.
+impl std::str::FromStr for ProviderRecords {
+    type Err = serde_yaml::Error;
+
+    fn from_str(yaml: &str) -> Result<Self, Self::Err> {
+        serde_yaml::from_str(yaml)
+    }
+}
+
 static SHIPPED: LazyLock<ProviderRecords> = LazyLock::new(|| {
-    serde_yaml::from_str(include_str!("records/shipped.yml"))
+    include_str!("records/shipped.yml")
+        .parse()
         .expect("the shipped provider records are valid record data")
 });
 
@@ -240,6 +250,11 @@ impl ProviderRecords {
     /// The records the SDK ships, read from `records/shipped.yml`.
     pub fn shipped() -> &'static Self {
         &SHIPPED
+    }
+
+    /// Every record, by name.
+    pub fn iter(&self) -> impl Iterator<Item = &ProviderRecord> {
+        self.0.values()
     }
 
     /// The record named `name`.

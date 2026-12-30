@@ -25,7 +25,9 @@ use serde_json::Value;
 use super::Modalities;
 use super::key_check::{Bounds, KeyCheck, KeyFault};
 use super::records::{ModelList, ProviderRecord, stated};
+#[cfg(feature = "agent-runtime")]
 use crate::config::ProviderEntry;
+use crate::own_keys::Secret;
 
 /// Availability verdict for a `(provider_id, model_name)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -63,7 +65,7 @@ pub struct ModelAvailability {
     /// provider of the first kind, so an unauthenticated probe looked correct
     /// until the first direct-OpenAI seat, where it disabled availability
     /// checking and context-window detection on every boot.
-    api_key: String,
+    api_key: Secret,
     /// `None` until the first successful fetch; then, per catalog model id,
     /// the facts the catalog states for it.
     ids: RwLock<Option<HashMap<String, CatalogEntry>>>,
@@ -105,13 +107,14 @@ impl ModelAvailability {
                 .unwrap_or_default(),
             record,
             provider_id,
-            api_key: api_key.unwrap_or_default(),
+            api_key: Secret::new(api_key.unwrap_or_default()),
             ids: RwLock::new(None),
         }
     }
 
     /// The catalog of a fleet's `provider` at `base_url`, asked for as its
     /// record says when it names one.
+    #[cfg(feature = "agent-runtime")]
     pub(crate) fn of(provider: &ProviderEntry, base_url: &str, provider_id: String) -> Self {
         let list = format!("{}/models", base_url.trim_end_matches('/'));
         let mut probe = Self::new(list, provider_id, Some(provider.api_key.clone()));
@@ -126,7 +129,7 @@ impl ModelAvailability {
     pub async fn refresh(&self) -> Result<usize, String> {
         let list = KeyCheck {
             record: &self.record,
-            key: &self.api_key,
+            key: self.api_key.expose(),
             bounds: Bounds::default(),
             start: &|method, url| Some(self.client.request(method, url)),
         };
@@ -174,6 +177,7 @@ impl ModelAvailability {
 
     /// Every model id in the last successful catalog with the facts it
     /// states, sorted by id. `None` before a successful fetch.
+    #[cfg(feature = "agent-runtime")]
     pub(crate) fn catalog(&self) -> Option<Vec<(String, CatalogEntry)>> {
         let guard = self.ids.read().ok()?;
         let mut entries: Vec<(String, CatalogEntry)> = guard
@@ -191,6 +195,7 @@ impl ModelAvailability {
     /// against the stated window), an overstated one ships requests the
     /// provider rejects. Returns `true` when the config was changed; a probe
     /// with no verdict leaves the config untouched (fail-open).
+    #[cfg(feature = "agent-runtime")]
     pub fn apply_catalog_context(&self, cfg: &mut crate::agents::AgentConfig) -> bool {
         let Some(catalog) = self.context_length(&cfg.provider_id, &cfg.model_name) else {
             return false;

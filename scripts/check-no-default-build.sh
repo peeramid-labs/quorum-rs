@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # quorum-rs without its default features: the library passes clippy, and its
-# dependency tree holds none of the agent runtime's packages.
+# dependency tree holds none of the agent runtime's packages. With the
+# provider records alone the same holds, but for the YAML reader they need,
+# and a key is checked.
 #
 #   scripts/check-no-default-build.sh
 set -euo pipefail
@@ -35,3 +37,14 @@ if ! cargo tree -p quorum-rs --no-default-features -e features -i serde_json | g
 fi
 count=$(sed -E 's/ \((\*|proc-macro)\)//g; s/ \(.*\)$//' <<<"$tree" | sort -u | wc -l | tr -d ' ')
 echo "quorum-rs without default features: $count packages, none of the agent runtime's"
+
+records=(--no-default-features --features provider-records)
+cargo clippy -p quorum-rs "${records[@]}" -- -D warnings
+tree=$(cargo tree -p quorum-rs "${records[@]}" -e normal,build --prefix none)
+for package in "${runtime[@]}"; do
+  if [ "$package" != serde_yaml ] && grep -q "^$package v" <<<"$tree"; then
+    echo "quorum-rs with the provider records alone depends on the agent runtime's $package" >&2
+    exit 1
+  fi
+done
+cargo test -p quorum-rs "${records[@]}" --test key_check

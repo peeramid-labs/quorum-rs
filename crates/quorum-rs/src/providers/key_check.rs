@@ -62,7 +62,10 @@ pub struct KeyCheck<'a> {
     pub key: &'a str,
     pub bounds: Bounds,
     /// Starts a request to a URL on the caller's HTTP client, or refuses the
-    /// URL. The client follows no redirect: one could carry the key away.
+    /// URL, as [`GuardedClient::request`] does for one a person typed. The
+    /// client follows no redirect: one could carry the key away.
+    ///
+    /// [`GuardedClient::request`]: crate::address_guard::GuardedClient::request
     pub start: &'a (dyn Fn(Method, &str) -> Option<RequestBuilder> + Sync),
 }
 

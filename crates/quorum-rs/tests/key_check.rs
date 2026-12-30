@@ -1,11 +1,13 @@
 //! A key is checked and its models are listed as its provider's record says.
 //! Every provider is a local stand-in.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use quorum_rs::address_guard::{Guard, SystemResolver};
 use quorum_rs::providers::key_check::{Bounds, KeyCheck, KeyFault};
 use quorum_rs::providers::records::{KeyHeader, Pages, ProviderRecord};
-use quorum_rs::providers::{Availability, ModelOffer};
+use quorum_rs::providers::{Availability, ModelAvailability, ModelOffer};
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path, query_param};
@@ -260,4 +262,44 @@ async fn a_provider_that_sends_without_end_is_given_up() {
     );
     let time = Duration::from_millis(300);
     assert!(within(Bounds { time, ..free }).await > 0);
+}
+
+#[tokio::test]
+async fn a_typed_address_is_asked_through_the_guard() {
+    let provider = MockServer::start().await;
+    answers(&provider, "/models", list(json!([{"id": "m"}]))).await;
+    let local = Guard {
+        allow_http: true,
+        allow_loopback: true,
+        ..Default::default()
+    };
+    let strict = Guard {
+        allow_loopback: false,
+        ..local.clone()
+    };
+    for (guard, told, asked) in [
+        (strict, Err(KeyFault::Unreachable), 0),
+        (local, Ok(vec!["m".to_string()]), 1),
+    ] {
+        let client = guard.client(Duration::from_secs(5), Arc::new(SystemResolver));
+        let client = client.unwrap();
+        let check = KeyCheck {
+            record: &plain(&provider),
+            key: KEY,
+            bounds: Bounds::default(),
+            start: &|method, url| client.request(method, url).ok(),
+        };
+        let models = check.check().await;
+        let ids = models.map(|all| all.into_iter().map(|m| m.id).collect::<Vec<_>>());
+        assert_eq!(ids, told);
+        assert_eq!(provider.received_requests().await.unwrap().len(), asked);
+    }
+}
+
+#[test]
+fn a_probe_that_holds_a_key_does_not_print_it() {
+    let url = "https://models.example.test/v1/models".to_string();
+    let probe = ModelAvailability::new(url, "prov".into(), Some(KEY.into()));
+    let shown = format!("{probe:?}");
+    assert!(shown.contains("prov") && !shown.contains(KEY), "{shown}");
 }

@@ -176,6 +176,7 @@ For agents you don't write in Rust:
 - `default = ["agent-runtime", "audit", "cli", "tui", "status-server"]`
 - `agent-runtime` — agents, models, providers, tools, prompts, middleware, telemetry and the NATS worker. Without it the crate holds the wire and the caller's vocabulary: `caller`, `plans`, `pipeline`, `scheduling`, `kms`, `nats_utils`, `status`, `passthrough` and `user_tools`
 - `operator-keys` — an operator's id and keys from its secret, without the agent runtime; `agent-runtime` turns it on
+- `provider-records` — provider records, the check of a key, the list of its models and the rule for chat models (`providers`), for a service that runs no agent; `agent-runtime` turns it on
 - `audit` — enables cryptographic signing of agent outputs via `quorum-crypto-core`; turns on `agent-runtime`
 - `status-server` — embedded axum dashboard for live agent + fleet status (HTTP); turns on `agent-runtime`
 - `cli`, `tui` — the `quorum` binary and its terminal UI; turn on `agent-runtime`

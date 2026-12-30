@@ -13,7 +13,7 @@ const GATEWAY: &str = r#"
 "#;
 
 fn read(yaml: &str) -> Result<ProviderRecords, String> {
-    serde_yaml::from_str(yaml).map_err(|e| e.to_string())
+    yaml.parse().map_err(|e: serde_yaml::Error| e.to_string())
 }
 
 #[test]
@@ -112,6 +112,8 @@ fn a_users_own_records_add_and_replace() {
         .with(read(GATEWAY).unwrap())
         .with(read(own).unwrap());
     let address = |name: &str| records.get(name).map(|r| r.base_url.as_str());
+    let names: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["example-gateway", "mine", "openai"]);
     assert_eq!(address("mine"), Some("https://mine.test"));
     assert_eq!(address("openai"), Some("https://proxy.test"));
     assert_eq!(

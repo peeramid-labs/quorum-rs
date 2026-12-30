@@ -174,6 +174,8 @@ providers:
 
 The caller passes in how a request starts, so an address a person typed goes through a client that vets it; that client must follow no redirect. `Bounds` caps the bytes, pages and time spent on one provider. What the provider wrote is in no error and no log line, since it may quote the key.
 
+A service that runs no agent turns the default features off and `provider-records` on. It gets the records, this check and `answers_chat`, beside the address guard, without the factories, agents and model clients.
+
 ## A provider with a record
 
 `OpenAICompatibleModel::for_record(record, key, own, client)` is the model client of a customer's key, and of any provider with a record. The key goes out as the record says, on the `GuardedClient` it is given, which vets the address at every connection and follows no redirect. The key is a `Secret`, and no public constructor pairs a record with a plain HTTP client. What the provider writes may quote the key, so errors and log lines leave it out and an error's detail names only the known phrases the agent acts on, such as `tool_choice`. A name that does not resolve is a transport error, which the agent tries again; an address that is not allowed is not.

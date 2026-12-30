@@ -19,7 +19,9 @@
 //! `default-features = false` the crate holds the wire and the caller's
 //! vocabulary: [`caller`], [`plans`], [`pipeline`], [`scheduling`], [`kms`],
 //! [`nats_utils`], [`status`], [`passthrough`], [`user_tools`] and
-//! [`address_guard`].
+//! [`address_guard`]. The `provider-records` feature adds to it what a
+//! service that runs no agent needs of a provider: its record, the check of a
+//! key and the rule for chat models, in [`providers`].
 //!
 //! Dual-licensed Apache-2.0 OR MIT.
 
@@ -87,7 +89,7 @@ pub mod plans;
 pub mod project_registry;
 #[cfg(feature = "agent-runtime")]
 pub mod prompts;
-#[cfg(feature = "agent-runtime")]
+#[cfg(feature = "provider-records")]
 pub mod providers;
 #[cfg(feature = "agent-runtime")]
 pub mod request;

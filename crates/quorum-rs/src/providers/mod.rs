@@ -33,30 +33,43 @@
 
 /// Built-in [`ProviderFactory`] implementations registered by
 /// [`ProviderRegistry::with_builtins`].
+#[cfg(feature = "agent-runtime")]
 pub mod builtins;
+#[cfg(feature = "agent-runtime")]
 pub mod cache_rules;
+#[cfg(feature = "agent-runtime")]
 pub mod cache_tracker;
 pub mod chat_models;
 /// Shared subprocess spawn + timeout helpers for CLI-agent providers.
 /// Public so third-party `ProviderFactory` crates can reuse the exact
 /// spawn/timeout plumbing the built-in `exec` / `mcp` providers use,
 /// instead of reimplementing it.
+#[cfg(feature = "agent-runtime")]
 pub mod cli_base;
 pub mod key_check;
 pub mod model_availability;
 pub mod records;
 pub use model_availability::{Availability, ModelAvailability};
 
+#[cfg(feature = "agent-runtime")]
 use std::collections::HashMap;
+#[cfg(feature = "agent-runtime")]
 use std::sync::Arc;
 
+#[cfg(feature = "agent-runtime")]
 use anyhow::Result;
+#[cfg(feature = "agent-runtime")]
 use tracing::warn;
 
+#[cfg(feature = "agent-runtime")]
 use crate::agents::NsedAgent;
+#[cfg(feature = "agent-runtime")]
 use crate::agents::config::AgentConfig;
+#[cfg(feature = "agent-runtime")]
 use crate::agents::limits::{LimitRetry, LimitSignal};
+#[cfg(feature = "agent-runtime")]
 use crate::config::ProviderEntry;
+#[cfg(feature = "agent-runtime")]
 use crate::llms::AiModel;
 
 /// One model a provider offers, with the facts the provider integration
@@ -163,6 +176,7 @@ impl ModelOffer {
 /// agents. Return `Err` only for failures that are worth surfacing as the
 /// worker-build error (they don't currently abort the whole fleet either;
 /// the caller logs and continues).
+#[cfg(feature = "agent-runtime")]
 #[async_trait::async_trait]
 pub trait ProviderFactory: Send + Sync {
     /// The `provider.type` string this factory handles (e.g. `"exec"`,
@@ -217,6 +231,7 @@ pub trait ProviderFactory: Send + Sync {
 /// The entries of `provider`'s `models:` block, sorted by id. The id is
 /// the entry's `model_name`, or its key when that is unset, as the agent
 /// loader resolves it.
+#[cfg(feature = "agent-runtime")]
 fn configured_models(provider: &ProviderEntry) -> Vec<ModelOffer> {
     let mut offers: Vec<ModelOffer> = provider
         .models
@@ -240,11 +255,13 @@ fn configured_models(provider: &ProviderEntry) -> Vec<ModelOffer> {
 /// Maps `provider_type` → [`ProviderFactory`]. Built-ins are
 /// registered via [`ProviderRegistry::with_builtins`]; third parties
 /// add their own with [`ProviderRegistry::register`].
+#[cfg(feature = "agent-runtime")]
 pub struct ProviderRegistry {
     factories: HashMap<String, Arc<dyn ProviderFactory>>,
     cache_rule_sources: Vec<Arc<dyn cache_rules::CacheRuleSource>>,
 }
 
+#[cfg(feature = "agent-runtime")]
 impl ProviderRegistry {
     /// An empty registry. Use [`ProviderRegistry::with_builtins`]
     /// unless you want to opt out of the SDK's built-in providers.
@@ -345,12 +362,14 @@ impl ProviderRegistry {
     }
 }
 
+#[cfg(feature = "agent-runtime")]
 impl Default for ProviderRegistry {
     fn default() -> Self {
         Self::with_builtins()
     }
 }
 
+#[cfg(feature = "agent-runtime")]
 impl std::fmt::Debug for ProviderRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderRegistry")
