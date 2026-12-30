@@ -383,6 +383,8 @@ Each agent runs a task as described above.
 - Up to `OPERATOR_TASKS_AT_ONCE` (1,000) tasks of all agents and jobs run side by
   side; `WorkerConfig::max_concurrent_jobs` sets another number. The broker holds
   the next task back until one is answered.
+- The worker reads no job manifests. An agent accepts a job, as in step 3, when
+  its first task of that job arrives.
 - One subscription hears that a job was stopped, and one takes the direct calls
   to all agents.
 - The agents are announced in [one list](../reference/agent-identity.md#the-list-of-an-operators-agents),

@@ -522,6 +522,52 @@ async fn a_beat_names_the_paused_agent_and_the_one_whose_model_is_gone() {
 }
 
 #[tokio::test]
+async fn an_agent_says_once_per_job_that_it_is_in_it() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    let mut accepted = client
+        .subscribe("nsed.*.result.event.agent_accepted")
+        .await
+        .unwrap();
+    let mut acks = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
+    let agents = [("one", Does::Answer), ("two", Does::Answer)];
+    let running = run(broker.operator(&agents).await);
+    let tasks = [("job", "one", 1), ("job", "two", 1), ("other", "one", 1)];
+    for (job, agent, round) in tasks
+        .into_iter()
+        .chain([("job", "one", 2), ("job", "gone", 1)])
+    {
+        give_task(&js, job, agent, round).await;
+    }
+
+    let mut said = HashSet::new();
+    let mut acked = HashSet::new();
+    for _ in tasks {
+        let (subject, event) = next(&mut accepted, WAIT).await;
+        said.insert((subject, event["agent_id"].as_str().unwrap().to_string()));
+        let (subject, ack) = next(&mut acks, WAIT).await;
+        assert_eq!(ack["status"], "Accepted");
+        acked.insert(subject);
+    }
+    let event = |(job, agent, _)| {
+        let subject = format!("nsed.{job}.result.event.agent_accepted");
+        (subject, id(agent))
+    };
+    assert_eq!(said, tasks.map(event).into());
+    let ack = |(job, agent, _)| format!("{API}.jobs.ack.{job}.{}", id(agent));
+    assert_eq!(acked, tasks.map(ack).into());
+    let more = tokio::time::timeout(Duration::from_secs(1), accepted.next()).await;
+    assert!(
+        more.is_err(),
+        "said again, or for an unlisted agent: {more:?}"
+    );
+    running.abort();
+}
+
+#[tokio::test]
 async fn a_task_a_killed_process_held_is_answered_once_by_the_next_one() {
     let Some(broker) = broker().await else {
         return;

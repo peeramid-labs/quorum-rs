@@ -1276,7 +1276,13 @@ impl NatsNsedWorker {
                 return Ok(());
             }
         };
+        self.join(&manifest).await?;
+        let _ = msg.ack().await;
+        Ok(())
+    }
 
+    /// Says that this agent is in the job, when the manifest names it.
+    async fn join(&self, manifest: &JobManifest) -> Result<()> {
         if manifest.agents.contains(&self.agent_id) {
             info!(
                 "🔔 Agent {} selected for Job {}. Accepting.",
@@ -1327,8 +1333,6 @@ impl NatsNsedWorker {
                 );
             }
         }
-
-        let _ = msg.ack().await;
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use crate::operator_list::{
     ListError, OperatorBeat, OperatorList, next_revision, send_beat, send_list,
 };
 use async_nats::Subscriber;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// Tasks an operator's agents work on at once, over all jobs, unless
@@ -22,7 +22,8 @@ const BEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// A task is handed to the agent its subject names and runs beside the others,
 /// as [`NatsNsedWorker`] runs it, so a slow agent takes up its own tasks'
 /// places and no more. A task for an agent that is not there, or that is paused,
-/// fails at once. The worker reads no notice of a new job.
+/// fails at once. The worker reads no notice of a new job: an agent
+/// says that it is in a job when its first task arrives.
 ///
 /// The agents are announced in one [`OperatorList`], and one [`OperatorBeat`]
 /// every ten seconds stands for all of them.
@@ -33,6 +34,8 @@ pub struct OperatorWorker {
     base: NatsNsedWorker,
     /// By the agent's part of the id.
     agents: BTreeMap<String, NatsNsedWorker>,
+    /// When each agent last got a task of each job.
+    joined: Mutex<HashMap<(String, String), Instant>>,
 }
 
 impl OperatorWorker {
@@ -59,6 +62,7 @@ impl OperatorWorker {
             key,
             base,
             agents: BTreeMap::new(),
+            joined: Mutex::default(),
         })
     }
 
@@ -209,12 +213,36 @@ impl OperatorWorker {
     }
 
     fn start(&self, task: jetstream::Message) {
-        let worker = self.agent(agent_of(&task.subject));
+        let name = agent_of(&task.subject);
+        let worker = self.agent(name);
+        let job = session_id_from_subject(&task.subject, &self.base.config.subject_prefix);
+        let joins = self.agents.contains_key(name) && self.is_first_task(&job, name);
         tokio::spawn(async move {
+            if joins && !worker.stops.start(&job).token.is_cancelled() {
+                let manifest = JobManifest {
+                    job_id: job,
+                    task_description: "first task".to_string(),
+                    agents: vec![worker.agent_id.clone()],
+                    rounds: 0,
+                    timestamp: 0,
+                };
+                if let Err(e) = worker.join(&manifest).await {
+                    warn!(agent_id = %worker.agent_id, "failed to say it is in the job: {e}");
+                }
+            }
             if let Err(e) = worker.handle_message(task).await {
                 error!("Failed to process task: {e:?}");
             }
         });
+    }
+
+    /// Forgets a job after the time a stopped one is remembered for.
+    fn is_first_task(&self, job: &str, agent: &str) -> bool {
+        let keep = Duration::from_secs(self.base.config.stopped_job_retention_secs);
+        let mut joined = self.joined.lock().unwrap_or_else(|e| e.into_inner());
+        joined.retain(|_, last| last.elapsed() < keep);
+        let seat = (job.to_string(), agent.to_string());
+        joined.insert(seat, Instant::now()).is_none()
     }
 
     /// The worker of the agent called `name`, or one that fails what it is
