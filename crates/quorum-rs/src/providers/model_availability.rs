@@ -219,6 +219,13 @@ impl ModelAvailability {
 /// The longest model id kept.
 const MAX_ID_CHARS: usize = 200;
 
+/// Whether `id` can name a model: neither empty nor over [`MAX_ID_CHARS`],
+/// with no space and no control character.
+pub(crate) fn is_model_id(id: &str) -> bool {
+    let odd = |c: char| c.is_whitespace() || c.is_control();
+    (1..=MAX_ID_CHARS).contains(&id.chars().count()) && !id.contains(odd)
+}
+
 /// Extract `data[].id` → [`CatalogEntry`] from an OpenAI-compatible
 /// `/models` response. An id that is empty, over [`MAX_ID_CHARS`] or holds a
 /// space or a control character is left out.
@@ -239,12 +246,11 @@ pub(crate) fn parse_catalog_ids(
         .get("data")
         .and_then(|data| data.as_array())
         .ok_or(KeyFault::Unreachable)?;
-    let odd = |c: char| c.is_whitespace() || c.is_control();
     Ok(entries
         .iter()
         .filter_map(|model| {
             let id = model.get("id").and_then(|id| id.as_str())?.trim();
-            if id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.contains(odd) {
+            if !is_model_id(id) {
                 return None;
             }
             let retires_on = ["expiration_date", "retires_at", "shutdown_date"]

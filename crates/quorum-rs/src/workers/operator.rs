@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::agents::{Evaluation, Proposal};
+use crate::llms::AiModel;
 use crate::operator_lease::{LeaseLost, OperatorLease};
 use crate::operator_list::{
     ListError, OperatorBeat, OperatorList, next_revision, send_beat, send_list,
 };
+use crate::providers::key_agents::KeyAgent;
 use async_nats::Subscriber;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -109,6 +111,30 @@ impl OperatorWorker {
         }
         self.agents.insert(name, worker);
         Ok(())
+    }
+
+    /// Adds each of `agents`, made by `make` from its configuration and its
+    /// model, with its chat. One that cannot be made or added is left out: it
+    /// comes back by its name with the reason.
+    pub fn add_each<A: NsedAgent + ChatCapable + 'static>(
+        &mut self,
+        agents: Vec<KeyAgent>,
+        make: impl Fn(AgentConfig, Box<dyn AiModel>) -> Result<A>,
+        with: impl Fn(NatsNsedWorker) -> NatsNsedWorker,
+    ) -> Vec<(String, anyhow::Error)> {
+        let mut left_out = Vec::new();
+        for KeyAgent { config, model } in agents {
+            let name = config.name.clone();
+            let added = make(config.clone(), model).and_then(|agent| {
+                let agent = Arc::new(agent);
+                let chat = agent.clone();
+                self.add(agent, config, |worker| with(worker.with_chat(chat)))
+            });
+            if let Err(e) = added {
+                left_out.push((name, e));
+            }
+        }
+        left_out
     }
 
     /// Waits for the operator's lease, then announces and serves the agents

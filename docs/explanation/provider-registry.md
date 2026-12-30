@@ -184,6 +184,12 @@ The client holds its operator's requests to one limit, in flight and per second:
 
 Of such a provider's answer an agent gets what the client rebuilt: the text, the calls to tools the request offered, the finish reason, and the token counts and cost as numbers. Every other field and header is left behind. An answer without `choices`, or a stream with an event of another form, fails as `LlmError::Parse`. A stream that ends with neither an end mark nor a finish reason is a transport error, which the agent tries again. The answers of a provider the fleet configures reach the agent as before.
 
+## An operator's agents
+
+`KeyAgents` makes the agents of one key: one for each chat model its provider lists, and the ones its owner added, each with settings of its own. All of them answer on one client. `list` gives each agent's configuration and model, and `OperatorWorker::add_each` makes and serves them. A value out of bounds leaves out the agent it belongs to and no other.
+
+`KeyOf` says whose the key is. A customer pays the provider and may have named its address, so the agents of a customer's key report their tokens and no cost, neither one the provider states nor a price of its list. The agents of the deployment's own key report both.
+
 ## How much of an answer is taken
 
 The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `AnswerLimits::GUARDED` holds a provider with a record: it keeps less in memory and waits for an hour at most. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.

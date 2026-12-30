@@ -46,6 +46,8 @@ pub mod chat_models;
 /// instead of reimplementing it.
 #[cfg(feature = "agent-runtime")]
 pub mod cli_base;
+#[cfg(feature = "agent-runtime")]
+pub mod key_agents;
 pub mod key_check;
 pub mod model_availability;
 pub mod records;
