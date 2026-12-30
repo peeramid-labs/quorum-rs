@@ -215,6 +215,9 @@ pub struct NatsScratchpadStore {
     store: kv::Store,
     js: jetstream::Context,
     scope_prefix: String,
+    /// The agent's part of a two-part id: the agents of an operator share the
+    /// bucket.
+    agent: Option<String>,
 }
 
 impl NatsScratchpadStore {
@@ -224,11 +227,22 @@ impl NatsScratchpadStore {
             store,
             js,
             scope_prefix,
+            agent: None,
         }
     }
 
+    fn of(mut self, participant: &ParticipantId) -> Self {
+        self.agent = participant
+            .operator()
+            .map(|_| participant.agent().to_string());
+        self
+    }
+
     fn scoped_key(&self, key: &str) -> String {
-        format!("{}.{}", self.scope_prefix, key)
+        match &self.agent {
+            Some(agent) => format!("{}.{agent}.{key}", self.scope_prefix),
+            None => format!("{}.{}", self.scope_prefix, key),
+        }
     }
 
     async fn store_get(&self, key: &str) -> Result<Option<bytes::Bytes>> {
@@ -1747,11 +1761,12 @@ impl NatsNsedWorker {
         }
 
         // Attach scratchpad store to context
-        context.store = Some(Arc::new(NatsScratchpadStore::new(
+        let store = NatsScratchpadStore::new(
             self.scratchpad_kv.clone(),
             self.js.clone(),
             session_id.clone(),
-        )) as Arc<dyn PersistenceStore>);
+        );
+        context.store = Some(Arc::new(store.of(&self.participant)) as Arc<dyn PersistenceStore>);
 
         context.telemetry = self.telemetry.clone();
         context.event_store = Some(self.event_store());

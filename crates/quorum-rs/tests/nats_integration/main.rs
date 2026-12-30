@@ -23,5 +23,6 @@ mod user_tool_wiring;
 mod worker_coverage;
 mod worker_lifecycle;
 mod worker_messaging;
+mod worker_operator_buckets;
 mod worker_operator_key;
 mod worker_participant_id;

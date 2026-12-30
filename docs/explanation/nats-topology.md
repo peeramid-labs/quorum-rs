@@ -168,7 +168,7 @@ We use NATS JetStream Key-Value (KV) stores for state persistence. **No external
 | `nsed_job_ownership` | Static (configurable) | Distributed lock to prevent double-processing. | workers/orchestrator.rs |
 | `nsed_hist_{id}` | `nsed_hist_demo-room-1` | Stores round history (proposals/evaluations per round) and budget snapshots (`budget_{session_id}` key for resume support). | orchestrator.rs / nats.rs |
 | `nsed_proc_{agent}` or `nsed_proc_{operator}` | `nsed_proc_Jaya_xxx` | The tasks an agent has handled. The agents of one operator share the bucket. | workers/nsed_worker.rs |
-| `nsed_local_mem_{agent}` or `nsed_local_mem_{operator}` | `nsed_local_mem_Jaya_xxx` | An agent's private scratchpad/memory. The agents of one operator share the bucket. | workers/nsed_worker.rs |
+| `nsed_local_mem_{agent}` or `nsed_local_mem_{operator}` | `nsed_local_mem_Jaya_xxx` | An agent's private scratchpad/memory, under `{job}.{key}`. The agents of one operator share the bucket, and each keeps its notes under `{job}.{agent}.{key}`. | workers/nsed_worker.rs |
 | `nsed_toolcalls_{id}` | `nsed_toolcalls_demo-room-1` | Stores pending/responded/expired user tool calls. Keys: `call_{uuid}`. Created at job start if user tools are defined; deleted at job completion. History: 5 revisions, TTL: 3 days. | agents/user_tools.rs, handlers/deliberation.rs |
 | `nsed_inject_{id}` | `nsed_inject_demo-room-1` | Stores user injections (hot-wire messages) and tool change requests. Key: `injections` (append-only list with CAS updates). | handlers/deliberation.rs, orchestrator.rs |
 
