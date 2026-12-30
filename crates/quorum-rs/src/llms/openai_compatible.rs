@@ -3,6 +3,7 @@
 
 use crate::address_guard::GuardedClient;
 use crate::agents::config::AgentConfig;
+use crate::config::ProviderEntry;
 use crate::llms::answer::{Answer, AnswerLimit, AnswerLimits};
 use crate::llms::strategies::{RequestOverrides, StrategyResolver};
 use crate::llms::{
@@ -57,12 +58,22 @@ const KEPT_PER_CALL: usize = 128;
 /// How requests reach the provider.
 #[derive(Debug, Clone)]
 enum Provider {
-    /// One the fleet configures: the key as a bearer.
-    Configured(reqwest::Client),
+    /// One the fleet configures: the key as its record says, or as a bearer.
+    Configured(reqwest::Client, Option<Box<ProviderRecord>>),
     /// One with a record: the key as the record says, on a client that vets
     /// every connection. What it writes may quote the key, so no error and no
     /// log line holds it.
     Recorded(GuardedClient, Box<ProviderRecord>),
+}
+
+fn plain_client(redirect: reqwest::redirect::Policy) -> reqwest::Client {
+    reqwest::Client::builder()
+        // We keep a long timeout for the connection, but streaming ensures we don't hit it.
+        .timeout(AnswerLimits::CONFIGURED.whole)
+        .redirect(redirect)
+        .build()
+        // slop:allow rust_non_test_unwrap: moved unchanged; `new` cannot fail, and this does only without a TLS backend
+        .expect("Failed to create HTTP client")
 }
 
 /// The parameter rules one model turned out to have, discovered by asking.
@@ -100,20 +111,29 @@ impl OpenAICompatibleModel {
             "Initializing OpenAICompatibleModel with base_url: {} engine: {:?}",
             base_url, engine
         );
-        // We keep a long timeout for the connection, but streaming ensures we don't hit it.
-        let client = reqwest::Client::builder()
-            .timeout(AnswerLimits::CONFIGURED.whole)
-            .build()
-            // slop:allow rust_non_test_unwrap: moved unchanged; `new` cannot fail, and this does only without a TLS backend
-            .expect("Failed to create HTTP client");
+        let client = plain_client(reqwest::redirect::Policy::default());
         let limits = AnswerLimits::CONFIGURED;
         Self::of(
-            Provider::Configured(client),
+            Provider::Configured(client, None),
             base_url,
             Secret::new(api_key),
             engine,
             limits,
         )
+    }
+
+    /// The client of a fleet's `provider` at `base_url`, an address of the
+    /// deployment's own choice, which is not vetted.
+    pub(crate) fn of_entry(base_url: String, provider: &ProviderEntry) -> Self {
+        let record = provider.record_at(&base_url).map(Box::new);
+        let mut model = Self::new(base_url, provider.api_key.clone(), provider.engine.clone());
+        if record.is_some() {
+            // A redirect to another host would take a key in a header of its
+            // own along.
+            let client = plain_client(reqwest::redirect::Policy::none());
+            model.provider = Provider::Configured(client, record);
+        }
+        model
     }
 
     /// The client of a customer's key, or of any provider with a record. The
@@ -155,18 +175,20 @@ impl OpenAICompatibleModel {
     /// A request to `url` that carries the key.
     fn post(&self, url: &str) -> Result<RequestBuilder, LlmError> {
         let key = self.api_key.expose();
-        let (client, record) = match &self.provider {
-            Provider::Configured(client) => return Ok(client.post(url).bearer_auth(key)),
-            Provider::Recorded(client, record) => (client, record),
+        let (request, record) = match &self.provider {
+            Provider::Configured(client, None) => return Ok(client.post(url).bearer_auth(key)),
+            Provider::Configured(client, Some(record)) => (client.post(url), record),
+            Provider::Recorded(client, record) => {
+                (client.request(reqwest::Method::POST, url)?, record)
+            }
         };
-        let request = client.request(reqwest::Method::POST, url)?;
         let keyed = record.keyed(request, key);
         keyed.map_err(|e| LlmError::Other(Box::new(e)))
     }
 
     /// Whether errors and log lines may quote what the provider wrote.
     fn quotes(&self) -> bool {
-        matches!(self.provider, Provider::Configured(_))
+        matches!(self.provider, Provider::Configured(..))
     }
 
     /// `error` as this provider's errors are told: whole, or without the

@@ -272,11 +272,8 @@ async fn catalog_probe(
     if base.is_empty() {
         return None;
     }
-    let probe = crate::providers::ModelAvailability::new(
-        format!("{base}/models"),
-        agent_config.provider_id.clone(),
-        Some(provider.api_key.clone()),
-    );
+    let id = agent_config.provider_id.clone();
+    let probe = crate::providers::ModelAvailability::of(provider, base, id);
     match probe.refresh().await {
         Ok(_) => {
             probe.apply_catalog_context(agent_config);

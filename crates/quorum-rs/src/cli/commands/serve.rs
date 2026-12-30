@@ -297,7 +297,11 @@ const DEFAULT_FLEET_PATHS: &[&str] = &[
 /// a map) fails it and falls through to [`crate::config::load_config`].
 pub(crate) fn load_fleet_unified(path: &Path) -> Result<crate::config::AgentFleetConfig> {
     match QuorumConfig::load(path) {
-        Ok(q) => Ok(q.to_fleet()),
+        Ok(q) => {
+            let mut fleet = q.to_fleet();
+            fleet.fill_from_records(path.parent().unwrap_or(Path::new("")))?;
+            Ok(fleet)
+        }
         Err(_) => crate::config::load_config(path),
     }
 }
