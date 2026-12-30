@@ -12,7 +12,7 @@ use quorum_rs::telemetry::LlmErrorClass;
 use serde_json::json;
 use stand_in::*;
 
-const LIMITS: [AnswerLimits; 1] = [AnswerLimits::CONFIGURED];
+const LIMITS: [AnswerLimits; 2] = [AnswerLimits::CONFIGURED, AnswerLimits::GUARDED];
 
 /// Asks `script` under [`SMALL`] and expects it to end on `limit`, in time.
 async fn ends_on(limit: AnswerLimit, streamed: bool, script: Script) {

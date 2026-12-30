@@ -8,6 +8,7 @@ use reqwest::{RequestBuilder, Response};
 use tokio::time::{Instant, timeout_at};
 
 use super::LlmError;
+use crate::address_guard::Refused;
 
 const MIB: usize = 1 << 20;
 
@@ -50,6 +51,18 @@ impl AnswerLimits {
         first_byte: Duration::from_secs(7200),
         silence: Duration::from_secs(3600),
         whole: Duration::from_secs(7200),
+    };
+
+    /// For an address someone else chose: the same models, with less held in
+    /// memory and an hour for a slow one, which may be silent long.
+    pub const GUARDED: Self = Self {
+        stream_bytes: 256 * MIB,
+        answer_bytes: 8 * MIB,
+        line_bytes: 8 * MIB,
+        argument_bytes: 4 * MIB,
+        first_byte: Duration::from_secs(1800),
+        silence: Duration::from_secs(600),
+        whole: Duration::from_secs(3600),
     };
 }
 
@@ -185,9 +198,21 @@ async fn in_time<T>(
 ) -> Result<T, LlmError> {
     let part = timeout_at(by, part).await;
     part.map_err(|_| LlmError::AnswerLimit(limit))?
-        .map_err(|e| match e.is_timeout() && !e.is_connect() {
+        .map_err(|e| match Refused::of(&e) {
+            Some(refused) => refused.into(),
             // The client's own time for a request, which covers its answer.
-            true => LlmError::AnswerLimit(AnswerLimit::Whole),
-            false => LlmError::Transport(Box::new(e)),
+            None if e.is_timeout() && !e.is_connect() => LlmError::AnswerLimit(AnswerLimit::Whole),
+            None => LlmError::Transport(Box::new(e)),
         })
+}
+
+impl From<Refused> for LlmError {
+    /// A name that does not resolve now may do so later, so it is tried again
+    /// as any failed connection is.
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Unresolved => Self::Transport(Box::new(refused)),
+            Refused::Shape | Refused::NotAllowed => Self::Other(Box::new(refused)),
+        }
+    }
 }

@@ -68,7 +68,7 @@ pub struct ModelDef {
 }
 
 /// Minimal provider config — just enough to extract base_url, api_key, engine.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 pub struct ProviderEntry {
     /// Provider type: "openai" (default), "ollama", or "simulated"
     #[serde(rename = "type", default = "default_provider_type")]
@@ -177,6 +177,18 @@ impl CacheRulesConfig {
     }
 }
 
+impl std::fmt::Debug for ProviderEntry {
+    /// Leaves out the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEntry")
+            .field("provider_type", &self.provider_type)
+            .field("base_url", &self.base_url)
+            .field("engine", &self.engine)
+            .field("models", &self.models)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_provider_type() -> String {
     "openai".to_string()
 }
@@ -184,7 +196,7 @@ fn default_provider_type() -> String {
 /// Overlay variant of [`ProviderEntry`] where every field is optional.
 /// Used during config merge so a single-field overlay (e.g. just `api_key`)
 /// does not wipe inherited fields.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct ProviderOverlay {
     #[serde(rename = "type")]
     provider_type: Option<String>,
@@ -272,7 +284,7 @@ struct TelemetryConfigOverlay {
 
 /// Internal overlay struct for [`AgentFleetConfig`] that uses [`ProviderOverlay`]
 /// for field-level merging of provider entries.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct FleetConfigOverlay {
     #[serde(default)]
     providers: HashMap<String, ProviderOverlay>,

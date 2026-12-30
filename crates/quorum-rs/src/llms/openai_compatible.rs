@@ -1,18 +1,22 @@
 //! An implementation of the `AiModel` trait for any service that provides
 //! an OpenAI-compatible API endpoint.
 
+use crate::address_guard::GuardedClient;
 use crate::agents::config::AgentConfig;
 use crate::llms::answer::{Answer, AnswerLimit, AnswerLimits};
 use crate::llms::strategies::{RequestOverrides, StrategyResolver};
 use crate::llms::{
     AiModel, ChatCompletionResult, ProviderUsage, RequestConfig, ShrinkInfo, TimingMetadata,
 };
+use crate::own_keys::Secret;
+use crate::providers::records::ProviderRecord;
 use crate::telemetry::LlmError;
 use async_openai::types::{
     ChatChoice, ChatCompletionMessageToolCall, ChatCompletionToolType,
     CreateChatCompletionResponse, FinishReason, FunctionCall, Role,
 };
 use async_trait::async_trait;
+use reqwest::RequestBuilder;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -25,9 +29,9 @@ use std::sync::Mutex;
 /// A client for any LLM that exposes an OpenAI-compatible API.
 #[derive(Debug, Clone)]
 pub struct OpenAICompatibleModel {
-    client: reqwest::Client,
+    provider: Provider,
     base_url: String,
-    api_key: String,
+    api_key: Secret,
     limits: AnswerLimits,
     semaphore: Option<Arc<Semaphore>>,
     rate_limiter: Option<Arc<RateLimiter>>,
@@ -49,6 +53,17 @@ pub struct OpenAICompatibleModel {
 /// What one tool call of a stream counts as kept, besides its text: without
 /// it a stream of empty calls would grow unseen.
 const KEPT_PER_CALL: usize = 128;
+
+/// How requests reach the provider.
+#[derive(Debug, Clone)]
+enum Provider {
+    /// One the fleet configures: the key as a bearer.
+    Configured(reqwest::Client),
+    /// One with a record: the key as the record says, on a client that vets
+    /// every connection. What it writes may quote the key, so no error and no
+    /// log line holds it.
+    Recorded(GuardedClient, Box<ProviderRecord>),
+}
 
 /// The parameter rules one model turned out to have, discovered by asking.
 ///
@@ -85,15 +100,42 @@ impl OpenAICompatibleModel {
             "Initializing OpenAICompatibleModel with base_url: {} engine: {:?}",
             base_url, engine
         );
+        // We keep a long timeout for the connection, but streaming ensures we don't hit it.
+        let client = reqwest::Client::builder()
+            .timeout(AnswerLimits::CONFIGURED.whole)
+            .build()
+            // slop:allow rust_non_test_unwrap: moved unchanged; `new` cannot fail, and this does only without a TLS backend
+            .expect("Failed to create HTTP client");
+        let limits = AnswerLimits::CONFIGURED;
+        Self::of(
+            Provider::Configured(client),
+            base_url,
+            Secret::new(api_key),
+            engine,
+            limits,
+        )
+    }
+
+    /// The client of a customer's key, or of any provider with a record. The
+    /// key goes out as `record` says, through `client` alone.
+    pub fn for_record(record: &ProviderRecord, key: Secret, client: GuardedClient) -> Self {
+        let provider = Provider::Recorded(client, Box::new(record.clone()));
+        let (address, engine) = (record.base_url.clone(), record.engine.clone());
+        Self::of(provider, address, key, engine, AnswerLimits::GUARDED)
+    }
+
+    fn of(
+        provider: Provider,
+        base_url: String,
+        api_key: Secret,
+        engine: Option<String>,
+        limits: AnswerLimits,
+    ) -> Self {
         Self {
-            // We keep a long timeout for the connection, but streaming ensures we don't hit it.
-            client: reqwest::Client::builder()
-                .timeout(AnswerLimits::CONFIGURED.whole)
-                .build()
-                .expect("Failed to create HTTP client"),
+            provider,
             base_url,
             api_key,
-            limits: AnswerLimits::CONFIGURED,
+            limits,
             semaphore: None,
             rate_limiter: None,
             engine,
@@ -108,6 +150,41 @@ impl OpenAICompatibleModel {
     pub fn with_answer_limits(mut self, limits: AnswerLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// A request to `url` that carries the key.
+    fn post(&self, url: &str) -> Result<RequestBuilder, LlmError> {
+        let key = self.api_key.expose();
+        let (client, record) = match &self.provider {
+            Provider::Configured(client) => return Ok(client.post(url).bearer_auth(key)),
+            Provider::Recorded(client, record) => (client, record),
+        };
+        let request = client.request(reqwest::Method::POST, url)?;
+        let keyed = record.keyed(request, key);
+        keyed.map_err(|e| LlmError::Other(Box::new(e)))
+    }
+
+    /// Whether errors and log lines may quote what the provider wrote.
+    fn quotes(&self) -> bool {
+        matches!(self.provider, Provider::Configured(_))
+    }
+
+    /// `error` as this provider's errors are told: whole, or without the
+    /// provider's words.
+    fn told(&self, error: LlmError) -> LlmError {
+        match error {
+            error if self.quotes() => error,
+            LlmError::BadRequest { status, body } => LlmError::BadRequest {
+                status,
+                body: known_phrases(&body),
+            },
+            LlmError::Api { status, body } => LlmError::Api {
+                status,
+                body: known_phrases(&body),
+            },
+            LlmError::Parse(_) => LlmError::Parse("the answer has another form".into()),
+            error => error,
+        }
     }
 
     pub fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
@@ -300,9 +377,7 @@ impl AiModel for OpenAICompatibleModel {
 
             // Manually build request to include patched body
             let request = self
-                .client
-                .post(&endpoint)
-                .bearer_auth(&self.api_key)
+                .post(&endpoint)?
                 .header("Content-Type", "application/json")
                 .body(request_body.clone());
             let answer = Answer::to(request, &self.limits, use_streaming).await?;
@@ -503,7 +578,7 @@ impl AiModel for OpenAICompatibleModel {
                     // from Display, recoverable via detail().
                     LlmError::Api { status: code, body }
                 };
-                return Err(err);
+                return Err(self.told(err));
             }
 
             let provider_backend = answer
@@ -519,7 +594,8 @@ impl AiModel for OpenAICompatibleModel {
             let body = answer.text().await?;
             // `parse_response` already returns `LlmError`; propagate
             // via `?` so the caller sees the original variant.
-            let chat_response = strategy.parse_response(&body).await?;
+            let parsed = strategy.parse_response(&body).await;
+            let chat_response = parsed.map_err(|e| self.told(e))?;
             let calls = chat_response.choices.iter();
             for call in calls
                 .filter_map(|c| c.message.tool_calls.as_ref())
@@ -572,6 +648,8 @@ impl AiModel for OpenAICompatibleModel {
         let mut provider_usage = ProviderUsage::default();
 
         // Simple SSE parser loop
+        let quotes = self.quotes();
+        let mut unread = 0u64;
         let mut done = false;
         'stream_loop: while let Some(lines) = answer.lines().await? {
             for line in lines {
@@ -580,7 +658,9 @@ impl AiModel for OpenAICompatibleModel {
                 }
 
                 if let Some(data) = line.strip_prefix("data: ") {
-                    tracing::debug!("Stream Chunk: {}", data);
+                    if quotes {
+                        tracing::debug!("Stream Chunk: {}", data);
+                    }
 
                     if data == "[DONE]" {
                         tracing::debug!("Stream finished with [DONE]");
@@ -593,19 +673,22 @@ impl AiModel for OpenAICompatibleModel {
                         && let Some(usage_val) = json_val.get("usage")
                         && !usage_val.is_null()
                     {
-                        info!(
-                            "CreateChatCompletionStreamResponse: Found usage in stream chunk: {:?}",
-                            usage_val
-                        );
+                        if quotes {
+                            info!(
+                                "CreateChatCompletionStreamResponse: Found usage in stream chunk: {:?}",
+                                usage_val
+                            );
+                        }
                         provider_usage = strategy.provider_usage(&json_val);
                         if let Ok(parsed_usage) = serde_json::from_value(usage_val.clone()) {
                             usage = Some(parsed_usage);
-                        } else {
+                        } else if quotes {
                             warn!("Failed to deserialize usage object: {:?}", usage_val);
                         }
                     }
 
                     match crate::llms::parse_stream_chunk(data) {
+                        Err(_) if !quotes => unread += 1,
                         Err(e) => {
                             warn!("Failed to parse stream chunk: {}. Data: {}", e, data);
                         }
@@ -727,6 +810,10 @@ impl AiModel for OpenAICompatibleModel {
             }
         }
 
+        if unread > 0 {
+            warn!(agent = %agent.name, unread, "parts of a streamed answer were not readable");
+        }
+
         // Reconstruct final response
         let tool_calls = if tool_calls_map.is_empty() {
             None
@@ -771,7 +858,7 @@ impl AiModel for OpenAICompatibleModel {
             system_fingerprint,
         };
 
-        if tracing::enabled!(tracing::Level::DEBUG) {
+        if quotes && tracing::enabled!(tracing::Level::DEBUG) {
             let body = serde_json::to_string(&final_response).unwrap_or_default();
             debug!("Final Accumulated Response: {}", body);
         }
@@ -876,6 +963,29 @@ fn rename_max_tokens_key(request_json: &mut serde_json::Value) {
 /// operator's choice, not a retry.
 fn refuses_tools_on_this_endpoint(body: &str) -> bool {
     body.contains("Function tools") && body.contains("not supported")
+}
+
+/// What is told of a refusal in place of its text: the phrases in it that the
+/// client, the agent or its worker acts on.
+fn known_phrases(body: &str) -> String {
+    const PHRASES: [&str; 10] = [
+        "tool_choice",
+        "forced function calling",
+        "all search tools",
+        "multiple tools",
+        "supported",
+        "model_not_found",
+        "model not found",
+        "does not exist",
+        "no such model",
+        "no longer available",
+    ];
+    let body = body.to_ascii_lowercase();
+    let known: Vec<_> = PHRASES.into_iter().filter(|p| body.contains(p)).collect();
+    format!(
+        "the provider's text is withheld; it says: [{}]",
+        known.join(", ")
+    )
 }
 
 /// Shape a prepared request the way this model has said it wants one.
@@ -1258,7 +1368,7 @@ mod tests {
             None,
         );
         assert_eq!(model.base_url, "https://api.example.com");
-        assert_eq!(model.api_key, "test-key");
+        assert_eq!(model.api_key.expose(), "test-key");
         assert!(model.engine.is_none());
         assert!(model.semaphore.is_none());
         assert!(model.rate_limiter.is_none());

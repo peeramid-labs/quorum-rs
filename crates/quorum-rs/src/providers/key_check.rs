@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use reqwest::header::HeaderValue;
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
 
@@ -136,19 +135,9 @@ impl KeyCheck<'_> {
     ) -> Result<Response, KeyFault> {
         let provider = &self.record.name;
         let url = format!("{}{path}", self.record.base_url);
-        let mut request = (self.start)(method, &url).ok_or(KeyFault::Unreachable)?;
-        let key = self.key.trim();
-        if !key.is_empty() {
-            let sent = &self.record.key;
-            let text = sent.scheme.as_ref().map(|s| format!("{s} {key}"));
-            let mut value = HeaderValue::from_str(text.as_deref().unwrap_or(key))
-                .map_err(|_| KeyFault::Refused)?;
-            value.set_sensitive(true);
-            request = request.header(&sent.header, value);
-        }
-        for (name, value) in &self.record.headers {
-            request = request.header(name, value);
-        }
+        let request = (self.start)(method, &url).ok_or(KeyFault::Unreachable)?;
+        let keyed = self.record.keyed(request, self.key);
+        let request = keyed.map_err(|_| KeyFault::Refused)?;
         let answer = fill(request).send().await.map_err(|e| {
             tracing::warn!(%provider, timeout = e.is_timeout(), "the provider did not answer");
             KeyFault::Unreachable

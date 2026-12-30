@@ -149,9 +149,13 @@ A provider record states how one provider is reached: its address, the header it
 
 The caller passes in how a request starts, so an address a person typed goes through a client that vets it; that client must follow no redirect. `Bounds` caps the bytes, pages and time spent on one provider. What the provider wrote is in no error and no log line, since it may quote the key.
 
+## A provider with a record
+
+`OpenAICompatibleModel::for_record(record, key, client)` is the model client of a customer's key, and of any provider with a record. The key goes out as the record says, on the `GuardedClient` it is given, which vets the address at every connection and follows no redirect. The key is a `Secret`, and no constructor pairs a record with a plain HTTP client. What the provider writes may quote the key, so errors and log lines leave it out and an error's detail names only the known phrases the agent acts on, such as `tool_choice`. A name that does not resolve is a transport error, which the agent tries again; an address that is not allowed is not.
+
 ## How much of an answer is taken
 
-The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.
+The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `AnswerLimits::GUARDED` holds a provider with a record: it keeps less in memory and waits for an hour at most. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.
 
 ## Shared subprocess plumbing
 
