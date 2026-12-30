@@ -1,7 +1,7 @@
 //! The lease that lets one process at a time run an operator.
 //!
-//! The lease is an entry in a bucket that all operators share, under the
-//! operator's id. The broker drops it [`LEASE`] after it was last written, so
+//! The lease is an entry in a bucket of the operator's own, made with its other
+//! ones. The broker drops it [`LEASE`] after it was last written, so
 //! the clocks of the hosts play no part. A process that takes the lease writes
 //! it again every [`RENEW_INTERVAL`]. When it has had no renewal confirmed for
 //! [`STOP_AFTER`] it takes the lease for lost, before the broker drops it and
@@ -14,8 +14,7 @@ use async_nats::HeaderMap;
 use async_nats::jetstream::{
     self,
     context::{PublishError, PublishErrorKind},
-    kv,
-    stream::DirectGetErrorKind,
+    stream::LastRawMessageErrorKind,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -35,40 +34,15 @@ const _: () = assert!(
         && LEASE.as_secs() < crate::workers::TASK_ACK_WAIT.as_secs()
 );
 
-/// The bucket of the leases.
-pub fn lease_bucket(api_prefix: &str) -> String {
+/// The bucket of `operator`'s lease.
+pub fn lease_bucket(api_prefix: &str, operator: &str) -> String {
     let prefix = crate::nats_utils::sanitize_subject_component(api_prefix);
-    format!("{prefix}_operator_leases")
+    format!("{prefix}_operator_lease_{operator}")
 }
 
 /// The subject `operator`'s lease is written, renewed and released on.
 pub fn lease_subject(api_prefix: &str, operator: &str) -> String {
-    format!("$KV.{}.{operator}", lease_bucket(api_prefix))
-}
-
-/// The subjects `operator` publishes to for its lease: the one it writes and
-/// the one it reads its own entry with. Nothing else is needed once the bucket
-/// is there.
-pub fn lease_grants(api_prefix: &str, operator: &str) -> [String; 2] {
-    let subject = lease_subject(api_prefix, operator);
-    let read = format!(
-        "$JS.API.DIRECT.GET.KV_{}.{subject}",
-        lease_bucket(api_prefix)
-    );
-    [subject, read]
-}
-
-/// Makes the bucket of the leases when there is none. A process that may make
-/// streams does so when it first asks for a lease.
-pub async fn make_lease_bucket(js: &jetstream::Context, api_prefix: &str) -> anyhow::Result<()> {
-    let config = kv::Config {
-        bucket: lease_bucket(api_prefix),
-        description: "The process that runs each operator".to_string(),
-        max_age: LEASE,
-        ..Default::default()
-    };
-    crate::nats_utils::ensure_kv_bucket(js, config).await?;
-    Ok(())
+    format!("$KV.{}.lease", lease_bucket(api_prefix, operator))
 }
 
 /// The process no longer runs its operator, and another one may.
@@ -147,12 +121,7 @@ impl OperatorLease {
             if tries == 2 {
                 return Err(nats(failed));
             }
-            self.replaces = if failed.kind() == PublishErrorKind::StreamNotFound {
-                let made = make_lease_bucket(&self.js, &self.api_prefix).await;
-                made.map(|()| 0).map_err(nats)?
-            } else {
-                self.read().await?
-            };
+            self.replaces = self.read().await?;
         }
     }
 
@@ -170,11 +139,13 @@ impl OperatorLease {
     /// that of a released one, or that of this process's own, left by a write
     /// whose confirmation was lost.
     async fn read(&self) -> Result<u64, LeaseError> {
-        let bucket = format!("KV_{}", lease_bucket(&self.api_prefix));
+        let bucket = format!("KV_{}", lease_bucket(&self.api_prefix, &self.operator));
         let stream = self.js.get_stream_no_info(bucket).await.map_err(nats)?;
         let subject = lease_subject(&self.api_prefix, &self.operator);
-        let entry = match stream.direct_get_last_for_subject(subject).await {
-            Err(e) if e.kind() == DirectGetErrorKind::NotFound => return Ok(0),
+        // The broker answers with a message of its own that holds the entry. A
+        // direct read would answer with the entry alone.
+        let entry = match stream.get_last_raw_message_by_subject(&subject).await {
+            Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(0),
             entry => entry.map_err(nats)?,
         };
         let held: LeaseEntry = serde_json::from_slice(&entry.payload).map_err(nats)?;

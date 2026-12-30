@@ -6,6 +6,7 @@ use async_nats::jetstream::{self, kv};
 use async_trait::async_trait;
 use futures::StreamExt;
 use quorum_rs::agents::{AgentContext, Evaluation, NsedAgent, Proposal};
+use quorum_rs::operator_lease::lease_bucket;
 use quorum_rs::workers::NatsNsedWorker;
 use serial_test::serial;
 use std::time::Duration;
@@ -174,13 +175,14 @@ async fn a_hundred_more_agents_of_an_operator_make_no_stream() {
         names.into_iter().filter(|n| n.contains(&uid)).count()
     };
     let first = worker(&uid, &format!("{operator}.first")).await;
-    assert_eq!(streams().await, 2);
+    assert_eq!(streams().await, 3);
     let mut more = Vec::new();
     for n in 0..100 {
         more.push(worker(&uid, &format!("{operator}.agent-{n}")).await);
     }
-    assert_eq!(streams().await, 2);
+    assert_eq!(streams().await, 3);
     drop((first, more));
     cleanup_kv_bucket(&js, &format!("nsed_proc_{operator}")).await;
     cleanup_kv_bucket(&js, &format!("nsed_local_mem_{operator}")).await;
+    cleanup_kv_bucket(&js, &lease_bucket(&api_prefix(&uid), &operator)).await;
 }

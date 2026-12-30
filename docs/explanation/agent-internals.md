@@ -385,6 +385,12 @@ asked for. A cost the provider reports is billed in place of the estimate.
 durable consumer, `agent_{operator}`, which reads `{prefix}.*.task.{operator}.>`.
 Each agent runs a task as described above.
 
+- The worker's credential allows what `operator_grants` lists and no making of
+  streams, so whoever grants it makes the operator's buckets first, with
+  `make_operator_buckets`. The worker opens them when it connects, and a missing
+  one is an error that names it. On a connection without a credential, such as a
+  broker on a developer's own machine, the worker makes them itself: starting it
+  is the one step.
 - One process at a time runs an operator. It takes a lease before it reads a task
   or sends the list, and renews it every 5 seconds. Another process waits and
   takes over about 25 seconds after the first is gone, or about 5 seconds when
@@ -399,8 +405,12 @@ Each agent runs a task as described above.
 - Up to `OPERATOR_TASKS_AT_ONCE` (1,000) tasks of all agents and jobs run side by
   side; `WorkerConfig::max_concurrent_jobs` sets another number. The broker holds
   the next task back until one is answered.
-- The worker reads no job manifests. An agent accepts a job, as in step 3, when
-  its first task of that job arrives.
+- The worker reads no job manifests. An agent accepts a job on
+  `{api_prefix}.jobs.ack.{job}.{operator}.{agent}` when its first task of that job
+  arrives.
+- An operator's agent sends no `agent_accepted` and no `agent_working` event: their
+  subject names no agent, so with the right to send them one operator could speak
+  for another.
 - One subscription hears that a job was stopped, and one takes the direct calls
   to all agents.
 - The agents are announced in [one list](../reference/agent-identity.md#the-list-of-an-operators-agents),

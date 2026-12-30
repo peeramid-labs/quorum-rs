@@ -21,6 +21,7 @@ use crate::agents::{
     PersistenceStore, ProposalRecord, UserToolHandlerTrait,
 };
 use crate::nats_utils::{NatsAuth, connect_nats_as, ensure_kv_bucket, sanitize_subject_component};
+use crate::operator_grants::open_operator_buckets;
 use crate::operator_key::OperatorKey;
 use crate::participant_id::ParticipantId;
 use crate::providers::{Availability, ModelAvailability};
@@ -30,7 +31,7 @@ use crate::telemetry::{TaskFailureClass, TelemetryEmitterMux};
 
 use anyhow::{Context, Result};
 use async_nats::connection::State as NatsState;
-use async_nats::jetstream::{self, consumer::PullConsumer, kv};
+use async_nats::jetstream::{self, consumer::PullConsumer, context::ConsumerInfoErrorKind, kv};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -519,6 +520,12 @@ impl NatsNsedWorker {
 
         info!("🍃 NATS Leaf Worker Connected: {}", agent_id);
 
+        if let Some(operator) = participant.operator() {
+            let (handled, notes) = open_operator_buckets(&js, &config, operator).await?;
+            let connection = (nats, js, handled, notes);
+            return Self::on_connection(agent, agent_config, config, telemetry, connection);
+        }
+
         let processed_bucket_name = participant.processed_bucket();
         let processed_kv = ensure_kv_bucket(
             &js,
@@ -928,19 +935,22 @@ impl NatsNsedWorker {
         AgentEvent::now(self.agent_id.clone(), kind)
     }
 
-    /// The consumer of the tasks on `task_filter`, and the stream it reads.
+    /// The consumer of the tasks on `task_filter`, and the stream it reads. It
+    /// does not ask for the stream's info, which names every job and agent.
     async fn task_consumer(
         &self,
         task_filter: String,
-    ) -> Result<(jetstream::stream::Stream, PullConsumer)> {
+    ) -> Result<(jetstream::stream::Stream<()>, PullConsumer)> {
         // Wait for the stream to be created by the orchestrator
         let stream = {
+            let stream = self.js.get_stream_no_info(&self.config.stream_name).await?;
             let max_attempts = 10;
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                match self.js.get_stream(&self.config.stream_name).await {
-                    Ok(s) => break s,
+                match stream.consumer_info(&self.config.consumer_name).await {
+                    Ok(_) => break stream,
+                    Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => break stream,
                     Err(e) => {
                         if attempt >= max_attempts {
                             return Err(anyhow::anyhow!(
@@ -965,7 +975,10 @@ impl NatsNsedWorker {
 
         // Ensure the agent-scoped event log exists (24h retention). Best-effort:
         // a failure here must not stop the worker from serving tasks.
-        if let Err(e) = AgentEventStore::ensure_stream(&self.js).await {
+        // Who makes an operator's buckets makes it too.
+        if self.participant.operator().is_none()
+            && let Err(e) = AgentEventStore::ensure_stream(&self.js).await
+        {
             warn!(
                 "agent event log unavailable (dashboard history disabled): {}",
                 e
@@ -1290,6 +1303,18 @@ impl NatsNsedWorker {
         Ok(())
     }
 
+    /// Tells whoever watches `job` of `event`. An operator's agent does not: the
+    /// subject names no agent, so its credential does not allow it.
+    async fn tell_job(&self, job: &str, event: &str, payload: &serde_json::Value) -> Result<()> {
+        if self.participant.operator().is_none() {
+            let prefix = &self.config.subject_prefix;
+            let subject = format!("{prefix}.{job}.result.event.{event}");
+            let payload = serde_json::to_vec(payload)?;
+            self.nats.publish(subject, payload.into()).await?;
+        }
+        Ok(())
+    }
+
     /// Says that this agent is in the job, when the manifest names it.
     async fn join(&self, manifest: &JobManifest) -> Result<()> {
         if manifest.agents.contains(&self.agent_id) {
@@ -1319,17 +1344,12 @@ impl NatsNsedWorker {
 
             self.nats.publish(ack_subject, ack_payload.into()).await?;
 
-            let event_subject = format!(
-                "{}.{}.result.event.agent_accepted",
-                self.config.subject_prefix, manifest.job_id
-            );
             let event_payload = serde_json::json!({
                 "agent_id": self.agent_id,
                 "status": "Online",
                 "role": "Generalist"
             });
-            self.nats
-                .publish(event_subject, serde_json::to_vec(&event_payload)?.into())
+            self.tell_job(&manifest.job_id, "agent_accepted", &event_payload)
                 .await?;
 
             // Push to dashboard event log
@@ -1772,10 +1792,6 @@ impl NatsNsedWorker {
         }
 
         // Publish "agent_working" event
-        let work_start_subject = format!(
-            "{}.{}.result.event.agent_working",
-            self.config.subject_prefix, session_id
-        );
         let work_start_payload = serde_json::json!({
             "agent_id": self.agent_id,
             "round": context.round_number,
@@ -1783,11 +1799,7 @@ impl NatsNsedWorker {
             "status": "Thinking"
         });
         if let Err(e) = self
-            .nats
-            .publish(
-                work_start_subject,
-                serde_json::to_vec(&work_start_payload)?.into(),
-            )
+            .tell_job(&session_id, "agent_working", &work_start_payload)
             .await
         {
             warn!("Failed to publish work start event: {}", e);

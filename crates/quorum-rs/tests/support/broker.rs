@@ -1,10 +1,8 @@
-//! Without the bucket of leases, which an orchestrator makes, an operator's
-//! worker waits for ever.
+//! A broker of the test's own that lets everybody do everything.
 
 use std::time::Duration;
 
 use async_nats::jetstream::{self, stream};
-use quorum_rs::operator_lease::make_lease_bucket;
 use quorum_rs::workers::WorkerConfig;
 
 pub const STREAM: &str = "jobs";
@@ -53,7 +51,6 @@ pub async fn broker() -> Option<Broker> {
             };
             let js = jetstream::new(client);
             js.create_stream(jobs).await.unwrap();
-            make_lease_bucket(&js, API).await.unwrap();
             return Some(broker);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

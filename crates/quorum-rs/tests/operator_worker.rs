@@ -8,10 +8,11 @@ use quorum_rs::agents::{
     AgentConfig, AgentContext, ChatCapable, Evaluation, NsedAgent, PersistenceStore, Proposal,
 };
 use quorum_rs::nats_utils::inbox_prefix;
+use quorum_rs::operator_grants::make_operator_buckets;
 use quorum_rs::operator_key::{KeyAlgorithms, OperatorKey};
 use quorum_rs::operator_lease::{
     LEASE, LeaseError, LeaseLost, OperatorLease, RENEW_INTERVAL, STOP_AFTER, lease_bucket,
-    lease_grants, lease_subject, make_lease_bucket,
+    lease_subject,
 };
 use quorum_rs::operator_list::{OperatorBeat, beat_subject, watch_lists};
 use quorum_rs::passthrough::{
@@ -355,10 +356,7 @@ async fn a_stop_reaches_every_agent_of_its_job_and_no_other_job() {
     };
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
-    let mut working = client
-        .subscribe("nsed.*.result.event.agent_working")
-        .await
-        .unwrap();
+    let mut working = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
     let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
     let agents = [("one", Does::Hang), ("two", Does::Hang)];
     let running = run(broker.operator(&agents).await);
@@ -488,6 +486,7 @@ async fn a_list_is_kept_before_a_beat_and_sent_again_when_the_broker_lost_it() {
     broker.stop();
     assert!(broker.start("second").await);
     let js = jetstream::new(broker.client().await);
+    make_operator_buckets(&js, API, key().id()).await.unwrap();
     let mut lists = Box::pin(watch_lists(&js, API).await.unwrap());
     let again = tokio::time::timeout(WAIT * 2, lists.next())
         .await
@@ -543,10 +542,6 @@ async fn an_agent_says_once_per_job_that_it_is_in_it() {
     };
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
-    let mut accepted = client
-        .subscribe("nsed.*.result.event.agent_accepted")
-        .await
-        .unwrap();
     let mut acks = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
     let agents = [("one", Does::Answer), ("two", Does::Answer)];
     let running = run(broker.operator(&agents).await);
@@ -558,23 +553,15 @@ async fn an_agent_says_once_per_job_that_it_is_in_it() {
         give_task(&js, job, agent, round).await;
     }
 
-    let mut said = HashSet::new();
     let mut acked = HashSet::new();
     for _ in tasks {
-        let (subject, event) = next(&mut accepted, WAIT).await;
-        said.insert((subject, event["agent_id"].as_str().unwrap().to_string()));
         let (subject, ack) = next(&mut acks, WAIT).await;
         assert_eq!(ack["status"], "Accepted");
         acked.insert(subject);
     }
-    let event = |(job, agent, _)| {
-        let subject = format!("nsed.{job}.result.event.agent_accepted");
-        (subject, id(agent))
-    };
-    assert_eq!(said, tasks.map(event).into());
     let ack = |(job, agent, _)| format!("{API}.jobs.ack.{job}.{}", id(agent));
     assert_eq!(acked, tasks.map(ack).into());
-    let more = tokio::time::timeout(Duration::from_secs(1), accepted.next()).await;
+    let more = tokio::time::timeout(Duration::from_secs(1), acks.next()).await;
     assert!(
         more.is_err(),
         "said again, or for an unlisted agent: {more:?}"
@@ -589,10 +576,7 @@ async fn a_task_a_killed_process_held_is_answered_once_by_the_next_one() {
     };
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
-    let mut working = client
-        .subscribe("nsed.*.result.event.agent_working")
-        .await
-        .unwrap();
+    let mut working = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
     let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
 
     // A runtime of its own, so that dropping it ends the running task too.
@@ -754,10 +738,7 @@ async fn a_process_cut_off_stops_before_its_lease_lapses_and_its_task_is_answere
     };
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
-    let mut working = client
-        .subscribe("nsed.*.result.event.agent_working")
-        .await
-        .unwrap();
+    let mut working = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
     let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
     let cable = Cable::to(&broker).await;
     let first = operator(cable.config(&broker), &[("one", Does::Hang)]).await;
@@ -793,82 +774,25 @@ async fn a_renewal_whose_confirmation_was_lost_does_not_end_the_lease() {
         return;
     };
     let js = jetstream::new(broker.client().await);
+    make_operator_buckets(&js, API, key().id()).await.unwrap();
     let mut mine = lease(&js);
     mine.hold().await.unwrap();
     // The broker took the same entry again and this process has not heard.
-    let entries = js.get_key_value(lease_bucket(API)).await.unwrap();
-    let entry = entries.get(key().id()).await.unwrap().unwrap();
-    entries.put(key().id(), entry).await.unwrap();
+    let bucket = lease_bucket(API, key().id());
+    let entries = js.get_key_value(bucket).await.unwrap();
+    let entry = entries.get("lease").await.unwrap().unwrap();
+    entries.put("lease", entry).await.unwrap();
 
     mine.hold().await.unwrap();
     let other = lease(&js).hold().await;
     assert!(matches!(other, Err(LeaseError::Held { .. })), "{other:?}");
 }
 
-#[tokio::test]
-async fn an_operator_needs_its_two_subjects_alone_and_reads_no_other_s_host() {
-    let Some(broker) = broker().await else {
-        return;
-    };
-    let js = jetstream::new(broker.client().await);
-    make_lease_bucket(&js, API).await.unwrap();
-    OperatorLease::new(js, API, "other").hold().await.unwrap();
-
-    let allow = format!("{:?}", lease_grants(API, key().id()));
-    let port = free_port();
-    let conf = broker.dir.path().join("narrow.conf");
-    let store = broker.dir.path().join("first");
-    std::fs::write(
-        &conf,
-        format!(
-            "listen: \"127.0.0.1:{port}\"\njetstream {{ store_dir: {store:?} }}\n\
-             authorization {{ users: [{{ user: op, password: op, permissions: {{ \
-             publish: {allow}, subscribe: [\"_INBOX.>\"] }} }}] }}\n"
-        ),
-    )
-    .unwrap();
-    // The same store under a server that holds the operator to its grants.
-    let mut broker = broker;
-    broker.stop();
-    broker.port = port;
-    broker.child = Some(
-        std::process::Command::new("nats-server")
-            .arg("-c")
-            .arg(&conf)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let mut narrow = None;
-    for _ in 0..100 {
-        let options = async_nats::ConnectOptions::with_user_and_password("op".into(), "op".into());
-        narrow = options.connect(broker.url()).await.ok();
-        if narrow.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut js = jetstream::new(narrow.expect("a connection"));
-    js.set_timeout(Duration::from_secs(1));
-
-    let mut own = lease(&js);
-    own.hold().await.unwrap();
-    own.hold().await.unwrap();
-    let second = lease(&js).hold().await;
-    assert!(matches!(second, Err(LeaseError::Held { .. })), "{second:?}");
-    // Neither written nor read, so its host is not told.
-    let other = OperatorLease::new(js, API, "other").hold().await;
-    assert!(matches!(other, Err(LeaseError::Nats(_))), "{other:?}");
-}
-
 #[test]
 fn the_names_a_credential_holds_are_fixed() {
-    assert_eq!(lease_bucket("a.b"), "a_b_operator_leases");
+    assert_eq!(lease_bucket("a.b", "acme"), "a_b_operator_lease_acme");
     let subject = lease_subject("api", "acme");
-    assert_eq!(subject, "$KV.api_operator_leases.acme");
-    let read = "$JS.API.DIRECT.GET.KV_api_operator_leases.$KV.api_operator_leases.acme";
-    assert_eq!(lease_grants("api", "acme"), [subject, read.to_string()]);
+    assert_eq!(subject, "$KV.api_operator_lease_acme.lease");
 }
 
 #[tokio::test]
@@ -878,10 +802,7 @@ async fn a_process_that_is_shut_down_lets_the_next_one_take_over_at_once() {
     };
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
-    let mut working = client
-        .subscribe("nsed.*.result.event.agent_working")
-        .await
-        .unwrap();
+    let mut working = client.subscribe(format!("{API}.jobs.ack.>")).await.unwrap();
     let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
     let mut lists = Box::pin(watch_lists(&js, API).await.unwrap());
     let shutdown = CancellationToken::new();
@@ -913,6 +834,7 @@ async fn a_process_that_waits_for_the_lease_can_be_shut_down_and_releases_no_oth
         return;
     };
     let js = jetstream::new(broker.client().await);
+    make_operator_buckets(&js, API, key().id()).await.unwrap();
     lease(&js).hold().await.unwrap();
     let shutdown = CancellationToken::new();
     let (waiting, signal) = (broker.operator(&[]).await, shutdown.clone());
