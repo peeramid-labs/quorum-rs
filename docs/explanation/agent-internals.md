@@ -371,6 +371,24 @@ asked for. A cost the provider reports is billed in place of the estimate.
    - Runs `propose` or `evaluate` based on the action in the subject
    - Publishes result (or `agent_error` on failure)
 
+### The worker of an operator
+
+`OperatorWorker` serves every agent of one operator over one connection and one
+durable consumer, `agent_{operator}`, which reads `{prefix}.*.task.{operator}.>`.
+Each agent runs a task as described above.
+
+- A task goes to the agent its subject names. An agent that the operator does not
+  have, or that is paused, fails its task at once with an `agent_error` event and
+  the round's `.failed` marker.
+- Up to `OPERATOR_TASKS_AT_ONCE` (1,000) tasks of all agents and jobs run side by
+  side; `WorkerConfig::max_concurrent_jobs` sets another number. The broker holds
+  the next task back until one is answered.
+- One subscription hears that a job was stopped, and one takes the direct calls
+  to all agents.
+- A task whose process died comes again after 30 seconds and is answered by the
+  process that runs then. If the first one died after it sent the answer and
+  before the broker heard that the task was done, the task is answered twice.
+
 ## Status Dashboard & Event Log
 
 The `status` module provides real-time agent monitoring, gated behind the `status-server` feature flag.

@@ -11,7 +11,10 @@
 //! - [`UserToolHandlerFactory`] — inject per-task user tool handlers
 
 pub mod buffer;
+mod operator;
 mod stop;
+
+pub use operator::{OPERATOR_TASKS_AT_ONCE, OperatorWorker};
 
 use crate::agents::{
     AgentConfig, AgentContext, AgentHeartbeat, AgentLiveStatus, ChatCapable, NsedAgent,
@@ -27,7 +30,7 @@ use crate::telemetry::{TaskFailureClass, TelemetryEmitterMux};
 
 use anyhow::{Context, Result};
 use async_nats::connection::State as NatsState;
-use async_nats::jetstream::{self, kv};
+use async_nats::jetstream::{self, consumer::PullConsumer, kv};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -472,6 +475,9 @@ pub struct NatsNsedWorker {
     job_complete_mw: Option<Arc<crate::middleware::pipeline::MiddlewarePipeline>>,
 }
 
+/// A connection with the bucket of handled tasks and the bucket of notes.
+type Connection = (async_nats::Client, jetstream::Context, kv::Store, kv::Store);
+
 impl NatsNsedWorker {
     /// Creates a new worker, connecting to NATS and initializing KV buckets.
     pub async fn new(
@@ -499,7 +505,9 @@ impl NatsNsedWorker {
     ) -> Result<Self> {
         let agent_id = agent.name();
         let participant: ParticipantId = agent_id.parse()?;
-        let nats = connect_nats_as(&config.nats_url, config.nats_auth.as_ref(), &agent_id).await?;
+        // The agents of one operator take their answers on its inbox.
+        let inbox = participant.operator().unwrap_or(&agent_id);
+        let nats = connect_nats_as(&config.nats_url, config.nats_auth.as_ref(), inbox).await?;
         let js = jetstream::new(nats.clone());
 
         info!("🍃 NATS Leaf Worker Connected: {}", agent_id);
@@ -543,6 +551,20 @@ impl NatsNsedWorker {
             "🔒 Initialized Sovereign KV Stores: {} & {}",
             processed_bucket_name, scratchpad_bucket_name
         );
+        let connection = (nats, js, processed_kv, scratchpad_kv);
+        Self::on_connection(agent, agent_config, config, telemetry, connection)
+    }
+
+    /// A worker for `agent` on a connection and buckets that are open already.
+    fn on_connection(
+        agent: Arc<dyn NsedAgent>,
+        agent_config: AgentConfig,
+        config: WorkerConfig,
+        telemetry: Option<TelemetryEmitterMux>,
+        (nats, js, processed_kv, scratchpad_kv): Connection,
+    ) -> Result<Self> {
+        let agent_id = agent.name();
+        let participant: ParticipantId = agent_id.parse()?;
 
         // Build the middleware pipelines once. `None` when a hook point has no
         // entries, so the hot path stays untouched for agents without middleware.
@@ -898,12 +920,11 @@ impl NatsNsedWorker {
         AgentEvent::now(self.agent_id.clone(), kind)
     }
 
-    /// Runs the worker loop, consuming messages from the task and manifest
-    /// consumers until the streams close or an unrecoverable error occurs.
-    pub async fn run(&self) -> Result<()> {
-        let prefix = &self.config.subject_prefix;
-        let task_filter = format!("{}.*.task.{}.*", prefix, self.agent_id);
-
+    /// The consumer of the tasks on `task_filter`, and the stream it reads.
+    async fn task_consumer(
+        &self,
+        task_filter: String,
+    ) -> Result<(jetstream::stream::Stream, PullConsumer)> {
         // Wait for the stream to be created by the orchestrator
         let stream = {
             let max_attempts = 10;
@@ -964,6 +985,15 @@ impl NatsNsedWorker {
                 },
             )
             .await?;
+        Ok((stream, task_consumer))
+    }
+
+    /// Runs the worker loop, consuming messages from the task and manifest
+    /// consumers until the streams close or an unrecoverable error occurs.
+    pub async fn run(&self) -> Result<()> {
+        let prefix = &self.config.subject_prefix;
+        let task_filter = format!("{}.*.task.{}.*", prefix, self.agent_id);
+        let (stream, task_consumer) = self.task_consumer(task_filter).await?;
 
         // Manifest consumer (broadcast to all agents)
         let manifest_consumer_name = self.participant.manifest_consumer();
