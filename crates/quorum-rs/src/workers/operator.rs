@@ -2,12 +2,14 @@
 
 use super::*;
 use crate::agents::{Evaluation, Proposal};
+use crate::operator_lease::OperatorLease;
 use crate::operator_list::{
     ListError, OperatorBeat, OperatorList, next_revision, send_beat, send_list,
 };
 use async_nats::Subscriber;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+use tokio::task::JoinSet;
 
 /// Tasks an operator's agents work on at once, over all jobs, unless
 /// [`WorkerConfig::max_concurrent_jobs`] says otherwise. The broker holds the
@@ -108,10 +110,28 @@ impl OperatorWorker {
         Ok(())
     }
 
-    /// Announces and serves the agents until it is dropped. It ends with an
-    /// error when the broker takes no subscription, or when the list can never
-    /// be sent, for one because it is too large.
+    /// Waits for the operator's lease, then announces and serves the agents
+    /// until it is dropped, which drops their tasks too.
+    ///
+    /// It ends with a [`LeaseLost`], which `downcast_ref` finds in the error,
+    /// when it could not renew the lease in time. Its tasks are dropped without
+    /// an answer, and the process must end now, because its connection may
+    /// still hold answers that would go out late. It ends with another error
+    /// when the broker takes no subscription, or when the list can never be
+    /// sent, for one because it is too large.
+    ///
+    /// [`LeaseLost`]: crate::operator_lease::LeaseLost
     pub async fn run(&self) -> Result<()> {
+        let api_prefix = &self.base.config.api_prefix;
+        let mut lease = OperatorLease::new(self.base.js.clone(), api_prefix, self.key.id());
+        lease.take().await;
+        tokio::select! {
+            lost = lease.keep() => Err(lost.into()),
+            ended = self.run_agents() => ended,
+        }
+    }
+
+    async fn run_agents(&self) -> Result<()> {
         let prefix = &self.base.config.subject_prefix;
         let nats = &self.base.nats;
         let stops = nats
@@ -177,8 +197,10 @@ impl OperatorWorker {
     }
 
     async fn serve(&self, mut stops: Subscriber, mut calls: Subscriber) {
+        // The tasks at work are dropped with it.
+        let mut running = JoinSet::new();
         loop {
-            if let Err(e) = self.serve_tasks(&mut stops, &mut calls).await {
+            if let Err(e) = self.serve_tasks(&mut stops, &mut calls, &mut running).await {
                 warn!(
                     operator = self.key.id(),
                     "tasks not read, trying again: {e}"
@@ -188,7 +210,12 @@ impl OperatorWorker {
         }
     }
 
-    async fn serve_tasks(&self, stops: &mut Subscriber, calls: &mut Subscriber) -> Result<()> {
+    async fn serve_tasks(
+        &self,
+        stops: &mut Subscriber,
+        calls: &mut Subscriber,
+        running: &mut JoinSet<()>,
+    ) -> Result<()> {
         let prefix = &self.base.config.subject_prefix;
         let filter = format!("{prefix}.*.task.{}.>", self.key.id());
         let (_, consumer) = self.base.task_consumer(filter).await?;
@@ -196,7 +223,7 @@ impl OperatorWorker {
         loop {
             tokio::select! {
                 task = tasks.next() => match task {
-                    Some(task) => self.start(task?),
+                    Some(task) => self.start(task?, running),
                     None => anyhow::bail!("the consumer closed"),
                 },
                 Some(stop) = stops.next() => {
@@ -206,18 +233,19 @@ impl OperatorWorker {
                 }
                 Some(call) = calls.next() => {
                     let worker = self.agent(agent_of(&call.subject));
-                    tokio::spawn(async move { worker.handle_passthrough(call).await });
+                    running.spawn(async move { worker.handle_passthrough(call).await });
                 }
+                Some(_) = running.join_next() => {}
             }
         }
     }
 
-    fn start(&self, task: jetstream::Message) {
+    fn start(&self, task: jetstream::Message, running: &mut JoinSet<()>) {
         let name = agent_of(&task.subject);
         let worker = self.agent(name);
         let job = session_id_from_subject(&task.subject, &self.base.config.subject_prefix);
         let joins = self.agents.contains_key(name) && self.is_first_task(&job, name);
-        tokio::spawn(async move {
+        running.spawn(async move {
             if joins && !worker.stops.start(&job).token.is_cancelled() {
                 let manifest = JobManifest {
                     job_id: job,

@@ -377,6 +377,12 @@ asked for. A cost the provider reports is billed in place of the estimate.
 durable consumer, `agent_{operator}`, which reads `{prefix}.*.task.{operator}.>`.
 Each agent runs a task as described above.
 
+- One process at a time runs an operator. It takes a lease before it reads a task
+  or sends the list, and renews it every 5 seconds. Another process waits and
+  takes over about 25 seconds after the first is gone. A process that could not
+  renew for 15 seconds drops its tasks without an answer and `run` returns
+  `LeaseLost`; the process must then end. A broker that is away for longer ends
+  every operator's process.
 - A task goes to the agent its subject names. An agent that the operator does not
   have, or that is paused, fails its task at once with an `agent_error` event and
   the round's `.failed` marker.

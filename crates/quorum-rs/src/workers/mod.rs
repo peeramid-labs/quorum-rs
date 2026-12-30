@@ -39,6 +39,7 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -133,6 +134,10 @@ pub struct WorkerConfig {
     /// in seconds. Defaults to [`DEFAULT_STOPPED_JOB_RETENTION_SECS`].
     pub stopped_job_retention_secs: u64,
 }
+
+/// The broker gives a task out again this long after its worker last said that
+/// it is at work.
+pub const TASK_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Default for [`WorkerConfig::stopped_job_retention_secs`].
 pub const DEFAULT_STOPPED_JOB_RETENTION_SECS: u64 = 3600;
@@ -977,7 +982,7 @@ impl NatsNsedWorker {
                 jetstream::consumer::pull::Config {
                     durable_name: Some(self.config.consumer_name.clone()),
                     filter_subject: task_filter,
-                    ack_wait: std::time::Duration::from_secs(30), // short — heartbeats extend
+                    ack_wait: TASK_ACK_WAIT, // short — heartbeats extend
                     // Bound concurrent in-flight jobs for this agent (0 = unbounded).
                     // The server withholds the next task until an in-flight one acks.
                     max_ack_pending: self.config.max_ack_pending(),
@@ -1899,7 +1904,9 @@ impl NatsNsedWorker {
         // long LLM calls while keeping ack_wait short for fast crash recovery.
         let msg_heartbeat = msg.clone();
         let hb_session = session_id.clone();
-        let heartbeat_handle = tokio::spawn(async move {
+        // Ends with this task, also when the task is dropped, so that the broker
+        // gives the message out again.
+        let heartbeat_handle = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
             interval.tick().await; // skip immediate first tick
             loop {
@@ -1915,7 +1922,7 @@ impl NatsNsedWorker {
                     break;
                 }
             }
-        });
+        }));
 
         // before_prompt hook — transform the task before the agent builds its
         // prompt. Mutates `task_description` (which feeds the PromptSet). No-op

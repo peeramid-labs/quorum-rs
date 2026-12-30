@@ -9,6 +9,10 @@ use quorum_rs::agents::{
 };
 use quorum_rs::nats_utils::inbox_prefix;
 use quorum_rs::operator_key::{KeyAlgorithms, OperatorKey};
+use quorum_rs::operator_lease::{
+    LEASE, LeaseError, LeaseLost, OperatorLease, RENEW_INTERVAL, STOP_AFTER, lease_bucket,
+    lease_grants, lease_subject, make_lease_bucket,
+};
 use quorum_rs::operator_list::{OperatorBeat, beat_subject, watch_lists};
 use quorum_rs::passthrough::{
     PASSTHROUGH_SUBJECT_SUFFIX, PassthroughError, PassthroughMessage, PassthroughRequest,
@@ -634,4 +638,219 @@ async fn an_agent_is_added_once_under_its_operator_with_nothing_the_worker_ignor
     assert!(add(id("two"), capped, false).contains("max_concurrent_jobs"));
     assert!(add(id("two"), plain(), true).contains("response buffer"));
     assert_eq!(add(id("two"), plain(), false), "");
+}
+
+/// A way to the broker that can be cut: the connections stay open and nothing
+/// passes any more.
+struct Cable {
+    port: u16,
+    cut: tokio::sync::watch::Sender<bool>,
+}
+
+impl Cable {
+    async fn to(broker: &Broker) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cut, is_cut) = tokio::sync::watch::channel(false);
+        let to = broker.port;
+        tokio::spawn(async move {
+            while let Ok((near, _)) = listener.accept().await {
+                let far = tokio::net::TcpStream::connect(("127.0.0.1", to)).await;
+                let Ok(far) = far else { continue };
+                let (near_read, near_write) = near.into_split();
+                let (far_read, far_write) = far.into_split();
+                tokio::spawn(pass(near_read, far_write, is_cut.clone()));
+                tokio::spawn(pass(far_read, near_write, is_cut.clone()));
+            }
+        });
+        Self { port, cut }
+    }
+
+    fn config(&self, broker: &Broker) -> WorkerConfig {
+        WorkerConfig {
+            nats_url: format!("nats://127.0.0.1:{}", self.port),
+            ..broker.worker_config()
+        }
+    }
+}
+
+async fn pass(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut is_cut: tokio::sync::watch::Receiver<bool>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut bytes = vec![0; 64 * 1024];
+    while let Ok(read @ 1..) = from.read(&mut bytes).await {
+        if is_cut.wait_for(|cut| !cut).await.is_err() {
+            return;
+        }
+        if to.write_all(&bytes[..read]).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn lease(js: &jetstream::Context) -> OperatorLease {
+    OperatorLease::new(js.clone(), API, key().id())
+}
+
+/// The time in which another process takes over, with a little for a slow host.
+const TAKEOVER: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_second_process_does_nothing_until_the_first_is_killed_and_then_takes_over() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    let mut lists = Box::pin(watch_lists(&js, API).await.unwrap());
+    let first = run(broker.operator(&[("one", Does::Answer)]).await);
+    let list = tokio::time::timeout(WAIT, lists.next()).await;
+    let list = list.unwrap().unwrap().unwrap();
+
+    let second = run(broker.operator(&[("two", Does::Answer)]).await);
+    let longer_than_a_lease = LEASE + RENEW_INTERVAL;
+    let early = tokio::time::timeout(longer_than_a_lease, lists.next()).await;
+    assert!(early.is_err(), "announced beside the first: {early:?}");
+    give_task(&js, "job", "one", 1).await;
+    let refused = lease(&js).hold().await.unwrap_err();
+    let LeaseError::Held { host } = &refused else {
+        panic!("{refused}");
+    };
+    assert!(refused.to_string().contains(host.as_str()), "{refused}");
+
+    let killed = std::time::Instant::now();
+    first.abort();
+    let next = tokio::time::timeout(TAKEOVER, lists.next()).await;
+    let next = next.expect("a takeover").unwrap().unwrap();
+    println!("taken over after {:?}", killed.elapsed());
+    assert_eq!(next.agents[0].agent_id, "two");
+    assert!(next.revision > list.revision);
+    second.abort();
+}
+
+#[tokio::test]
+async fn a_process_cut_off_stops_before_its_lease_lapses_and_its_task_is_answered_once() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    let mut working = client
+        .subscribe("nsed.*.result.event.agent_working")
+        .await
+        .unwrap();
+    let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
+    let cable = Cable::to(&broker).await;
+    let first = operator(cable.config(&broker), &[("one", Does::Hang)]).await;
+    let first = run(first);
+    give_task(&js, "job", "one", 1).await;
+    next(&mut working, WAIT).await;
+    let second = run(broker.operator(&[("one", Does::Answer)]).await);
+
+    let cut = std::time::Instant::now();
+    cable.cut.send(true).unwrap();
+    let ended = tokio::time::timeout(LEASE, first).await;
+    let ended = ended.expect("ends before the lease lapses");
+    println!("stopped after {:?}", cut.elapsed());
+    assert!(cut.elapsed() >= STOP_AFTER - RENEW_INTERVAL - Duration::from_secs(1));
+    let error = ended.unwrap().unwrap_err();
+    assert_eq!(
+        error.downcast_ref(),
+        Some(&LeaseLost(key().id().to_string()))
+    );
+    cable.cut.send(false).unwrap();
+
+    let (subject, _) = next(&mut results, REDELIVERY).await;
+    println!("answered after {:?}", cut.elapsed());
+    assert_eq!(subject, format!("nsed.job.result.1.{}.propose", id("one")));
+    let twice = tokio::time::timeout(Duration::from_secs(5), results.next()).await;
+    assert!(twice.is_err(), "answered twice: {twice:?}");
+    second.abort();
+}
+
+#[tokio::test]
+async fn a_renewal_whose_confirmation_was_lost_does_not_end_the_lease() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let js = jetstream::new(broker.client().await);
+    let mut mine = lease(&js);
+    mine.hold().await.unwrap();
+    // The broker took the same entry again and this process has not heard.
+    let entries = js.get_key_value(lease_bucket(API)).await.unwrap();
+    let entry = entries.get(key().id()).await.unwrap().unwrap();
+    entries.put(key().id(), entry).await.unwrap();
+
+    mine.hold().await.unwrap();
+    let other = lease(&js).hold().await;
+    assert!(matches!(other, Err(LeaseError::Held { .. })), "{other:?}");
+}
+
+#[tokio::test]
+async fn an_operator_needs_its_two_subjects_alone_and_reads_no_other_s_host() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let js = jetstream::new(broker.client().await);
+    make_lease_bucket(&js, API).await.unwrap();
+    OperatorLease::new(js, API, "other").hold().await.unwrap();
+
+    let allow = format!("{:?}", lease_grants(API, key().id()));
+    let port = free_port();
+    let conf = broker.dir.path().join("narrow.conf");
+    let store = broker.dir.path().join("first");
+    std::fs::write(
+        &conf,
+        format!(
+            "listen: \"127.0.0.1:{port}\"\njetstream {{ store_dir: {store:?} }}\n\
+             authorization {{ users: [{{ user: op, password: op, permissions: {{ \
+             publish: {allow}, subscribe: [\"_INBOX.>\"] }} }}] }}\n"
+        ),
+    )
+    .unwrap();
+    // The same store under a server that holds the operator to its grants.
+    let mut broker = broker;
+    broker.stop();
+    broker.port = port;
+    broker.child = Some(
+        std::process::Command::new("nats-server")
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut narrow = None;
+    for _ in 0..100 {
+        let options = async_nats::ConnectOptions::with_user_and_password("op".into(), "op".into());
+        narrow = options.connect(broker.url()).await.ok();
+        if narrow.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut js = jetstream::new(narrow.expect("a connection"));
+    js.set_timeout(Duration::from_secs(1));
+
+    let mut own = lease(&js);
+    own.hold().await.unwrap();
+    own.hold().await.unwrap();
+    let second = lease(&js).hold().await;
+    assert!(matches!(second, Err(LeaseError::Held { .. })), "{second:?}");
+    // Neither written nor read, so its host is not told.
+    let other = OperatorLease::new(js, API, "other").hold().await;
+    assert!(matches!(other, Err(LeaseError::Nats(_))), "{other:?}");
+}
+
+#[test]
+fn the_names_a_credential_holds_are_fixed() {
+    assert_eq!(lease_bucket("a.b"), "a_b_operator_leases");
+    let subject = lease_subject("api", "acme");
+    assert_eq!(subject, "$KV.api_operator_leases.acme");
+    let read = "$JS.API.DIRECT.GET.KV_api_operator_leases.$KV.api_operator_leases.acme";
+    assert_eq!(lease_grants("api", "acme"), [subject, read.to_string()]);
 }

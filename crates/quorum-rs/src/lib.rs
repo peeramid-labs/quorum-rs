@@ -72,6 +72,8 @@ pub mod nats_utils;
 #[cfg(feature = "operator-keys")]
 pub mod operator_key;
 #[cfg(feature = "agent-runtime")]
+pub mod operator_lease;
+#[cfg(feature = "agent-runtime")]
 pub mod operator_list;
 #[cfg(feature = "agent-runtime")]
 pub mod orchestrator_registry;
