@@ -7,6 +7,7 @@ use futures::StreamExt;
 use quorum_rs::agents::{
     AgentConfig, AgentContext, ChatCapable, Evaluation, NsedAgent, PersistenceStore, Proposal,
 };
+use quorum_rs::llms::LlmError;
 use quorum_rs::nats_utils::inbox_prefix;
 use quorum_rs::operator_grants::make_operator_buckets;
 use quorum_rs::operator_key::{KeyAlgorithms, OperatorKey};
@@ -169,6 +170,7 @@ enum Does {
     Answer,
     Hang,
     MissItsModel,
+    OweMoney,
     /// Adds its name to its notes and answers with them.
     TakeNotes,
 }
@@ -186,6 +188,7 @@ impl NsedAgent for Agent {
             Does::Answer => format!("from {}", self.id),
             Does::Hang => std::future::pending().await,
             Does::MissItsModel => anyhow::bail!("model not found"),
+            Does::OweMoney => return Err(LlmError::PaymentRequired { status: 402 }.into()),
             Does::TakeNotes => {
                 let store: &Arc<dyn PersistenceStore> = context.store.as_ref().unwrap();
                 store.append("scratchpad", &self.id).await?;
@@ -303,10 +306,7 @@ async fn a_slow_agent_holds_no_other_and_an_unlisted_or_paused_one_fails_at_once
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
     let mut results = client.subscribe("nsed.*.result.1.>").await.unwrap();
-    let mut errors = client
-        .subscribe("nsed.*.result.event.agent_error")
-        .await
-        .unwrap();
+    let mut events = client.subscribe("nsed.*.result.event.>").await.unwrap();
     let agents = [("slow", Does::Hang), ("quick", Does::Answer)];
     let mut worker = broker.operator(&agents).await;
     let paused = Arc::new(Agent {
@@ -341,11 +341,32 @@ async fn a_slow_agent_holds_no_other_and_an_unlisted_or_paused_one_fails_at_once
     assert_eq!(marker["round"], 1);
     let error = marker["error"].as_str().unwrap();
     assert!(error.contains("lists no agent 'gone'"), "{error}");
-    assert_eq!(next(&mut errors, WAIT).await.1, marker);
 
     give_task(&js, "job", "paused", 1).await;
     let (_, marker) = next(&mut results, WAIT).await;
     assert_eq!(marker["error"], "agent 'paused' is paused");
+    let event = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+    assert!(event.is_err(), "told in the text alone: {event:?}");
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_call_that_is_not_paid_ends_the_turn_of_an_operators_agent_at_once() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    let mut results = client.subscribe("nsed.*.result.>").await.unwrap();
+    let running = run(broker.operator(&[("broke", Does::OweMoney)]).await);
+    give_task(&js, "job", "broke", 1).await;
+
+    let (subject, marker) = next(&mut results, WAIT).await;
+    let failed = format!("nsed.job.result.1.{}.propose.failed", id("broke"));
+    assert_eq!(subject, failed);
+    assert_eq!(marker["agent_id"], id("broke"));
+    let more = tokio::time::timeout(Duration::from_secs(1), results.next()).await;
+    assert!(more.is_err(), "{more:?}");
     running.abort();
 }
 
@@ -505,10 +526,7 @@ async fn a_beat_names_the_paused_agent_and_the_one_whose_model_is_gone() {
     let client = broker.client().await;
     let js = jetstream::new(client.clone());
     drop(watch_lists(&js, API).await.unwrap());
-    let mut errors = client
-        .subscribe("nsed.*.result.event.agent_error")
-        .await
-        .unwrap();
+    let mut failures = client.subscribe("nsed.*.result.1.>").await.unwrap();
     let agents = [("up", Does::Answer), ("gone", Does::MissItsModel)];
     let mut worker = broker.operator(&agents).await;
     let paused = Arc::new(Agent {
@@ -523,7 +541,7 @@ async fn a_beat_names_the_paused_agent_and_the_one_whose_model_is_gone() {
         .unwrap();
     let running = run(worker);
     give_task(&js, "job", "gone", 1).await;
-    next(&mut errors, WAIT).await;
+    next(&mut failures, WAIT).await;
 
     let mut beats = client.subscribe(beat_subject(API, "*")).await.unwrap();
     let beat = tokio::time::timeout(WAIT, beats.next())

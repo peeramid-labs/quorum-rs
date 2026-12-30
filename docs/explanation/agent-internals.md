@@ -400,17 +400,18 @@ Each agent runs a task as described above.
   `LeaseLost`; the process must then end. A broker that is away for longer ends
   every operator's process.
 - A task goes to the agent its subject names. An agent that the operator does not
-  have, or that is paused, fails its task at once with an `agent_error` event and
-  the round's `.failed` marker.
+  have, or that is paused, fails its task at once with the round's `.failed`
+  marker.
 - Up to `OPERATOR_TASKS_AT_ONCE` (1,000) tasks of all agents and jobs run side by
   side; `WorkerConfig::max_concurrent_jobs` sets another number. The broker holds
   the next task back until one is answered.
 - The worker reads no job manifests. An agent accepts a job on
   `{api_prefix}.jobs.ack.{job}.{operator}.{agent}` when its first task of that job
   arrives.
-- An operator's agent sends no `agent_accepted` and no `agent_working` event: their
-  subject names no agent, so with the right to send them one operator could speak
-  for another.
+- An operator's agent sends no `agent_accepted`, `agent_working` or `agent_error`
+  event: their subject names no agent, so with the right to send them one operator
+  could speak for another. A failed task, one whose call was not paid among them,
+  is heard by its `.failed` marker alone.
 - One subscription hears that a job was stopped, and one takes the direct calls
   to all agents.
 - The agents are announced in [one list](../reference/agent-identity.md#the-list-of-an-operators-agents),

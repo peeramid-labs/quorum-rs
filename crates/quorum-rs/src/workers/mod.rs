@@ -2487,13 +2487,8 @@ impl NatsNsedWorker {
                     // round-scoped `.failed` subject published below. At
                     // that point, drop this block and the corresponding
                     // `.legacy_subject_format` test.
-                    let legacy_subject = format!(
-                        "{}.{}.result.event.agent_error",
-                        self.config.subject_prefix, session_id
-                    );
                     if let Err(pub_err) = self
-                        .nats
-                        .publish(legacy_subject, error_bytes.clone().into())
+                        .tell_job(&session_id, "agent_error", &error_payload)
                         .await
                     {
                         warn!("Failed to publish legacy agent_error event: {}", pub_err);
@@ -2506,7 +2501,11 @@ impl NatsNsedWorker {
                     // `filter_subjects=[verdict, verdict.failed]` consumer
                     // can wait on success-or-failure without payload-
                     // snooping for round / action / session.
-                    if should_publish_failure_marker(action, is_payment_error) {
+                    //
+                    // It is all that is heard of an operator's agent, so it
+                    // goes out for a call that was not paid as well.
+                    let retried = is_payment_error && self.participant.operator().is_none();
+                    if should_publish_failure_marker(action, retried) {
                         let failed_subject = failed_result_subject(
                             &self.config.subject_prefix,
                             &session_id,
