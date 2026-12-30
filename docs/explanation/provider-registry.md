@@ -149,6 +149,10 @@ A provider record states how one provider is reached: its address, the header it
 
 The caller passes in how a request starts, so an address a person typed goes through a client that vets it; that client must follow no redirect. `Bounds` caps the bytes, pages and time spent on one provider. What the provider wrote is in no error and no log line, since it may quote the key.
 
+## How much of an answer is taken
+
+The model client holds every answer to `AnswerLimits`: bytes of the whole, of a line and of one call's arguments, and time to the first byte, between two parts and for all of it. `AnswerLimits::CONFIGURED` holds a provider of the fleet and lies above the longest answer a model gives. `with_answer_limits` sets others. An answer that passes a limit fails with `LlmError::AnswerLimit`, is not asked for again, and no part of it reaches the agent.
+
 ## Shared subprocess plumbing
 
 `exec` and `mcp` both spawn an external process with piped stdio and a budget-derived timeout, then diverge completely — `exec` is one-shot stdin→stdout; `mcp` writes a line envelope and then runs a live MCP session over the same pipes. Only that spawn-and-timeout prologue is genuinely shared, so it lives in one place (`providers::cli_base`): `effective_timeout` (explicit `timeout_secs`, else phase budget, else 300s) and `spawn_child` (pipes + `kill_on_drop`, `working_dir`, `env`, then `extra_env` layered last for session-identity vars). The protocol halves stay in their own agents — the base is the overlap and nothing more, not a `use_mcp`-flag mega-struct that fuses two unrelated protocols.

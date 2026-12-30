@@ -1,0 +1,8 @@
+POST /v1/chat/completions HTTP/1.1
+authorization: Bearer {key}
+content-type: application/json
+accept: */*
+host: 127.0.0.1:{port}
+content-length: 141
+
+{"messages":[{"role":"user","content":"Hello"}],"model":"some/model","max_tokens":64,"presence_penalty":1.5,"stream":false,"temperature":0.0}

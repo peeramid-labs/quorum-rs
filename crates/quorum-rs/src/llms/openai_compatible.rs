@@ -2,6 +2,7 @@
 //! an OpenAI-compatible API endpoint.
 
 use crate::agents::config::AgentConfig;
+use crate::llms::answer::{Answer, AnswerLimit, AnswerLimits};
 use crate::llms::strategies::{RequestOverrides, StrategyResolver};
 use crate::llms::{
     AiModel, ChatCompletionResult, ProviderUsage, RequestConfig, ShrinkInfo, TimingMetadata,
@@ -12,7 +13,6 @@ use async_openai::types::{
     CreateChatCompletionResponse, FinishReason, FunctionCall, Role,
 };
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -28,6 +28,7 @@ pub struct OpenAICompatibleModel {
     client: reqwest::Client,
     base_url: String,
     api_key: String,
+    limits: AnswerLimits,
     semaphore: Option<Arc<Semaphore>>,
     rate_limiter: Option<Arc<RateLimiter>>,
     engine: Option<String>,
@@ -44,6 +45,10 @@ pub struct OpenAICompatibleModel {
     /// seat learns is true for every other seat on the same model.
     quirks: Arc<Mutex<HashMap<String, ModelQuirks>>>,
 }
+
+/// What one tool call of a stream counts as kept, besides its text: without
+/// it a stream of empty calls would grow unseen.
+const KEPT_PER_CALL: usize = 128;
 
 /// The parameter rules one model turned out to have, discovered by asking.
 ///
@@ -83,11 +88,12 @@ impl OpenAICompatibleModel {
         Self {
             // We keep a long timeout for the connection, but streaming ensures we don't hit it.
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(7200))
+                .timeout(AnswerLimits::CONFIGURED.whole)
                 .build()
                 .expect("Failed to create HTTP client"),
             base_url,
             api_key,
+            limits: AnswerLimits::CONFIGURED,
             semaphore: None,
             rate_limiter: None,
             engine,
@@ -96,6 +102,12 @@ impl OpenAICompatibleModel {
             cache_rules: Arc::new(crate::providers::cache_rules::CacheRuleRegistry::shipped()),
             quirks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Holds every answer to `limits` instead of the ones its provider has.
+    pub fn with_answer_limits(mut self, limits: AnswerLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn with_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
@@ -214,6 +226,7 @@ impl AiModel for OpenAICompatibleModel {
         let strategy = StrategyResolver::resolve(self.engine.as_deref());
 
         let endpoint = chat_endpoint(&self.base_url, strategy.endpoint_suffix());
+        let use_streaming = agent.use_streaming && strategy.supports_streaming();
 
         let mut attempts = 0;
         let loop_start = std::time::Instant::now();
@@ -234,7 +247,7 @@ impl AiModel for OpenAICompatibleModel {
         };
 
         let mut cache_expectation = None;
-        let (response, request_body_out, _request_json, provider_backend) = loop {
+        let (mut answer, request_body_out, _request_json, provider_backend) = loop {
             attempts += 1;
 
             let overrides = RequestOverrides {
@@ -286,19 +299,17 @@ impl AiModel for OpenAICompatibleModel {
             }
 
             // Manually build request to include patched body
-            let response = self
+            let request = self
                 .client
                 .post(&endpoint)
                 .bearer_auth(&self.api_key)
                 .header("Content-Type", "application/json")
-                .body(request_body.clone())
-                .send()
-                .await
-                .map_err(|e| LlmError::Transport(Box::new(e)))?;
+                .body(request_body.clone());
+            let answer = Answer::to(request, &self.limits, use_streaming).await?;
 
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
+            let status = answer.response.status();
+            if !status.is_success() {
+                let body = answer.refusal().await;
 
                 // Reactive Context Window Management for vLLM
                 // Error example: "This model's maximum context length is 21000 tokens and your request has 5395 input tokens"
@@ -495,24 +506,28 @@ impl AiModel for OpenAICompatibleModel {
                 return Err(err);
             }
 
-            let provider_backend = response
+            let provider_backend = answer
+                .response
                 .headers()
                 .get("x-or-backend")
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
-            break (response, request_body, request_json, provider_backend);
+            break (answer, request_body, request_json, provider_backend);
         };
 
-        let use_streaming = agent.use_streaming && strategy.supports_streaming();
-
         if !use_streaming {
-            let body = response
-                .text()
-                .await
-                .map_err(|e| LlmError::Transport(Box::new(e)))?;
+            let body = answer.text().await?;
             // `parse_response` already returns `LlmError`; propagate
             // via `?` so the caller sees the original variant.
             let chat_response = strategy.parse_response(&body).await?;
+            let calls = chat_response.choices.iter();
+            for call in calls
+                .filter_map(|c| c.message.tool_calls.as_ref())
+                .flatten()
+            {
+                let bytes = call.function.arguments.len();
+                AnswerLimit::Arguments.hold(bytes, self.limits.argument_bytes)?;
+            }
             // `parse_response` hands back the OpenAI-shaped struct, which has
             // no room for a provider's cost extension — read it off the raw
             // body before it is discarded.
@@ -540,8 +555,6 @@ impl AiModel for OpenAICompatibleModel {
             });
         }
 
-        let mut response_stream = response.bytes_stream();
-
         // Accumulator state
         let mut full_content = String::new();
         let mut ttft_ms: Option<u64> = None;
@@ -559,17 +572,9 @@ impl AiModel for OpenAICompatibleModel {
         let mut provider_usage = ProviderUsage::default();
 
         // Simple SSE parser loop
-        let mut buffer = String::new();
         let mut done = false;
-        'stream_loop: while let Some(chunk) = response_stream.next().await {
-            let bytes = chunk.map_err(|e| LlmError::Transport(Box::new(e)))?;
-            let text = String::from_utf8_lossy(&bytes);
-            buffer.push_str(&text);
-
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-
+        'stream_loop: while let Some(lines) = answer.lines().await? {
+            for line in lines {
                 if line.is_empty() || line.starts_with(':') {
                     continue;
                 }
@@ -650,6 +655,7 @@ impl AiModel for OpenAICompatibleModel {
 
                                 // Accumulate Content
                                 if let Some(content) = &delta.content {
+                                    answer.keep(content.len())?;
                                     full_content.push_str(content);
                                 }
 
@@ -659,6 +665,11 @@ impl AiModel for OpenAICompatibleModel {
                                 if let Some(tool_calls) = &delta.tool_calls {
                                     for tool_call in tool_calls {
                                         let index = tool_call.index;
+                                        let said = tool_call.function.as_ref().map_or(0, |f| {
+                                            f.name.as_ref().map_or(0, String::len)
+                                                + f.arguments.as_ref().map_or(0, String::len)
+                                        });
+                                        answer.keep(KEPT_PER_CALL + said)?;
                                         if let Some(existing) = tool_calls_map.get_mut(&index) {
                                             // Update existing tool call
                                             if let Some(id) = &tool_call.id
@@ -699,6 +710,10 @@ impl AiModel for OpenAICompatibleModel {
                                             };
                                             tool_calls_map.insert(index, message_tool_call);
                                         }
+                                        AnswerLimit::Arguments.hold(
+                                            tool_calls_map[&index].function.arguments.len(),
+                                            self.limits.argument_bytes,
+                                        )?;
                                     }
                                 }
                             }

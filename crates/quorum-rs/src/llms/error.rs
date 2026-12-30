@@ -12,6 +12,7 @@
 //! into this enum at the trait boundary so callers can pattern-match
 //! variants instead of scraping formatted error strings.
 
+use super::answer::AnswerLimit;
 use crate::telemetry::LlmErrorClass;
 
 /// Typed error produced at the [`AiModel`](crate::llms::AiModel) boundary.
@@ -50,6 +51,11 @@ pub enum LlmError {
     /// withheld from `Display` like `BadRequest`; recover it via [`LlmError::detail`].
     #[error("api error (status {status})")]
     Api { status: u16, body: String },
+    /// An answer longer or slower than the client takes. It is not asked for
+    /// again: the same address would send the same. Telemetry reports it as
+    /// `other` until its readers know a class of its own.
+    #[error("the answer passed the limit on its {0}")]
+    AnswerLimit(AnswerLimit),
     #[error("transport")]
     Transport(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("parse")]
@@ -113,6 +119,7 @@ impl LlmError {
             LlmError::PaymentRequired { status } => (LlmErrorClass::PaymentRequired, Some(*status)),
             LlmError::ServerError { status } => (LlmErrorClass::ServerError, Some(*status)),
             LlmError::ContextOverflow { .. } => (LlmErrorClass::ContextOverflow, None),
+            LlmError::AnswerLimit(_) => (LlmErrorClass::Other, None),
             LlmError::Transport(_) => (LlmErrorClass::Transport, None),
             LlmError::Parse(_) => (LlmErrorClass::Parse, None),
             LlmError::Other(_) => (LlmErrorClass::Other, None),

@@ -413,6 +413,8 @@ pub enum LlmErrorClass {
     ServerError,
     ContextOverflow,
     Parse,
+    /// Also any class a newer sender knows and this reader does not.
+    #[serde(other)]
     Other,
 }
 
