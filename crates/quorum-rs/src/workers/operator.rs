@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::agents::{Evaluation, Proposal};
+use crate::operator_list::{
+    ListError, OperatorBeat, OperatorList, next_revision, send_beat, send_list,
+};
 use async_nats::Subscriber;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -12,12 +15,17 @@ use std::time::Duration;
 /// one agent that runs alone.
 pub const OPERATOR_TASKS_AT_ONCE: usize = 1000;
 
+const BEAT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Serves every agent of one operator over one connection and one consumer.
 ///
 /// A task is handed to the agent its subject names and runs beside the others,
 /// as [`NatsNsedWorker`] runs it, so a slow agent takes up its own tasks'
 /// places and no more. A task for an agent that is not there, or that is paused,
 /// fails at once. The worker reads no notice of a new job.
+///
+/// The agents are announced in one [`OperatorList`], and one [`OperatorBeat`]
+/// every ten seconds stands for all of them.
 pub struct OperatorWorker {
     key: OperatorKey,
     /// Holds the connection, the buckets and the stopped jobs that all agents
@@ -96,8 +104,9 @@ impl OperatorWorker {
         Ok(())
     }
 
-    /// Serves the agents until it is dropped. It ends with an error when the
-    /// broker takes no subscription.
+    /// Announces and serves the agents until it is dropped. It ends with an
+    /// error when the broker takes no subscription, or when the list can never
+    /// be sent, for one because it is too large.
     pub async fn run(&self) -> Result<()> {
         let prefix = &self.base.config.subject_prefix;
         let nats = &self.base.nats;
@@ -110,8 +119,57 @@ impl OperatorWorker {
                 self.key.id()
             ))
             .await?;
-        self.serve(stops, calls).await;
-        Ok(())
+        tokio::select! {
+            ended = self.announce() => ended,
+            () = self.serve(stops, calls) => Ok(()),
+        }
+    }
+
+    async fn announce(&self) -> Result<()> {
+        let mut agents = Vec::new();
+        for (name, worker) in &self.agents {
+            agents.push(AgentHeartbeat {
+                agent_id: name.clone(),
+                ..worker.heartbeat().await
+            });
+        }
+        let list = OperatorList::new(&self.key, next_revision(0), agents)?;
+        let (nats, api_prefix) = (&self.base.nats, &self.base.config.api_prefix);
+        // A broker the client connects to anew may have lost the list.
+        let mut kept_on_connect = 0;
+        let mut interval = tokio::time::interval(BEAT_INTERVAL);
+        loop {
+            interval.tick().await;
+            let connect = nats.statistics().connects.load(Ordering::Relaxed);
+            if kept_on_connect != connect {
+                match send_list(&self.base.js, api_prefix, &list).await {
+                    Ok(()) => kept_on_connect = connect,
+                    Err(e @ ListError::Nats(_)) => {
+                        warn!(operator = self.key.id(), "list not kept yet: {e}");
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let beat = OperatorBeat {
+                operator: list.operator.clone(),
+                revision: list.revision,
+                down: self.down(),
+            };
+            if let Err(e) = send_beat(nats, api_prefix, &beat).await {
+                warn!(operator = self.key.id(), "beat not sent: {e}");
+            }
+        }
+    }
+
+    fn down(&self) -> Vec<String> {
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let is_down = |worker: &NatsNsedWorker| {
+            let until = worker.model_down_until_ms.load(Ordering::Relaxed);
+            worker.is_paused() || model_down_active(until, now)
+        };
+        let down = self.agents.iter().filter(|(_, worker)| is_down(worker));
+        down.map(|(name, _)| name.clone()).collect()
     }
 
     async fn serve(&self, mut stops: Subscriber, mut calls: Subscriber) {

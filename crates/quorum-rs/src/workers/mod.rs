@@ -2639,8 +2639,8 @@ impl NatsNsedWorker {
             .or_else(|| signing_pubkey_from(self.agent_config.signing_key.as_deref()))
     }
 
-    /// Publishes an agent heartbeat via core NATS pub/sub.
-    async fn publish_heartbeat(&self) {
+    /// What the agent announces of itself now.
+    async fn heartbeat(&self) -> AgentHeartbeat {
         let active_job = {
             let jobs = self.active_jobs.lock().unwrap();
             jobs.iter().next().cloned()
@@ -2673,7 +2673,7 @@ impl NatsNsedWorker {
         );
         let health =
             crate::agents::compute_agent_health(model_down, self.paused.load(Ordering::Relaxed));
-        let heartbeat = AgentHeartbeat {
+        AgentHeartbeat {
             agent_id: self.agent_id.clone(),
             status: hb_status,
             model_name: self.agent_config.model_name.clone(),
@@ -2688,7 +2688,7 @@ impl NatsNsedWorker {
             // needs is the key that actually signs, and a separately-stated one
             // could disagree with it silently.
             agent_pubkey: self.signing_pubkey(),
-            current_job: active_job.clone(),
+            current_job: active_job,
             uptime_secs: uptime,
             timestamp: chrono::Utc::now().to_rfc3339(),
             input_price_per_mtok: self.agent_config.input_price_per_mtok,
@@ -2713,7 +2713,14 @@ impl NatsNsedWorker {
             model_down,
             health,
             simulated: self.simulated.then_some(true),
-        };
+        }
+    }
+
+    /// Publishes an agent heartbeat via core NATS pub/sub.
+    async fn publish_heartbeat(&self) {
+        let heartbeat = self.heartbeat().await;
+        let active_job = heartbeat.current_job.clone();
+        let uptime = heartbeat.uptime_secs;
         let subject = format!(
             "{}.agent.heartbeat.{}",
             self.config.api_prefix, self.agent_id

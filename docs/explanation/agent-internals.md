@@ -385,6 +385,11 @@ Each agent runs a task as described above.
   the next task back until one is answered.
 - One subscription hears that a job was stopped, and one takes the direct calls
   to all agents.
+- The agents are announced in [one list](../reference/agent-identity.md#the-list-of-an-operators-agents),
+  and one beat every ten seconds stands for all of them. The first beat follows
+  once the broker keeps the list. After a new connection the list is sent again
+  under the same revision. A beat names an agent as down while it is paused or
+  its model is gone.
 - A task whose process died comes again after 30 seconds and is answered by the
   process that runs then. If the first one died after it sent the answer and
   before the broker heard that the task was done, the task is answered twice.

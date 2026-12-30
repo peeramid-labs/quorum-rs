@@ -9,6 +9,7 @@ use quorum_rs::agents::{
 };
 use quorum_rs::nats_utils::inbox_prefix;
 use quorum_rs::operator_key::{KeyAlgorithms, OperatorKey};
+use quorum_rs::operator_list::{OperatorBeat, beat_subject, watch_lists};
 use quorum_rs::passthrough::{
     PASSTHROUGH_SUBJECT_SUFFIX, PassthroughError, PassthroughMessage, PassthroughRequest,
     PassthroughResponse,
@@ -161,6 +162,7 @@ fn id(agent: &str) -> String {
 enum Does {
     Answer,
     Hang,
+    MissItsModel,
     /// Adds its name to its notes and answers with them.
     TakeNotes,
 }
@@ -177,6 +179,7 @@ impl NsedAgent for Agent {
         let content = match self.does {
             Does::Answer => format!("from {}", self.id),
             Does::Hang => std::future::pending().await,
+            Does::MissItsModel => anyhow::bail!("model not found"),
             Does::TakeNotes => {
                 let store: &Arc<dyn PersistenceStore> = context.store.as_ref().unwrap();
                 store.append("scratchpad", &self.id).await?;
@@ -436,6 +439,85 @@ async fn a_direct_call_reaches_the_agent_it_names() {
     assert_eq!(reply.content, format!("from {}", id("one")));
     let refused: PassthroughError = serde_json::from_slice(&call("gone").await).unwrap();
     assert!(refused.error.contains("lists no agent 'gone'"));
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_list_is_kept_before_a_beat_and_sent_again_when_the_broker_lost_it() {
+    let Some(mut broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let mut beats = client.subscribe(beat_subject(API, "*")).await.unwrap();
+    client.flush().await.unwrap();
+    let running = run(broker.operator(&[("one", Does::Answer)]).await);
+    let early = tokio::time::timeout(Duration::from_secs(2), beats.next()).await;
+    assert!(early.is_err(), "a beat before the list is kept: {early:?}");
+
+    let mut lists = Box::pin(watch_lists(&jetstream::new(client), API).await.unwrap());
+    let kept = tokio::time::timeout(WAIT, lists.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.agents[0].agent_id, "one");
+    let derived = key().agent_key("one").unwrap().public_key_hex();
+    assert_eq!(kept.agents[0].agent_pubkey, Some(derived));
+    let beat = tokio::time::timeout(WAIT, beats.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let beat = OperatorBeat::read(&beat.subject, &beat.payload).unwrap();
+    assert_eq!((beat.revision, beat.down), (kept.revision, Vec::new()));
+
+    broker.stop();
+    assert!(broker.start("second").await);
+    let js = jetstream::new(broker.client().await);
+    let mut lists = Box::pin(watch_lists(&js, API).await.unwrap());
+    let again = tokio::time::timeout(WAIT * 2, lists.next())
+        .await
+        .expect("the list again")
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, kept);
+    running.abort();
+}
+
+#[tokio::test]
+async fn a_beat_names_the_paused_agent_and_the_one_whose_model_is_gone() {
+    let Some(broker) = broker().await else {
+        return;
+    };
+    let client = broker.client().await;
+    let js = jetstream::new(client.clone());
+    drop(watch_lists(&js, API).await.unwrap());
+    let mut errors = client
+        .subscribe("nsed.*.result.event.agent_error")
+        .await
+        .unwrap();
+    let agents = [("up", Does::Answer), ("gone", Does::MissItsModel)];
+    let mut worker = broker.operator(&agents).await;
+    let paused = Arc::new(Agent {
+        id: id("paused"),
+        does: Does::Answer,
+    });
+    worker
+        .add(paused, AgentConfig::default(), |w| {
+            w.pause();
+            w
+        })
+        .unwrap();
+    let running = run(worker);
+    give_task(&js, "job", "gone", 1).await;
+    next(&mut errors, WAIT).await;
+
+    let mut beats = client.subscribe(beat_subject(API, "*")).await.unwrap();
+    let beat = tokio::time::timeout(WAIT, beats.next())
+        .await
+        .expect("a beat")
+        .unwrap();
+    let beat = OperatorBeat::read(&beat.subject, &beat.payload).unwrap();
+    assert_eq!(beat.down, ["gone", "paused"]);
     running.abort();
 }
 
