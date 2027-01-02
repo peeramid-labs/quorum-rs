@@ -163,6 +163,14 @@ impl OpenAICompatibleModel {
         }
     }
 
+    /// What a client made from a record asks its provider with.
+    pub(crate) fn recorded(&self) -> Option<(&ProviderRecord, &str, &GuardedClient)> {
+        match &self.provider {
+            Provider::Recorded(client, record) => Some((record, self.api_key.expose(), client)),
+            Provider::Configured(..) => None,
+        }
+    }
+
     fn of(
         provider: Provider,
         base_url: String,

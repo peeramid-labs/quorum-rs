@@ -190,7 +190,7 @@ Of such a provider's answer an agent gets what the client rebuilt: the text, the
 
 `KeyOf` says whose the key is. A customer pays the provider and may have named its address, so the agents of a customer's key report their tokens and no cost, neither one the provider states nor a price of its list. The agents of the deployment's own key report both.
 
-An agent is down, and said to be in the operator's beat, after its provider says there is no such model or three of its tasks in a row fail on their call. It is up again after five minutes, up to thirty when that goes on, or once a task succeeds.
+`KeyAgents::follow` reads the provider's list once for all of them, every half hour. A new model becomes an agent, up to 1,500, and an agent its owner added runs on any model of the list; one that two lists in a row do not name leaves, and its agent finishes the tasks it has. A list that cannot be read or names no chat model changes nothing. No model is called to see whether it answers. An agent is down, and said to be in the operator's beat, after its provider says there is no such model or three of its tasks in a row fail on their call. It is up again after five minutes, up to thirty when that goes on, or once a task succeeds.
 
 ## How much of an answer is taken
 

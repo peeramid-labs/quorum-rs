@@ -5,15 +5,22 @@
 //! [`KeyAgents::list`] gives each agent's configuration and model, from which
 //! the caller makes the agent, and
 //! [`OperatorWorker::set_each`](crate::workers::OperatorWorker::set_each)
-//! serves them. What it is given of a customer's key, its models' names and
+//! serves them. [`KeyAgents::follow`] then keeps them to what the provider
+//! lists. What it is given of a customer's key, its models' names and
 //! the settings of added agents among it, is taken as the customer's own
 //! input: an agent with a value out of bounds is left out, and the others are
 //! made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::{info, warn};
 
 use super::ModelOffer;
+use super::chat_models::KnownModels;
+use super::key_check::{Bounds, KeyCheck, KeyFault};
 use super::model_availability::{Availability, is_model_id};
 use super::records::ProviderRecord;
 use crate::address_guard::{Guard, Resolve};
@@ -32,6 +39,16 @@ const MAX_TOKENS: std::ops::RangeInclusive<i32> = 1..=1_000_000;
 const TEMPERATURE: std::ops::RangeInclusive<f32> = 0.0..=2.0;
 /// Letters of a word such as `medium`.
 const MAX_EFFORT_CHARS: usize = 16;
+
+/// A gateway lists some 1,300. A broker takes a megabyte in one message, which
+/// is 700 bytes for each of so many agents in the operator's list.
+pub const MAX_MODELS: usize = 1_500;
+
+/// They come on top of [`MAX_MODELS`], on any model of the provider's list.
+pub const MAX_ADDED: usize = 100;
+
+/// [`KeyAgents::with_list_interval`] when it is not called.
+pub const DEFAULT_LIST_INTERVAL: Duration = Duration::from_secs(1800);
 
 /// Whose the key is. Whoever makes the agents says it: an address does not
 /// tell.
@@ -73,6 +90,49 @@ pub struct Listed {
     pub unfit_added: Vec<(usize, Unfit)>,
 }
 
+/// The chat models a provider lists, over successive readings.
+#[derive(Default)]
+struct Known {
+    models: Vec<ModelOffer>,
+    /// The ones the last reading did not name.
+    missed: HashSet<String>,
+}
+
+impl Known {
+    /// Takes a reading and says whether the models changed. The ones known
+    /// come first, so of too many new ones none takes the place of one that has
+    /// an agent. A model that one of `added` runs on is kept beyond the bound.
+    fn take(&mut self, mut read: Vec<ModelOffer>, added: &[AddedAgent]) -> bool {
+        read.retain(is_served);
+        if read.is_empty() {
+            return false;
+        }
+        let before = std::mem::take(&mut self.models);
+        let missed = std::mem::take(&mut self.missed);
+        let mut new: BTreeMap<_, _> = read.into_iter().map(|o| (o.id.clone(), o)).collect();
+        for model in &before {
+            match new.remove(&model.id) {
+                Some(offer) => self.models.push(offer),
+                None if missed.contains(&model.id) => {}
+                None => {
+                    self.missed.insert(model.id.clone());
+                    self.models.push(model.clone());
+                }
+            }
+        }
+        let picked = added.iter().take(MAX_ADDED);
+        let picked = picked.filter_map(|agent| new.remove(&agent.model));
+        self.models.extend(picked);
+        let room = MAX_MODELS.saturating_sub(self.models.len());
+        self.models.extend(new.into_values().take(room));
+        self.models != before
+    }
+}
+
+fn is_served(offer: &ModelOffer) -> bool {
+    offer.answers_chat() && offer.availability != Availability::Unavailable
+}
+
 /// Why no agent was made. It quotes nothing it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unfit {
@@ -80,6 +140,8 @@ pub enum Unfit {
     Name,
     #[error("another agent has its name")]
     Taken,
+    #[error("the key has as many agents as it may")]
+    TooMany,
     #[error("the key reaches no such chat model")]
     Model,
     #[error("its {0} is out of bounds")]
@@ -93,6 +155,8 @@ pub struct KeyAgents {
     provider: String,
     model: OneClient,
     template: AgentConfig,
+    list_interval: Duration,
+    known_models: KnownModels,
 }
 
 impl KeyAgents {
@@ -117,7 +181,77 @@ impl KeyAgents {
                 key_of: provider.key_of,
             },
             template,
+            list_interval: DEFAULT_LIST_INTERVAL,
+            known_models: KnownModels::shipped().clone(),
         })
+    }
+
+    /// Reads the provider's list `every` so often.
+    pub fn with_list_interval(mut self, every: Duration) -> Self {
+        self.list_interval = every;
+        self
+    }
+
+    /// Sets the provider's list right by `known`, instead of by the example the
+    /// SDK ships.
+    pub fn with_known_models(mut self, known: KnownModels) -> Self {
+        self.known_models = known;
+        self
+    }
+
+    /// The models the provider lists for the key now. It makes no call to a
+    /// model, so it costs the key's owner nothing.
+    pub async fn offers(&self) -> Result<Vec<ModelOffer>, KeyFault> {
+        let client = &self.model.client;
+        let (record, key, http) = client.recorded().ok_or(KeyFault::Unreachable)?;
+        let check = KeyCheck {
+            record,
+            key,
+            bounds: Bounds::default(),
+            start: &|method, url| http.request(method, url).ok(),
+        };
+        Ok(self.known_models.correct(check.check().await?))
+    }
+
+    /// Reads the provider's list for as long as it is polled, and gives `set`
+    /// the agents for it and for `added` whenever its models changed since
+    /// `offers`. `set` hands them to
+    /// [`OperatorWorker::set_each`](crate::workers::OperatorWorker::set_each).
+    ///
+    /// A model that appears becomes an agent. One that is gone from two lists
+    /// in a row leaves. A list that cannot be read, or that names no chat
+    /// model, changes nothing: an outage takes no agent away. The first reading
+    /// comes at a time of the operator's own within the interval, so operators
+    /// that started together do not ask together.
+    pub async fn follow(
+        &self,
+        offers: Vec<ModelOffer>,
+        added: &[AddedAgent],
+        set: impl Fn(Vec<KeyAgent>),
+    ) -> Infallible {
+        let operator = &self.operator;
+        let mut known = Known::default();
+        known.take(offers, added);
+        // The end of an operator's id is a hash, so ids spread evenly.
+        let end = &operator[operator.len().saturating_sub(8)..];
+        let place = u32::from_str_radix(end, 16).unwrap_or_default();
+        let place = f64::from(place) / f64::from(u32::MAX);
+        tokio::time::sleep(self.list_interval.mul_f64(place)).await;
+        loop {
+            let changed = match self.offers().await {
+                Ok(offers) => known.take(offers, added),
+                Err(fault) => {
+                    warn!(%operator, %fault, "models not listed, the last list stays");
+                    false
+                }
+            };
+            if changed {
+                let Listed { agents, .. } = self.list(&known.models, added);
+                info!(%operator, agents = agents.len(), "the provider's list changed");
+                set(agents);
+            }
+            tokio::time::sleep(self.list_interval).await;
+        }
     }
 
     /// An agent for each chat model of `offers` and for each of `added`.
@@ -135,18 +269,24 @@ impl KeyAgents {
             });
             Ok(())
         };
-        let served = |offer: &&ModelOffer| {
-            offer.answers_chat() && offer.availability != Availability::Unavailable
-        };
         let mut models = HashMap::new();
-        for (at, offer) in offers.iter().enumerate().filter(|(_, o)| served(o)) {
+        let mut made_by_itself = 0;
+        for (at, offer) in offers.iter().enumerate().filter(|(_, o)| is_served(o)) {
             models.entry(offer.id.as_str()).or_insert(offer);
-            if let Err(why) = take(self.of_model(offer)) {
-                listed.unfit_offers.push((at, why));
+            let made = match made_by_itself < MAX_MODELS {
+                true => self.of_model(offer),
+                false => Err(Unfit::TooMany),
+            };
+            match take(made) {
+                Ok(()) => made_by_itself += 1,
+                Err(why) => listed.unfit_offers.push((at, why)),
             }
         }
         for (at, agent) in added.iter().enumerate() {
-            let offer = models.get(agent.model.as_str()).ok_or(Unfit::Model);
+            let offer = match at < MAX_ADDED {
+                true => models.get(agent.model.as_str()).ok_or(Unfit::Model),
+                false => Err(Unfit::TooMany),
+            };
             if let Err(why) = take(offer.and_then(|offer| self.of_added(agent, offer))) {
                 listed.unfit_added.push((at, why));
             }

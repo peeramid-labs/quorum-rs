@@ -236,7 +236,8 @@ pub(crate) fn is_model_id(id: &str) -> bool {
 /// whose price varies) is no price.
 ///
 /// The retirement date is read from `expiration_date` (OpenRouter,
-/// `YYYY-MM-DD`), `retires_at` (Requesty, ISO 8601 date-time) or
+/// `YYYY-MM-DD`), `retires_at` or `retires` (Requesty, ISO 8601 date-time and
+/// seconds) or
 /// `shutdown_date` (OpenAI); only the date part is kept.
 pub(crate) fn parse_catalog_ids(
     catalog: &Value,
@@ -253,10 +254,9 @@ pub(crate) fn parse_catalog_ids(
             if !is_model_id(id) {
                 return None;
             }
-            let retires_on = ["expiration_date", "retires_at", "shutdown_date"]
+            let retires_on = ["expiration_date", "retires_at", "retires", "shutdown_date"]
                 .iter()
-                .find_map(|k| model.get(k).and_then(|v| v.as_str()))
-                .and_then(catalog_date);
+                .find_map(|k| model.get(k).and_then(catalog_date));
             Some((
                 id.to_string(),
                 CatalogEntry {
@@ -335,9 +335,14 @@ fn price_per_mtok(value: &serde_json::Value) -> Option<f64> {
     Some((per_token * 1e15).round() / 1e9)
 }
 
-/// The date a catalog date or date-time names: its leading `YYYY-MM-DD`.
-fn catalog_date(text: &str) -> Option<chrono::NaiveDate> {
-    chrono::NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()
+/// The date a catalog date or date-time names: its leading `YYYY-MM-DD`, or
+/// the UTC day of a time in seconds.
+fn catalog_date(stated: &Value) -> Option<chrono::NaiveDate> {
+    if let Some(seconds) = stated.as_i64() {
+        let time = chrono::DateTime::from_timestamp(seconds, 0)?;
+        return (seconds > 0).then_some(time.date_naive());
+    }
+    chrono::NaiveDate::parse_from_str(stated.as_str()?.get(..10)?, "%Y-%m-%d").ok()
 }
 
 #[cfg(test)]
@@ -754,7 +759,7 @@ mod tests {
     fn unknown_price_shapes_and_unreadable_dates_stay_unknown() {
         let body = r#"{"data":[
             {"id":"m","pricing":{"input":0.9,"output":0.9},"expiration_date":"soon"},
-            {"id":"n","pricing":{"prompt":"free","completion":null},"retires_at":17}
+            {"id":"n","pricing":{"prompt":"free","completion":null},"retires_at":true}
         ]}"#;
         assert_eq!(entry(body, "m"), CatalogEntry::default());
         assert_eq!(entry(body, "n"), CatalogEntry::default());
